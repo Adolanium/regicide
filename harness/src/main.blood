@@ -1,11 +1,330 @@
 namespace harness
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    let v = regicide.core.version()
+priv fn write_out(s: [u8]) -> bool needs { std.sys.Stdio } {
     try {
-        std.sys.Stdio.write_out("regicide-harness $v\n")?
+        std.sys.Stdio.write_out(s)?
+        true
     } catch {
-        std.sys.IoError { .. } => { return 1 }
+        std.sys.IoError { .. } => false,
     }
+}
+
+priv fn fmt_f64_2(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        return if x > 0.0 { "+inf" } else { "-inf" }
+    }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scaled = std.f64.round(ax * 100.0).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let out = std.bytes.Bytes.with_capacity(24)
+    if neg { out.push_byte('-') }
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn parse_tc(spec: str) -> Option<harness.runner.TimeControl> {
+    let parts = spec.split("+")
+    if parts.len() != 2 {
+        return .None
+    }
+    let ob = parse_u64_opt(parts[0])
+    let oi = parse_u64_opt(parts[1])
+    if ob is .Some(base_ms) && oi is .Some(inc_ms) {
+        return .Some(harness.runner.TimeControl { base_ms, inc_ms })
+    }
+    .None
+}
+
+priv fn parse_opt_kv(kv: str) -> Option<(str, str)> {
+    let idx: Option<u64> = try {
+        .Some(kv.find("=")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(eq) = idx else { return .None }
+    let raw: [u8] = kv
+    let k = std.text.from_utf8_lossy(raw[0..eq])
+    let v = std.text.from_utf8_lossy(raw[(eq + 1)..raw.len()])
+    .Some((k, v))
+}
+
+priv fn print_summary(sum: harness.runner.BatchSummary, name_a: str, name_b: str) needs { std.sys.Stdio } {
+    let s = sum.stats
+    let p = sum.counts
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("=== Match Summary: ")
+    out.push_str(name_a)
+    out.push_str(" vs ")
+    out.push_str(name_b)
+    out.push_str(" ===\n")
+    out.push_str("games=")
+    out.push_u64(s.games)
+    out.push_str(" pairs=")
+    out.push_u64(s.pairs)
+    out.push_str(" newly_played=")
+    out.push_u64(sum.newly_played_games)
+    out.push_str(" W/D/L=")
+    out.push_u64(s.wins)
+    out.push_byte('/')
+    out.push_u64(s.draws)
+    out.push_byte('/')
+    out.push_u64(s.losses)
+    out.push_str("\npenta[0,0.5,1,1.5,2]=")
+    out.push_u64(p.p0)
+    out.push_byte(',')
+    out.push_u64(p.p1)
+    out.push_byte(',')
+    out.push_u64(p.p2)
+    out.push_byte(',')
+    out.push_u64(p.p3)
+    out.push_byte(',')
+    out.push_u64(p.p4)
+    out.push_str("\nscore=")
+    out.push_str(fmt_f64_2(s.score * 100.0))
+    out.push_str("% [95% CI: ")
+    out.push_str(fmt_f64_2(s.ci_lo_score * 100.0))
+    out.push_str("%, ")
+    out.push_str(fmt_f64_2(s.ci_hi_score * 100.0))
+    out.push_str("%] draw_rate=")
+    out.push_str(fmt_f64_2(s.draw_rate * 100.0))
+    out.push_str("%\nelo=")
+    out.push_str(fmt_f64_2(s.elo))
+    out.push_str(" [95% CI: ")
+    out.push_str(fmt_f64_2(s.elo_lo))
+    out.push_str(", ")
+    out.push_str(fmt_f64_2(s.elo_hi))
+    out.push_str("] pair_var=")
+    out.push_str(fmt_f64_2(s.pair_variance))
+    out.push_str(" time_losses_A=")
+    out.push_u64(sum.time_losses_a)
+    out.push_str(" time_losses_B=")
+    out.push_u64(sum.time_losses_b)
+    out.push_str(" incidents=")
+    out.push_u64(sum.incidents)
+    out.push_byte('\n')
+    if sum.sprt is .Some(sp) {
+        let vstr = match sp.verdict {
+            harness.stats.SprtVerdict.AcceptH1 => "ACCEPT_H1",
+            harness.stats.SprtVerdict.AcceptH0 => "ACCEPT_H0",
+            harness.stats.SprtVerdict.Continue => "CONTINUE",
+        }
+        out.push_str("sprt llr=")
+        out.push_str(fmt_f64_2(sp.llr))
+        out.push_str(" bounds=[")
+        out.push_str(fmt_f64_2(sp.lower_bound))
+        out.push_str(", ")
+        out.push_str(fmt_f64_2(sp.upper_bound))
+        out.push_str("] verdict=")
+        out.push_str(vstr)
+        out.push_byte('\n')
+    }
+    let _ = write_out(out)
+}
+
+/// Real OS-process fault-injection & resumability self-test using `self_path()`.
+priv fn run_selftest() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let self_bin = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("selftest failed: cannot resolve self_path")
+            return 1
+        },
+    }
+    let tables = regicide.core.board.Tables.new()
+    let tc = harness.runner.TimeControl { base_ms: 200, inc_ms: 20 }
+    let fen = regicide.core.types.STARTPOS_FEN
+
+    let legal = harness.runner.EngineSpec { name: "Legal", path: self_bin.clone(), args: ["dummy", "legal"], options: [] }
+    let bad_modes: [str; 4] = ["illegal", "crash", "hang", "overrun"]
+    let expected_terms: [harness.runner.Termination; 4] = [
+        harness.runner.Termination.IllegalMove,
+        harness.runner.Termination.Crash,
+        harness.runner.Termination.Timeout,
+        harness.runner.Termination.Timeout
+    ]
+
+    for i in 0..4 {
+        let mode = bad_modes[i].clone()
+        let faulty = harness.runner.EngineSpec { name: "Bad-$mode", path: self_bin.clone(), args: ["dummy", mode.clone()], options: [] }
+        // Case 1: Faulty plays White (Engine A) -> must lose (0-1, WinB)
+        let r_w = harness.runner.play_game(faulty, legal, true, i, 0, fen, tc, tables)
+        if r_w.result_str != "0-1" || r_w.outcome_a != harness.stats.GameOutcome.WinB || r_w.term != expected_terms[i] {
+            std.sys.Stdio.eprintln("selftest FAILED: faulty-white mode=$mode result=${r_w.result_str}")
+            return 1
+        }
+        // Case 2: Faulty plays Black (Engine A) -> must lose (1-0, WinB)
+        let r_b = harness.runner.play_game(legal, faulty, false, i, 1, fen, tc, tables)
+        if r_b.result_str != "1-0" || r_b.outcome_a != harness.stats.GameOutcome.WinB || r_b.term != expected_terms[i] {
+            std.sys.Stdio.eprintln("selftest FAILED: faulty-black mode=$mode result=${r_b.result_str}")
+            return 1
+        }
+    }
+
+    // Resumability test in a temporary directory: run 1 pair, then resume to 2 pairs without duplicating pair 0.
+    let tmp = try {
+        std.r#test.TempDir.with_prefix("regicide_resume_")?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("selftest FAILED: tempdir")
+            return 1
+        },
+    }
+    let dir = tmp.path()
+    let openings: Vec<str> = [
+        "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",
+        "6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1"
+    ]
+    let ok_resume = try {
+        let s1 = harness.runner.run_match_batch(legal, legal, openings, 1, tc, 42, dir, false, 0.0, 5.0)?
+        let s2 = harness.runner.run_match_batch(legal, legal, openings, 2, tc, 42, dir, false, 0.0, 5.0)?
+        s1.stats.games == 2 && s1.newly_played_games == 2 && s2.stats.games == 4 && s2.newly_played_games == 2
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false }
+
+    if !ok_resume {
+        std.sys.Stdio.eprintln("selftest FAILED: resume batch")
+        return 1
+    }
+    let _ = write_out("selftest ok: illegal/crash/hang/overrun (both colors) + resumable batch verified\n")
     0
+}
+
+priv fn run_match_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let path_a = ""
+    let path_b = ""
+    let name_a = "EngineA"
+    let name_b = "EngineB"
+    let opts_a: Vec<(str, str)> = []
+    let opts_b: Vec<(str, str)> = []
+    let pairs: u64 = 2
+    let tc = harness.runner.TimeControl { base_ms: 5000, inc_ms: 100 }
+    let openings_path = ""
+    let seed: u64 = 1
+    let out_dir = "/tmp/regicide_match_out"
+    let use_sprt = false
+    let elo0: f64 = 0.0
+    let elo1: f64 = 5.0
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--a" && i + 1 < args.len() { path_a = args[i + 1].clone(); i += 2 }
+        else if flag == "--b" && i + 1 < args.len() { path_b = args[i + 1].clone(); i += 2 }
+        else if flag == "--a-name" && i + 1 < args.len() { name_a = args[i + 1].clone(); i += 2 }
+        else if flag == "--b-name" && i + 1 < args.len() { name_b = args[i + 1].clone(); i += 2 }
+        else if flag == "--a-opt" && i + 1 < args.len() {
+            if parse_opt_kv(args[i + 1]) is .Some(kv) { opts_a.push(kv) }
+            i += 2
+        } else if flag == "--b-opt" && i + 1 < args.len() {
+            if parse_opt_kv(args[i + 1]) is .Some(kv) { opts_b.push(kv) }
+            i += 2
+        } else if flag == "--pairs" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(n) {
+                pairs = n
+            }
+            i += 2
+        } else if flag == "--tc" && i + 1 < args.len() {
+            if parse_tc(args[i + 1]) is .Some(t) { tc = t }
+            i += 2
+        } else if flag == "--openings" && i + 1 < args.len() { openings_path = args[i + 1].clone(); i += 2 }
+        else if flag == "--seed" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(s) {
+                seed = s
+            }
+            i += 2
+        } else if flag == "--out" && i + 1 < args.len() { out_dir = args[i + 1].clone(); i += 2 }
+        else if flag == "--sprt" && i + 1 < args.len() {
+            let parts = args[i + 1].split(":")
+            if parts.len() == 2 {
+                let e0 = parse_f64_opt(parts[0])
+                let e1 = parse_f64_opt(parts[1])
+                if e0 is .Some(v0) && e1 is .Some(v1) {
+                    use_sprt = true
+                    elo0 = v0
+                    elo1 = v1
+                }
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    if path_a.is_empty() || path_b.is_empty() {
+        std.sys.Stdio.eprintln("error: --a and --b engine paths are required")
+        return 2
+    }
+
+    let openings: Vec<str> = if openings_path.is_empty() {
+        [regicide.core.types.STARTPOS_FEN]
+    } else {
+        try {
+            harness.runner.load_openings(openings_path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: failed to load openings file")
+                return 2
+            },
+        }
+    }
+
+    let spec_a = harness.runner.EngineSpec { name: name_a.clone(), path: path_a, args: [], options: opts_a }
+    let spec_b = harness.runner.EngineSpec { name: name_b.clone(), path: path_b, args: [], options: opts_b }
+    let sum = try {
+        harness.runner.run_match_batch(spec_a, spec_b, openings, pairs, tc, seed, out_dir, use_sprt, elo0, elo1)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: match I/O failure")
+            return 1
+        },
+    }
+    print_summary(sum, name_a, name_b)
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        let v = regicide.core.version()
+        return if write_out("regicide-harness $v\n") { 0 } else { 1 }
+    }
+    if args[0] == "dummy" && args.len() >= 2 {
+        return harness.runner.run_dummy_uci(args[1])
+    }
+    if args[0] == "selftest" {
+        return run_selftest()
+    }
+    if args[0] == "match" {
+        return run_match_cli(args)
+    }
+    if args[0] == "power" && args.len() >= 3 {
+        let sv = parse_f64_opt(args[1])
+        let se = parse_f64_opt(args[2])
+        if sv is .Some(v) && se is .Some(e) {
+            let n = harness.stats.required_pairs_90_power(v, e)
+            return if write_out("required_pairs_90pct=$n\n") { 0 } else { 1 }
+        }
+        return 2
+    }
+    std.sys.Stdio.eprintln("usage: regicide_match [match ... | selftest | dummy MODE | power PAIR_VAR TARGET_ELO]")
+    2
 }
