@@ -48,16 +48,16 @@ BLOOD_CPU=apple-m4 blood build harness.main -o ./regicide_match --opt 3 --lto fu
 
 ## Current Status & Measured Results
 
-- **Stage:** M5 (Independent tapered classical evaluation — MG/EG phase taper, separate MG/EG PSTs, pawn structure, passed pawns with king proximity, safe mobility, knight outposts, rook open files & 7th rank, king shield & quadratic attacker danger, OCB/insufficient-material/50-move draw scaling — merged; M6 neural evaluation next).
+- **Stage:** M5.2 (Modern search upgrades — Pawn-hash Evaluation Correction History, out-of-line ProbCut, Singular Extensions / Multi-Cut / Negative Extensions, 2-ply Continuation & Capture History, Staged TT-First Move Execution via exact `is_legal_move`, Cut-Node LMR, QSearch delta pruning, and hardened time-management margins — merged; M6 original 100% Blood NNUE next).
 - **Host:** Apple M4 (4P + 6E cores), 32 GiB RAM, macOS 27.3.1 (arm64).
 - **Toolchain:** `blood 0.0.24 (store vintage #e480e909)` pinned in `workspace.blood`.
 - **Perft Throughput (1T, M4, `BLOOD_CPU=apple-m4 --opt 3 --lto full`):**
   - Startpos d6 (`119,060,324` nodes): `312 ms` (`380.7 MNPS`)
   - Kiwipete d5 (`193,690,690` nodes): `352 ms` (`548.7 MNPS`, ARM64 `rbit`/`rev` Hyperbola Quintessence; beats 841 KiB Plain Magic at `533.7 MNPS` with `0.15 ms` vs `121.2 ms` init)
-- **Search Benchmarks (1T, M4, `Hash=16`, M5 Tapered Classical + Selective PVS):**
-  - Startpos depth 13: `462,638` nodes in `152 ms` (`3.04 MNPS`, PV: `1. e4 d5 2. exd5 Nf6 3. d4 Nxd5 4. c4 Nf6 5. Nf3 Nc6 6. Nc3 Bf5 7. Bd3`, `+25 cp`)
-  - Kiwipete depth 11: `346,343` nodes in `118 ms` (`2.94 MNPS`, PV: `1. dxe6 Qxe6 2. Bxa6 hxg2 3. Qxg2 Qxe5 4. f4 Qc5 5. O-O-O bxc3 6. Bxc3`, `-80 cp`)
+- **Search Benchmarks (1T, M4, `Hash=16`, `--bench 10 3`, 16 multi-phase positions):**
+  - M5.2 (`all_m52`): `1,104,639` deterministic nodes in `223 ms` (**`4.94 MNPS`**; out-of-line `try_probcut` & `record_cutoff_heuristics` lifted NPS +28% from `3.87` to `4.94 MNPS`)
 - **Measured Strength Ladder (1T, paired color-reversed openings, `0` incidents):**
+  - `Regicide-M5.2-Tuned` vs `Regicide-M5-Classical` (`1.5+0.04`, 24 pairs / 48 games): **`21/22/5`** (`66.67%`, `penta=[0,4,6,8,6]`, **`+120.41 Elo` `[95% CI: +38.99, +217.31]`**)
   - `Regicide-M5-Classical` vs `Regicide-M4.3-Selective` (`1+0.03`, 10 pairs / 20 games): **`17/0/3`** (`85.00%`, `penta=[0,0,3,0,7]`, **`+301.33 Elo` `[95% CI: +128.73, +inf]`**)
   - `Regicide-M4.3-Selective` vs `Regicide-M4.2-PVS-SEE` (`1+0.03`, 10 pairs / 20 games): **`20/0/0`** (`100.00%`, `penta=[0,0,0,0,10]`, conservative 95% lower bound `>= 69.15%` / **`>= +140.22 Elo`**)
   - `Regicide-M4.2-PVS-SEE` vs `Regicide-M4.1-TT` (`1+0.03`, 10 pairs / 20 games): `9/8/3` (`65.00%`, `penta=[0,0,5,4,1]`, **`+107.54 Elo` `[95% CI: +17.35, +214.90]`**)
