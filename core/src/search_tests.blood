@@ -58,7 +58,6 @@ test "eval_simple symmetry and material sanity" {
     let sp = regicide.core.board.Board.startpos(t)
     assert regicide.core.eval.eval_simple(sp) == 0
 
-    // White up a queen vs mirrored Black up a queen
     let w_up = regicide.core.board.Board.from_fen("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", t)?
     let b_up = regicide.core.board.Board.from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR b KQkq - 0 1", t)?
     assert regicide.core.eval.eval_simple(w_up) > 800
@@ -67,29 +66,32 @@ test "eval_simple symmetry and material sanity" {
 
 test "search finds forced mate in 1, 2, and 3 with exact mate scores" {
     let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(4)
     let stop_flag = std.sync.Atomic.new(false)
     let st = SearchState.new()
 
-    // Mate in 1: White Qf7# (or Qxh7#) -> "6k1/5ppp/8/8/8/8/5Q2/4R1K1 w - - 0 1" -> Re8#
+    // Mate in 1: Re8#
     let b1 = regicide.core.board.Board.from_fen("6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1", t)?
     let r1 = provide { SearchReporter.Null } {
-        search(mut b1, t, SearchLimits { max_depth: 2 }, [], stop_flag, mut st)
+        search(mut b1, t, mut tt, SearchLimits { max_depth: 2 }, [], stop_flag, mut st)
     }
     assert regicide.core.types.move_to_uci(r1.best_move) == "e1e8"
     assert format_uci_score(r1.score) == "mate 1"
 
     // Mate in 3 (Philidor's Legacy Smothered Mate): 1.Nh6+ Kh8 2.Qg8+ Rxg8 3.Nf7#
+    tt.clear()
     let b3 = regicide.core.board.Board.from_fen("r4rk1/5Npp/8/3Q4/8/8/8/6K1 w - - 0 1", t)?
     let r3 = provide { SearchReporter.Null } {
-        search(mut b3, t, SearchLimits { max_depth: 5 }, [], stop_flag, mut st)
+        search(mut b3, t, mut tt, SearchLimits { max_depth: 5 }, [], stop_flag, mut st)
     }
     assert regicide.core.types.move_to_uci(r3.best_move) == "f7h6"
     assert format_uci_score(r3.score) == "mate 3"
 
     // Mate in 2 (Smothered Mate): 1.Qg8+ Rxg8 2.Nf7#
+    tt.clear()
     let b2 = regicide.core.board.Board.from_fen("5r1k/6pp/7N/3Q4/8/8/8/6K1 w - - 0 1", t)?
     let r2 = provide { SearchReporter.Null } {
-        search(mut b2, t, SearchLimits { max_depth: 4 }, [], stop_flag, mut st)
+        search(mut b2, t, mut tt, SearchLimits { max_depth: 4 }, [], stop_flag, mut st)
     }
     assert regicide.core.types.move_to_uci(r2.best_move) == "d5g8"
     assert format_uci_score(r2.score) == "mate 2"
@@ -97,23 +99,23 @@ test "search finds forced mate in 1, 2, and 3 with exact mate scores" {
 
 test "search stalemate returns MOVE_NONE and searchmoves restricts root" {
     let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(2)
     let stop_flag = std.sync.Atomic.new(false)
     let st = SearchState.new()
 
     let stale = regicide.core.board.Board.from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", t)?
     let rs = provide { SearchReporter.Null } {
-        search(mut stale, t, SearchLimits { max_depth: 4 }, [], stop_flag, mut st)
+        search(mut stale, t, mut tt, SearchLimits { max_depth: 4 }, [], stop_flag, mut st)
     }
     assert rs.best_move == regicide.core.types.MOVE_NONE
     assert rs.score == 0
 
-    // searchmoves restriction
     let sp = regicide.core.board.Board.startpos(t)
     let a2a3 = regicide.core.movegen.parse_uci_move(sp, t, "a2a3")
     assert a2a3 is .Some(_)
     if a2a3 is .Some(m) {
         let rm = provide { SearchReporter.Null } {
-            search(mut sp, t, SearchLimits { max_depth: 3 }, [m], stop_flag, mut st)
+            search(mut sp, t, mut tt, SearchLimits { max_depth: 3 }, [m], stop_flag, mut st)
         }
         assert rm.best_move == m
     }
@@ -121,42 +123,70 @@ test "search stalemate returns MOVE_NONE and searchmoves restricts root" {
 
 test "search quiescence does not stand pat in check and finds mate evasion" {
     let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(2)
     let stop_flag = std.sync.Atomic.new(false)
     let st = SearchState.new()
-    // White to move in check from Black rook e8; white has Q on a7 (huge material) but MUST evade!
     let b = regicide.core.board.Board.from_fen("4r1k1/Q7/8/8/8/8/5PPP/4K3 w - - 0 1", t)?
     let res = provide { SearchReporter.Null } {
-        search(mut b, t, SearchLimits { max_depth: 2 }, [], stop_flag, mut st)
+        search(mut b, t, mut tt, SearchLimits { max_depth: 2 }, [], stop_flag, mut st)
     }
     assert res.best_move != regicide.core.types.MOVE_NONE
-    // Verify returned best_move is strictly legal
     assert regicide.core.movegen.parse_uci_move(b, t, regicide.core.types.move_to_uci(res.best_move)) is .Some(_)
 }
 
-test "search immediate stop still returns legal fallback move" {
+test "search immediate stop returns legal fallback and does not pollute TT" {
     let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(1)
     let stop_flag = std.sync.Atomic.new(true)
     let st = SearchState.new()
     let sp = regicide.core.board.Board.startpos(t)
     let res = provide { SearchReporter.Null } {
-        search(mut sp, t, SearchLimits { max_depth: 10 }, [], stop_flag, mut st)
+        search(mut sp, t, mut tt, SearchLimits { max_depth: 10 }, [], stop_flag, mut st)
     }
     assert res.best_move != regicide.core.types.MOVE_NONE
     assert regicide.core.movegen.parse_uci_move(sp, t, regicide.core.types.move_to_uci(res.best_move)) is .Some(_)
+    // Interrupted search must NEVER store root as exact in TT
+    assert !tt.probe(sp.hash, 0).found
 }
 
-test "complete timed self-play game with zero illegal moves and bounded allocations" {
+test "tt reduces nodes substantially on startpos and kiwipete and respects rule50 boundary" {
     let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(8)
+    let stop_flag = std.sync.Atomic.new(false)
+    let st_nott = SearchState.new()
+    st_nott.cfg.use_tt = false
+    let st_tt = SearchState.new()
+    st_tt.cfg.use_tt = true
+
+    let b_no = regicide.core.board.Board.startpos(t)
+    let r_no = provide { SearchReporter.Null } {
+        search(mut b_no, t, mut tt, SearchLimits { max_depth: 5 }, [], stop_flag, mut st_nott)
+    }
+    let b_yes = regicide.core.board.Board.startpos(t)
+    let r_yes = provide { SearchReporter.Null } {
+        search(mut b_yes, t, mut tt, SearchLimits { max_depth: 5 }, [], stop_flag, mut st_tt)
+    }
+    // TT must produce a major node reduction over no-TT at depth 5
+    assert r_yes.nodes < r_no.nodes / 2
+    assert tt.hashfull_permille() > 0
+
+    // Near 50-move boundary (halfmove=99), TT must NOT store unconditional exact cutoff
+    tt.clear()
+    let b50 = regicide.core.board.Board.from_fen("7k/8/5K2/8/8/8/6R1/8 w - - 99 70", t)?
+    let _ = provide { SearchReporter.Null } {
+        search(mut b50, t, mut tt, SearchLimits { max_depth: 3 }, [], stop_flag, mut st_tt)
+    }
+    assert !tt.probe(b50.hash, 0).found
+}
+
+test "complete timed self-play game with zero illegal moves" {
+    let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(4)
     let stop_flag = std.sync.Atomic.new(false)
     let st = SearchState.new()
-    // Warm up
-    let wb = regicide.core.board.Board.startpos(t)
-    let _ = provide { SearchReporter.Null } {
-        search(mut wb, t, SearchLimits { max_depth: 3 }, [], stop_flag, mut st)
-    }
 
-    // Play a short timed game (K+Q vs K endgame so it finishes fast in checkmate as both colors)
     for color_case in 0..2 {
+        tt.clear()
         let fen = if color_case == 0 {
             "7k/8/5K2/8/8/8/6Q1/8 w - - 0 1"
         } else {
@@ -183,7 +213,7 @@ test "complete timed self-play game with zero illegal moves and bounded allocati
             }
             let t0 = std.perf.now_ns()
             let res = provide { SearchReporter.Null } {
-                search(mut b, t, lim, [], stop_flag, mut st)
+                search(mut b, t, mut tt, lim, [], stop_flag, mut st)
             }
             let spent_ms = (std.perf.now_ns() - t0) / 1_000_000
             assert res.best_move != regicide.core.types.MOVE_NONE

@@ -3,6 +3,8 @@ namespace regicide.uci
 test "uci handshake options crlf malformed position and stalemate 0000" {
     provide { std.sys.Stdio.Capture, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let script = "uci\r\n"
+        script.push("setoption name Hash value 4\r\n")
+        script.push("setoption name Clear Hash\r\n")
         script.push("setoption name Move Overhead value 25\r\n")
         script.push("setoption name UnknownOption value bogus\r\n")
         script.push("isready\r\n")
@@ -20,7 +22,10 @@ test "uci handshake options crlf malformed position and stalemate 0000" {
 
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("id name Regicide ")
+        assert out.contains("option name Hash type spin default 16")
+        assert out.contains("option name Clear Hash type button")
         assert out.contains("option name Move Overhead type spin")
+        assert out.contains("hashfull ")
         assert out.contains("uciok\n")
         assert out.contains("readyok\n")
         // Stalemate position was preserved despite malformed FEN after it

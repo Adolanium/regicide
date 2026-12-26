@@ -14,11 +14,15 @@ priv layer UciReporter: regicide.core.search.SearchReporter needs { std.sys.Stdi
     }
 }
 
-/// Job payload sent from the stdin UCI thread to the persistent search worker.
-priv struct SearchJob {
-    board: regicide.core.board.Board
-    limits: regicide.core.search.SearchLimits
-    search_moves: Vec<u32>
+/// Commands dispatched from the stdin UCI thread to the persistent search worker.
+priv enum WorkerMsg {
+    Search {
+        board: regicide.core.board.Board
+        limits: regicide.core.search.SearchLimits
+        search_moves: Vec<u32>
+    }
+    ResizeHash { mb: u64 }
+    ClearHash
 }
 
 priv fn write_out_line(s: str) -> bool needs { std.sys.Stdio } {
@@ -30,39 +34,51 @@ priv fn write_out_line(s: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-/// Persistent search worker running in a scoped task. Emits exactly one `bestmove` per job.
+/// Persistent search worker owning the Transposition Table. Emits exactly one `bestmove` per Search job.
 priv fn search_worker_loop(
     tables: regicide.core.board.Tables,
-    jobs: std.sync.Channel<SearchJob>,
+    jobs: std.sync.Channel<WorkerMsg>,
     done_sink: std.sync.Sink<u64>,
     stop_flag: std.sync.Atomic<bool>
 ) needs { std.sys.Stdio, std.sys.Clock } {
     let st = regicide.core.search.SearchState.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(16)
     loop {
-        let job = try {
+        let msg = try {
             jobs.recv()?
         } catch {
             std.sync.ChannelClosed { .. } => { break },
         }
-        let b = job.board
-        let res = provide { UciReporter } {
-            regicide.core.search.search(mut b, tables, job.limits, job.search_moves, stop_flag, mut st)
+        match move msg {
+            WorkerMsg.ResizeHash { mb } => {
+                tt.resize_mb(mb)
+                let _ = done_sink.send(0)
+            },
+            WorkerMsg.ClearHash => {
+                tt.clear()
+                let _ = done_sink.send(0)
+            },
+            WorkerMsg.Search { board, limits, search_moves } => {
+                let b = board
+                let res = provide { UciReporter } {
+                    regicide.core.search.search(mut b, tables, mut tt, limits, search_moves, stop_flag, mut st)
+                }
+                while limits.infinite && !stop_flag.load(std.sync.Ordering.Acquire) {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+                let out = std.bytes.Bytes.with_capacity(32)
+                out.push_str("bestmove ")
+                out.push_str(regicide.core.types.move_to_uci(res.best_move))
+                out.push_byte('\n')
+                let _ = try {
+                    std.sys.Stdio.write_out(out)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                let _ = done_sink.send(res.nodes)
+            },
         }
-        // In UCI `go infinite`, never emit bestmove until `stop` or `quit` sets stop_flag.
-        while job.limits.infinite && !stop_flag.load(std.sync.Ordering.Acquire) {
-            std.sys.Clock.sleep(std.time.millis(1))
-        }
-        let out = std.bytes.Bytes.with_capacity(32)
-        out.push_str("bestmove ")
-        out.push_str(regicide.core.types.move_to_uci(res.best_move))
-        out.push_byte('\n')
-        let _ = try {
-            std.sys.Stdio.write_out(out)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        let _ = done_sink.send(res.nodes)
     }
 }
 
@@ -241,9 +257,38 @@ pub fn parse_go(
     (lim, smoves)
 }
 
-/// Parse `setoption name <name> value <val>` for supported options.
-priv fn apply_setoption(tokens: [str], mut move_overhead_ms: u64) {
-    // Expect: setoption name Move Overhead value <N>
+priv fn wait_worker_idle(
+    mut worker_busy: bool,
+    stop_flag: std.sync.Atomic<bool>,
+    done_ch: std.sync.Channel<u64>,
+    request_stop: bool
+) {
+    if !worker_busy {
+        while done_ch.try_recv() is .Ok(_) {}
+        return
+    }
+    if request_stop {
+        stop_flag.store(true, std.sync.Ordering.Release)
+    }
+    let _ = try {
+        let _ = done_ch.recv()?
+        true
+    } catch {
+        std.sync.ChannelClosed { .. } => false,
+    }
+    worker_busy = false
+    while done_ch.try_recv() is .Ok(_) {}
+}
+
+/// Apply `setoption name <name> [value <val>]` for supported options (`Hash`, `Clear Hash`, `Move Overhead`).
+priv fn apply_setoption(
+    tokens: [str],
+    mut move_overhead_ms: u64,
+    mut worker_busy: bool,
+    job_sink: std.sync.Sink<WorkerMsg>,
+    done_ch: std.sync.Channel<u64>,
+    stop_flag: std.sync.Atomic<bool>
+) {
     let name_buf = std.bytes.Bytes.with_capacity(32)
     let val_buf = std.bytes.Bytes.with_capacity(32)
     let mode: u8 = 0
@@ -269,30 +314,21 @@ priv fn apply_setoption(tokens: [str], mut move_overhead_ms: u64) {
                 move_overhead_ms = v
             }
         }
+    } else if name == "Hash" || name == "hash" {
+        if parse_u64_opt(val) is .Some(mb) {
+            if mb >= 1 && mb <= 2048 {
+                if job_sink.send(WorkerMsg.ResizeHash { mb }) is .Ok(_) {
+                    worker_busy = true
+                    wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
+                }
+            }
+        }
+    } else if name == "Clear Hash" || name == "clear hash" {
+        if job_sink.send(WorkerMsg.ClearHash) is .Ok(_) {
+            worker_busy = true
+            wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
+        }
     }
-}
-
-priv fn wait_worker_idle(
-    mut worker_busy: bool,
-    stop_flag: std.sync.Atomic<bool>,
-    done_ch: std.sync.Channel<u64>,
-    request_stop: bool
-) {
-    if !worker_busy {
-        while done_ch.try_recv() is .Ok(_) {}
-        return
-    }
-    if request_stop {
-        stop_flag.store(true, std.sync.Ordering.Release)
-    }
-    let _ = try {
-        let _ = done_ch.recv()?
-        true
-    } catch {
-        std.sync.ChannelClosed { .. } => false,
-    }
-    worker_busy = false
-    while done_ch.try_recv() is .Ok(_) {}
 }
 
 /// Process a single UCI command line; returns `true` to quit the UCI loop.
@@ -302,7 +338,7 @@ priv fn dispatch_line(
     mut board: regicide.core.board.Board,
     mut move_overhead_ms: u64,
     mut worker_busy: bool,
-    job_sink: std.sync.Sink<SearchJob>,
+    job_sink: std.sync.Sink<WorkerMsg>,
     done_ch: std.sync.Channel<u64>,
     stop_flag: std.sync.Atomic<bool>
 ) -> bool needs { std.sys.Stdio } {
@@ -313,10 +349,12 @@ priv fn dispatch_line(
     let cmd = tokens[0]
     if cmd == "uci" {
         let v = regicide.core.version()
-        let out = std.bytes.Bytes.with_capacity(192)
+        let out = std.bytes.Bytes.with_capacity(256)
         out.push_str("id name Regicide ")
         out.push_str(v)
         out.push_str("\nid author Adolanium\n")
+        out.push_str("option name Hash type spin default 16 min 1 max 2048\n")
+        out.push_str("option name Clear Hash type button\n")
         out.push_str("option name Move Overhead type spin default 15 min 0 max 5000\n")
         out.push_str("uciok\n")
         let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "uciok\n")
@@ -328,12 +366,16 @@ priv fn dispatch_line(
     }
     if cmd == "setoption" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
-        apply_setoption(tokens, mut move_overhead_ms)
+        apply_setoption(tokens, mut move_overhead_ms, mut worker_busy, job_sink, done_ch, stop_flag)
         return false
     }
     if cmd == "ucinewgame" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
         board = regicide.core.board.Board.startpos(tables)
+        if job_sink.send(WorkerMsg.ClearHash) is .Ok(_) {
+            worker_busy = true
+            wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
+        }
         return false
     }
     if cmd == "position" {
@@ -346,7 +388,6 @@ priv fn dispatch_line(
         return false
     }
     if cmd == "go" {
-        // If a prior search finished naturally, drain its done token; if still running, stop and join it first.
         if worker_busy {
             if done_ch.try_recv() is .Ok(_) {
                 worker_busy = false
@@ -356,12 +397,12 @@ priv fn dispatch_line(
         }
         let (limits, search_moves) = parse_go(tokens, board, tables, move_overhead_ms)
         stop_flag.store(false, std.sync.Ordering.Release)
-        let job = SearchJob {
+        let msg = WorkerMsg.Search {
             board: board.clone(),
             limits,
             search_moves,
         }
-        if job_sink.send(move job) is .Ok(_) {
+        if job_sink.send(move msg) is .Ok(_) {
             worker_busy = true
         }
         return false
@@ -384,7 +425,7 @@ pub fn run_uci_loop() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Task
     let move_overhead_ms: u64 = 15
     let worker_busy = false
 
-    let job_ch: std.sync.Channel<SearchJob> = std.sync.Channel.new(16)
+    let job_ch: std.sync.Channel<WorkerMsg> = std.sync.Channel.new(16)
     let job_sink = job_ch.sink()
     let done_ch: std.sync.Channel<u64> = std.sync.Channel.new(16)
     let done_sink = done_ch.sink()
@@ -402,7 +443,6 @@ pub fn run_uci_loop() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Task
                 std.sys.IoError { .. } => 0,
             }
             if n == 0 {
-                // Flush any trailing line without newline before EOF exit
                 if buf.len() > 0 {
                     let rem = std.text.from_utf8_lossy(buf.view_of())
                     buf.clear()
@@ -411,7 +451,6 @@ pub fn run_uci_loop() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Task
                 break
             }
 
-            // Process every complete line currently buffered (handles LF and CRLF)
             loop {
                 let d = buf.view_of()
                 let nl = std.bytes.find_byte(d, 0, d.len(), '\n')
@@ -428,7 +467,6 @@ pub fn run_uci_loop() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Task
             }
         }
 
-        // Wait cleanly if a non-infinite search was just kicked off right before EOF
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, quit_now)
         std.sync.Sink.close(job_sink)
         std.sync.Channel.close(job_ch)
