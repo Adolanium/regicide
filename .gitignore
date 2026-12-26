@@ -1,0 +1,17 @@
+.blood/
+build/
+target/
+*.profraw
+*.profdata
+*.o
+*.a
+*.dylib
+.DS_Store
+/regicide
+/regicide-*
+/regicide_match
+/regicide_bench
+/regicide_train
+/tmp/
+/artifacts/
+/matches/
