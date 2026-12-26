@@ -940,6 +940,176 @@ pub fn game_status(b: regicide.core.board.Board, t: regicide.core.board.Tables) 
     regicide.core.board.GameStatus.Ongoing
 }
 
+/// Fast, zero-allocation exact legality verifier for a single packed move (e.g. TT move before `gen_legal`).
+/// Guaranteed to agree bit-for-bit with membership in `gen_legal(b, t, list)` even for arbitrary corrupted `u32`.
+@overflow(wrap)
+pub fn is_legal_move(b: regicide.core.board.Board, t: regicide.core.board.Tables, mv: u32) -> bool {
+    if mv == regicide.core.types.MOVE_NONE || (mv & 0xFFFF_0000u32) != 0 {
+        return false
+    }
+    let from = regicide.core.types.move_from(mv)
+    let to = regicide.core.types.move_to(mv)
+    let flags = regicide.core.types.move_flags(mv)
+    if from == to || from >= 64 || to >= 64 || flags == 6 || flags == 7 {
+        return false
+    }
+
+    let us = b.side
+    let them = regicide.core.types.flip_color(us)
+    let us_idx = us.to_u64()
+    let them_idx = them.to_u64()
+    let moving = b.mailbox[from.to_u64()]
+    if moving >= 12 || regicide.core.types.piece_color(moving) != us {
+        return false
+    }
+    let pt = regicide.core.types.piece_type(moving)
+    let target = b.mailbox[to.to_u64()]
+    let all_occ = b.occ[2]
+    let to_bit = regicide.core.types.sq_bb(to)
+    let from_bit = regicide.core.types.sq_bb(from)
+
+    let is_cap = (flags & 4) != 0
+    let is_promo = (flags & 8) != 0
+
+    // Target occupancy & basic flag compatibility
+    if flags == regicide.core.types.FLAG_EP_CAPTURE {
+        if pt != regicide.core.types.PT_PAWN || b.ep_sq != to || target != regicide.core.types.EMPTY {
+            return false
+        }
+    } else if is_cap {
+        if target >= 12 || regicide.core.types.piece_color(target) != them
+            || regicide.core.types.piece_type(target) == regicide.core.types.PT_KING {
+            return false
+        }
+    } else if target != regicide.core.types.EMPTY {
+        return false
+    }
+
+    // Castling special case (verifies rights, empty path, rook presence, and check-free transit)
+    if flags == regicide.core.types.FLAG_KING_CASTLE {
+        if pt != regicide.core.types.PT_KING {
+            return false
+        }
+        if us == regicide.core.types.WHITE {
+            if from != 4 || to != 6 || (b.castling & regicide.core.types.CASTLE_WK) == 0 { return false }
+            if (all_occ & 0x60u64) != 0 || b.mailbox[7] != regicide.core.types.WR { return false }
+            if b.is_sq_attacked(t, 4, them) || b.is_sq_attacked(t, 5, them) || b.is_sq_attacked(t, 6, them) {
+                return false
+            }
+            return true
+        } else {
+            if from != 60 || to != 62 || (b.castling & regicide.core.types.CASTLE_BK) == 0 { return false }
+            if (all_occ & 0x6000_0000_0000_0000u64) != 0 || b.mailbox[63] != regicide.core.types.BR { return false }
+            if b.is_sq_attacked(t, 60, them) || b.is_sq_attacked(t, 61, them) || b.is_sq_attacked(t, 62, them) {
+                return false
+            }
+            return true
+        }
+    }
+    if flags == regicide.core.types.FLAG_QUEEN_CASTLE {
+        if pt != regicide.core.types.PT_KING {
+            return false
+        }
+        if us == regicide.core.types.WHITE {
+            if from != 4 || to != 2 || (b.castling & regicide.core.types.CASTLE_WQ) == 0 { return false }
+            if (all_occ & 0x0Eu64) != 0 || b.mailbox[0] != regicide.core.types.WR { return false }
+            if b.is_sq_attacked(t, 4, them) || b.is_sq_attacked(t, 3, them) || b.is_sq_attacked(t, 2, them) {
+                return false
+            }
+            return true
+        } else {
+            if from != 60 || to != 58 || (b.castling & regicide.core.types.CASTLE_BQ) == 0 { return false }
+            if (all_occ & 0x0E00_0000_0000_0000u64) != 0 || b.mailbox[56] != regicide.core.types.BR { return false }
+            if b.is_sq_attacked(t, 60, them) || b.is_sq_attacked(t, 59, them) || b.is_sq_attacked(t, 58, them) {
+                return false
+            }
+            return true
+        }
+    }
+
+    // Piece movement geometry
+    if pt == regicide.core.types.PT_PAWN {
+        let from_r = from >> 3
+        let to_r = to >> 3
+        let promo_rank: u8 = if us == regicide.core.types.WHITE { 7 } else { 0 }
+        if is_promo != (to_r == promo_rank) {
+            return false
+        }
+        if flags == regicide.core.types.FLAG_DOUBLE_PAWN {
+            if us == regicide.core.types.WHITE {
+                if from_r != 1 || to != from + 16 || b.mailbox[(from + 8).to_u64()] != regicide.core.types.EMPTY {
+                    return false
+                }
+            } else {
+                if from_r != 6 || to + 16 != from || b.mailbox[(from - 8).to_u64()] != regicide.core.types.EMPTY {
+                    return false
+                }
+            }
+        } else if is_cap {
+            if (t.attacks.pawn(us, from) & to_bit) == 0 {
+                return false
+            }
+            if flags == regicide.core.types.FLAG_EP_CAPTURE {
+                let cap_sq = if us == regicide.core.types.WHITE { to - 8 } else { to + 8 }
+                let expected_ep_pawn = if us == regicide.core.types.WHITE { regicide.core.types.BP } else { regicide.core.types.WP }
+                if b.mailbox[cap_sq.to_u64()] != expected_ep_pawn {
+                    return false
+                }
+            }
+        } else {
+            if us == regicide.core.types.WHITE {
+                if to != from + 8 { return false }
+            } else {
+                if to + 8 != from { return false }
+            }
+        }
+    } else {
+        if is_promo || flags == regicide.core.types.FLAG_DOUBLE_PAWN {
+            return false
+        }
+        if pt == regicide.core.types.PT_KNIGHT {
+            if (t.attacks.knight[from.to_u64()] & to_bit) == 0 { return false }
+        } else if pt == regicide.core.types.PT_BISHOP {
+            if (t.attacks.bishop(from, all_occ) & to_bit) == 0 { return false }
+        } else if pt == regicide.core.types.PT_ROOK {
+            if (t.attacks.rook(from, all_occ) & to_bit) == 0 { return false }
+        } else if pt == regicide.core.types.PT_QUEEN {
+            if ((t.attacks.bishop(from, all_occ) | t.attacks.rook(from, all_occ)) & to_bit) == 0 { return false }
+        } else if pt == regicide.core.types.PT_KING {
+            if (t.attacks.king[from.to_u64()] & to_bit) == 0 { return false }
+        } else {
+            return false
+        }
+    }
+
+    // Exact king safety check on post-move occupancy (zero board mutation!)
+    let them_base = them_idx * 6
+    let ksq = if pt == regicide.core.types.PT_KING { to } else { b.king_sq[us_idx] }
+    let removed_enemy_mask = if flags == regicide.core.types.FLAG_EP_CAPTURE {
+        let cap_sq = if us == regicide.core.types.WHITE { to - 8 } else { to + 8 }
+        regicide.core.types.sq_bb(cap_sq)
+    } else {
+        to_bit
+    }
+    let post_occ = if flags == regicide.core.types.FLAG_EP_CAPTURE {
+        (all_occ ^ from_bit ^ removed_enemy_mask) | to_bit
+    } else {
+        (all_occ ^ from_bit) | to_bit
+    }
+
+    let ep = b.pieces[them_base] & (~removed_enemy_mask)
+    if (t.attacks.pawn(us, ksq) & ep) != 0 { return false }
+    let en = b.pieces[them_base + 1] & (~removed_enemy_mask)
+    if (t.attacks.knight[ksq.to_u64()] & en) != 0 { return false }
+    let ek = b.pieces[them_base + 5]
+    if (t.attacks.king[ksq.to_u64()] & ek) != 0 { return false }
+    let ebq = (b.pieces[them_base + 2] | b.pieces[them_base + 4]) & (~removed_enemy_mask)
+    if (t.attacks.bishop(ksq, post_occ) & ebq) != 0 { return false }
+    let erq = (b.pieces[them_base + 3] | b.pieces[them_base + 4]) & (~removed_enemy_mask)
+    if (t.attacks.rook(ksq, post_occ) & erq) != 0 { return false }
+    true
+}
+
 /// Bulk-counting perft (legal leaf nodes, draw adjudication disabled).
 pub fn perft(mut b: regicide.core.board.Board, t: regicide.core.board.Tables, depth: u32) -> u64 {
     if depth == 0 {

@@ -27,6 +27,12 @@ pub struct SearchConfig {
     pub use_lmr: bool = true
     pub use_extensions: bool = true
     pub use_classical_eval: bool = true
+    pub use_corrhist: bool = true
+    pub use_singular: bool = true
+    pub use_probcut: bool = true
+    pub use_cap_cont_hist: bool = true
+    pub use_staged_tt: bool = true
+    pub use_cut_node_lmr: bool = true
 }
 
 /// Search limits derived from UCI `go` parameters.
@@ -135,6 +141,10 @@ pub fn format_info_line(info: SearchInfo) -> str {
 
 const HISTORY_MAX: i32 = 16384
 const CONT_STRIDE: u64 = 384 // 6 piece types * 64 squares
+const CORR_SIZE: u64 = 16384
+const CORR_MASK: u64 = 16383
+const CORR_GRAIN: i32 = 128
+const CORR_MAX: i32 = 12288 // +/- 96 cp max pawn-structure eval correction
 const MAX_EXTENSIONS: u32 = 12
 
 /// Reusable per-search scratch state (allocated once; zero per-node allocations).
@@ -151,11 +161,13 @@ pub struct SearchState {
     pub cfg: SearchConfig
     pub pv_table: Vec<u32>
     pub pv_len: [u64; 128]
-    // Move ordering heuristics
+    // Move ordering & evaluation correction heuristics
     pub killers: [u32; 256]          // [ply * 2 + slot]
     pub countermoves: Vec<u32>       // [2 * 4096]
     pub history: Vec<i16>            // [2 * 4096] butterfly history
-    pub cont_history: Vec<i16>       // [12 * 64 * 6 * 64] continuation history
+    pub cont_history: Vec<i16>       // [12 * 64 * 6 * 64] 1-ply & 2-ply continuation history
+    pub cap_history: Vec<i16>        // [12 * 64 * 6] capture history (piece, to, captured_pt)
+    pub pawn_corrhist: Vec<i16>      // [2 * 16384] pawn-hash evaluation correction history
     pub prev_move: [u32; 128]        // move played to reach ply
     pub prev_piece: [u8; 128]        // colored piece (0..11) moved to reach ply
     pub eval_stack: [i32; 128]       // static eval per ply for `improving` detection
@@ -183,6 +195,16 @@ pub fn SearchState.new() -> SearchState {
     let cont_history: Vec<i16> = Vec.with_capacity(cont_size)
     for _ in 0..cont_size {
         cont_history.push(0)
+    }
+    let cap_size: u64 = 12 * 64 * 6
+    let cap_history: Vec<i16> = Vec.with_capacity(cap_size)
+    for _ in 0..cap_size {
+        cap_history.push(0)
+    }
+    let corr_total: u64 = 2 * CORR_SIZE
+    let pawn_corrhist: Vec<i16> = Vec.with_capacity(corr_total)
+    for _ in 0..corr_total {
+        pawn_corrhist.push(0)
     }
     // Derive logarithmic LMR reduction table in pure Blood
     let lmr_table: Vec<u8> = Vec.with_capacity(4096)
@@ -215,6 +237,8 @@ pub fn SearchState.new() -> SearchState {
         countermoves,
         history,
         cont_history,
+        cap_history,
+        pawn_corrhist,
         prev_move: [0; 128],
         prev_piece: [regicide.core.types.EMPTY; 128],
         eval_stack: [regicide.core.types.SCORE_NONE; 128],
@@ -225,7 +249,7 @@ pub fn SearchState.new() -> SearchState {
     }
 }
 
-/// Clear all move ordering heuristics (on `ucinewgame`).
+/// Clear all move ordering & evaluation correction heuristics (on `ucinewgame`).
 pub fn SearchState.clear_heuristics(mut st: SearchState) {
     for i in 0..256 {
         st.killers[i] = 0
@@ -239,6 +263,12 @@ pub fn SearchState.clear_heuristics(mut st: SearchState) {
     for i in 0..st.cont_history.len() {
         st.cont_history[i] = 0
     }
+    for i in 0..st.cap_history.len() {
+        st.cap_history[i] = 0
+    }
+    for i in 0..st.pawn_corrhist.len() {
+        st.pawn_corrhist[i] = 0
+    }
 }
 
 priv fn decay_heuristics(mut st: SearchState) {
@@ -250,6 +280,9 @@ priv fn decay_heuristics(mut st: SearchState) {
     }
     for i in 0..st.cont_history.len() {
         st.cont_history[i] = (st.cont_history[i].to_i32() >> 1).to_i16()
+    }
+    for i in 0..st.cap_history.len() {
+        st.cap_history[i] = (st.cap_history[i].to_i32() >> 1).to_i16()
     }
 }
 
@@ -277,9 +310,9 @@ pub fn compute_deadlines_ns(limits: SearchLimits, side: u8, now_ns: u64) -> (u64
         let rem = if my_time > ov + 2 { my_time - ov } else { 1 }
         let mtg = if limits.movestogo > 0 { limits.movestogo } else { 26 }
         let base = rem / mtg + (my_inc * 3) / 4
-        let max_soft = if rem / 2 > 1 { rem / 2 } else { 1 }
+        let max_soft = if rem / 3 > 1 { rem / 3 } else { 1 }
         let soft_ms = if base < 1 { 1 } else if base > max_soft { max_soft } else { base }
-        let max_hard = if (rem * 3) / 4 > 1 { (rem * 3) / 4 } else { 1 }
+        let max_hard = if rem / 2 > 1 { rem / 2 } else { 1 }
         let hard_raw = soft_ms * 3
         let hard_ms = if hard_raw < soft_ms { soft_ms } else if hard_raw > max_hard { max_hard } else { hard_raw }
         return (now_ns + soft_ms * 1_000_000, now_ns + hard_ms * 1_000_000)
@@ -327,7 +360,7 @@ priv fn check_stop(mut st: SearchState, stop_flag: std.sync.Atomic<bool>) -> boo
         st.stopped = true
         return true
     }
-    if (st.nodes & 1023) == 0 {
+    if (st.nodes & 511) == 0 {
         if stop_flag.load(std.sync.Ordering.Relaxed) {
             st.stopped = true
             return true
@@ -342,6 +375,7 @@ priv fn check_stop(mut st: SearchState, stop_flag: std.sync.Atomic<bool>) -> boo
 
 /// Gravity-clamped history update: `entry += bonus - entry * |bonus| / HISTORY_MAX`.
 @inline(always)
+@overflow(wrap)
 priv fn gravity_update(cur: i16, bonus: i32) -> i16 {
     let clamped = if bonus > HISTORY_MAX { HISTORY_MAX } else if bonus < -HISTORY_MAX { -HISTORY_MAX } else { bonus }
     let abs_b = if clamped < 0 { -clamped } else { clamped }
@@ -350,7 +384,6 @@ priv fn gravity_update(cur: i16, bonus: i32) -> i16 {
     if next > HISTORY_MAX { HISTORY_MAX.to_i16() } else if next < -HISTORY_MAX { (-HISTORY_MAX).to_i16() } else { next.to_i16() }
 }
 
-@inline(always)
 priv fn update_quiet_history(
     mut st: SearchState,
     side: u8,
@@ -373,22 +406,41 @@ priv fn update_quiet_history(
             st.cont_history[c_idx] = gravity_update(st.cont_history[c_idx], bonus)
         }
     }
+    if st.cfg.use_cap_cont_hist && ply >= 2 && moving_pt < 6 {
+        let pp2 = st.prev_piece[ply - 1]
+        let pm2 = st.prev_move[ply - 1]
+        if pp2 < 12 && pm2 != regicide.core.types.MOVE_NONE {
+            let pto2 = regicide.core.types.move_to(pm2).to_u64()
+            let c_idx2 = (pp2.to_u64() * 64 + pto2) * CONT_STRIDE + moving_pt.to_u64() * 64 + to
+            st.cont_history[c_idx2] = gravity_update(st.cont_history[c_idx2], bonus)
+        }
+    }
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn quiet_history_score(b: regicide.core.board.Board, st: SearchState, mv: u32, ply: u64) -> i32 {
     let from = regicide.core.types.move_from(mv).to_u64()
     let to = regicide.core.types.move_to(mv).to_u64()
     let h = st.history[b.side.to_u64() * 4096 + from * 64 + to].to_i32()
-    if ply > 0 {
-        let pp = st.prev_piece[ply]
-        let pm = st.prev_move[ply]
-        if pp < 12 && pm != regicide.core.types.MOVE_NONE {
-            let mpt = regicide.core.types.piece_type(b.mailbox[from])
-            if mpt < 6 {
+    let mpt = regicide.core.types.piece_type(b.mailbox[from])
+    if mpt < 6 {
+        if ply > 0 {
+            let pp = st.prev_piece[ply]
+            let pm = st.prev_move[ply]
+            if pp < 12 && pm != regicide.core.types.MOVE_NONE {
                 let pto = regicide.core.types.move_to(pm).to_u64()
                 let c_idx = (pp.to_u64() * 64 + pto) * CONT_STRIDE + mpt.to_u64() * 64 + to
-                return h + st.cont_history[c_idx].to_i32()
+                h += st.cont_history[c_idx].to_i32()
+            }
+        }
+        if st.cfg.use_cap_cont_hist && ply >= 2 {
+            let pp2 = st.prev_piece[ply - 1]
+            let pm2 = st.prev_move[ply - 1]
+            if pp2 < 12 && pm2 != regicide.core.types.MOVE_NONE {
+                let pto2 = regicide.core.types.move_to(pm2).to_u64()
+                let c_idx2 = (pp2.to_u64() * 64 + pto2) * CONT_STRIDE + mpt.to_u64() * 64 + to
+                h += st.cont_history[c_idx2].to_i32()
             }
         }
     }
@@ -396,6 +448,64 @@ priv fn quiet_history_score(b: regicide.core.board.Board, st: SearchState, mv: u
 }
 
 @inline(always)
+priv fn captured_piece_type(b: regicide.core.board.Board, mv: u32) -> u8 {
+    let flags = regicide.core.types.move_flags(mv)
+    if flags == regicide.core.types.FLAG_EP_CAPTURE {
+        return regicide.core.types.PT_PAWN
+    }
+    let to = regicide.core.types.move_to(mv).to_u64()
+    let vic = b.mailbox[to]
+    if vic < 12 { regicide.core.types.piece_type(vic) } else { regicide.core.types.PT_PAWN }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn update_cap_history(mut st: SearchState, moving_piece: u8, to: u64, vic_pt: u8, bonus: i32) {
+    if moving_piece < 12 && vic_pt < 6 {
+        let idx = (moving_piece.to_u64() * 64 + to) * 6 + vic_pt.to_u64()
+        st.cap_history[idx] = gravity_update(st.cap_history[idx], bonus)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cap_history_score(st: SearchState, moving_piece: u8, to: u64, vic_pt: u8) -> i32 {
+    if moving_piece < 12 && vic_pt < 6 {
+        let idx = (moving_piece.to_u64() * 64 + to) * 6 + vic_pt.to_u64()
+        st.cap_history[idx].to_i32()
+    } else {
+        0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn apply_corrhist(b: regicide.core.board.Board, st: SearchState, raw_eval: i32) -> i32 {
+    if !st.cfg.use_corrhist {
+        return raw_eval
+    }
+    let idx = b.side.to_u64() * CORR_SIZE + (b.pawn_hash & CORR_MASK)
+    let corr = st.pawn_corrhist[idx].to_i32() / CORR_GRAIN
+    let adj = raw_eval + corr
+    let hi = regicide.core.types.SCORE_MATE_BOUND - 100
+    if adj > hi { hi } else if adj < -hi { -hi } else { adj }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn update_corrhist(b: regicide.core.board.Board, mut st: SearchState, depth: u32, diff: i32) {
+    let clamped_diff = if diff > 160 { 160 } else if diff < -160 { -160 } else { diff }
+    let scaled_err = clamped_diff * CORR_GRAIN
+    let d_i = depth.to_i32()
+    let w_raw = d_i * d_i + 1
+    let weight = if w_raw > 64 { 64 } else { w_raw }
+    let idx = b.side.to_u64() * CORR_SIZE + (b.pawn_hash & CORR_MASK)
+    let cur = st.pawn_corrhist[idx].to_i32()
+    let next = (cur * (1024 - weight) + scaled_err * weight) / 1024
+    let clamped = if next > CORR_MAX { CORR_MAX } else if next < -CORR_MAX { -CORR_MAX } else { next }
+    st.pawn_corrhist[idx] = clamped.to_i16()
+}
+
 priv fn score_move_full(
     b: regicide.core.board.Board,
     t: regicide.core.board.Tables,
@@ -413,13 +523,14 @@ priv fn score_move_full(
     let is_promo = (flags & 8) != 0
 
     if is_cap {
+        let from = regicide.core.types.move_from(mv)
+        let to = regicide.core.types.move_to(mv)
+        let moving_piece = b.mailbox[from.to_u64()]
+        let vic_pt = captured_piece_type(b, mv)
         let mvv_lva: i32 = if flags == regicide.core.types.FLAG_EP_CAPTURE {
             1500
         } else {
-            let to = regicide.core.types.move_to(mv)
-            let from = regicide.core.types.move_from(mv)
-            let vic_pt = regicide.core.types.piece_type(b.mailbox[to.to_u64()])
-            let att_pt = regicide.core.types.piece_type(b.mailbox[from.to_u64()])
+            let att_pt = regicide.core.types.piece_type(moving_piece)
             let v_val = if vic_pt < 6 { regicide.core.eval.PIECE_VAL[vic_pt.to_u64()] } else { 100 }
             let a_val = if att_pt < 6 { regicide.core.eval.PIECE_VAL[att_pt.to_u64()] } else { 100 }
             v_val * 16 - a_val
@@ -430,11 +541,16 @@ priv fn score_move_full(
         } else {
             0
         }
+        let ch_bonus = if st.cfg.use_cap_cont_hist {
+            cap_history_score(st, moving_piece, to.to_u64(), vic_pt) / 16
+        } else {
+            0
+        }
         if st.cfg.use_ordering_heuristics {
             if regicide.core.see.see_ge(b, t, mv, 0) {
-                return 1000000 + mvv_lva + promo_add
+                return 1000000 + mvv_lva + promo_add + ch_bonus
             }
-            return -100000 + mvv_lva + promo_add
+            return -100000 + mvv_lva + promo_add + ch_bonus
         }
         return 100000 + mvv_lva + promo_add
     }
@@ -490,14 +606,19 @@ priv fn score_qmove(b: regicide.core.board.Board, mv: u32, tt_move: u32) -> i32 
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn pick_best_move(mut moves: [u32; 256], mut scores: [i32; 256], idx: u64, count: u64) -> u32 {
+    let n = if count > 256 { 256 } else { count }
     let best_i = idx
     let best_s = scores[idx]
-    for j in (idx + 1)..count {
-        if scores[j] > best_s {
-            best_s = scores[j]
+    let j = idx + 1
+    while j < n {
+        let sj = scores[j]
+        if sj > best_s {
+            best_s = sj
             best_i = j
         }
+        j += 1
     }
     if best_i != idx {
         let tm = moves[idx]
@@ -519,7 +640,8 @@ priv fn eval_pos(b: regicide.core.board.Board, t: regicide.core.board.Tables, cf
     }
 }
 
-/// Quiescence search with TT probe/store and SEE losing-capture pruning.
+/// Quiescence search with TT probe/store, delta pruning, and SEE losing-capture pruning.
+@overflow(wrap)
 priv fn qsearch(
     mut b: regicide.core.board.Board,
     t: regicide.core.board.Tables,
@@ -574,12 +696,13 @@ priv fn qsearch(
     let list = regicide.core.types.MoveList.new()
 
     if !in_check {
-        let stand_pat = if tt_eval != regicide.core.types.SCORE_NONE {
+        let raw_stand = if tt_eval != regicide.core.types.SCORE_NONE {
             tt_eval
         } else {
             eval_pos(b, t, st.cfg)
         }
-        static_eval = stand_pat
+        static_eval = raw_stand
+        let stand_pat = apply_corrhist(b, st, raw_stand)
         if stand_pat >= beta {
             return stand_pat
         }
@@ -603,7 +726,14 @@ priv fn qsearch(
     let best_move = regicide.core.types.MOVE_NONE
     for i in 0..list.count {
         let mv = pick_best_move(mut list.moves, mut scores, i, list.count)
-        if !in_check && st.cfg.use_qsearch_see_pruning && !regicide.core.types.move_is_promo(mv) {
+        let is_promo = regicide.core.types.move_is_promo(mv)
+        if !in_check && st.cfg.use_qsearch_see_pruning && !is_promo {
+            // Delta pruning: skip captures that cannot plausibly raise alpha even without recapture
+            let vic_pt = captured_piece_type(b, mv)
+            let vic_val = if vic_pt < 6 { regicide.core.eval.PIECE_VAL[vic_pt.to_u64()] } else { 100 }
+            if best_score + vic_val + 220 < alpha && alpha > -regicide.core.types.SCORE_MATE_BOUND {
+                continue
+            }
             if !regicide.core.see.see_ge(b, t, mv, 0) {
                 continue
             }
@@ -639,8 +769,125 @@ priv fn qsearch(
     best_score
 }
 
-/// Selective Principal Variation Search with TT, RFP, Razoring, Guarded NMP, IIR,
-/// Futility/LMP/SEE pruning, logarithmic LMR, and capped check extensions.
+/// Out-of-line ProbCut helper so `pc_list` & `pc_scores` (2 KiB) never bloat `pvs`'s recursive stack frame.
+@inline(never)
+@overflow(wrap)
+priv fn try_probcut(
+    mut b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    mut tt: regicide.core.tt.TranspositionTable,
+    mut st: SearchState,
+    stop_flag: std.sync.Atomic<bool>,
+    depth: u32,
+    ply: u64,
+    beta: i32,
+    eval: i32,
+    raw_eval: i32,
+    tt_move: u32,
+    next_ext_count: u32,
+    cut_node: bool,
+    safe_tt_cutoff: bool
+) -> Option<i32> needs { SearchClock } {
+    let pc_beta = beta + 220
+    let pc_depth = depth - 4
+    let pc_list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_tactical(b, t, mut pc_list)
+    if pc_list.count == 0 {
+        return .None
+    }
+    let pc_scores: [i32; 256] = [0; 256]
+    for i in 0..pc_list.count {
+        pc_scores[i] = score_qmove(b, pc_list.moves[i], tt_move)
+    }
+    let raw_thresh = pc_beta - eval
+    let see_thresh = if raw_thresh > 1 { raw_thresh } else { 1 }
+    for i in 0..pc_list.count {
+        let pmv = pick_best_move(mut pc_list.moves, mut pc_scores, i, pc_list.count)
+        if !regicide.core.see.see_ge(b, t, pmv, see_thresh) {
+            continue
+        }
+        let pm_piece = b.mailbox[regicide.core.types.move_from(pmv).to_u64()]
+        if ply + 1 < regicide.core.types.MAX_PLY {
+            st.prev_move[ply + 1] = pmv
+            st.prev_piece[ply + 1] = pm_piece
+        }
+        b.make_move(t, pmv)
+        let qv = -qsearch(mut b, t, mut tt, mut st, stop_flag, ply + 1, -pc_beta, -pc_beta + 1)
+        let pv_sc = if !st.stopped && qv >= pc_beta {
+            -pvs(mut b, t, mut tt, mut st, stop_flag, pc_depth, ply + 1, -pc_beta, -pc_beta + 1, false, true, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
+        } else {
+            qv
+        }
+        b.unmake_move()
+        if st.stopped {
+            return .Some(0)
+        }
+        if pv_sc >= pc_beta {
+            if st.cfg.use_tt && safe_tt_cutoff {
+                let d8: u8 = if pc_depth + 1 > 255 { 255 } else { (pc_depth + 1).to_u8() }
+                tt.store(b.hash, pmv, pv_sc, raw_eval, d8, regicide.core.tt.BOUND_LOWER, ply)
+            }
+            return .Some(pv_sc)
+        }
+    }
+    .None
+}
+
+/// Out-of-line beta-cutoff history/killer/countermove updater to keep `pvs` compact and spill-free.
+@inline(never)
+@overflow(wrap)
+priv fn record_cutoff_heuristics(
+    b: regicide.core.board.Board,
+    mut st: SearchState,
+    mv: u32,
+    depth: u32,
+    ply: u64,
+    is_quiet: bool,
+    is_cap: bool,
+    moving_piece: u8,
+    moving_pt: u8,
+    vic_pt: u8,
+    quiet_tried: [u32; 64],
+    quiet_pts: [u8; 64],
+    quiet_count: u64,
+    cap_tried_piece: [u8; 32],
+    cap_tried_to: [u8; 32],
+    cap_tried_vic: [u8; 32],
+    cap_count: u64
+) {
+    let kbase = ply * 2
+    let d_i = depth.to_i32()
+    let raw_bonus = d_i * d_i * 16
+    let bonus = if raw_bonus > 2000 { 2000 } else { raw_bonus }
+    if is_quiet && st.cfg.use_ordering_heuristics {
+        if st.killers[kbase] != mv {
+            st.killers[kbase + 1] = st.killers[kbase]
+            st.killers[kbase] = mv
+        }
+        if ply > 0 && st.prev_move[ply] != regicide.core.types.MOVE_NONE {
+            let pm = st.prev_move[ply]
+            let pf = regicide.core.types.move_from(pm).to_u64()
+            let pt = regicide.core.types.move_to(pm).to_u64()
+            st.countermoves[b.side.to_u64() * 4096 + pf * 64 + pt] = mv
+        }
+        update_quiet_history(mut st, b.side, mv, moving_pt, ply, bonus)
+        for q in 0..quiet_count {
+            update_quiet_history(mut st, b.side, quiet_tried[q], quiet_pts[q], ply, -bonus)
+        }
+    } else if is_cap && st.cfg.use_cap_cont_hist {
+        update_cap_history(mut st, moving_piece, regicide.core.types.move_to(mv).to_u64(), vic_pt, bonus)
+    }
+    if st.cfg.use_cap_cont_hist {
+        for c in 0..cap_count {
+            update_cap_history(mut st, cap_tried_piece[c], cap_tried_to[c].to_u64(), cap_tried_vic[c], -bonus)
+        }
+    }
+}
+
+/// Selective Principal Variation Search with TT, Pawn Correction History, RFP, Razoring,
+/// Guarded NMP, ProbCut, IIR, Staged TT-First, Singular Extensions / Multi-Cut,
+/// Futility/LMP/SEE pruning, logarithmic cut-node LMR, and capped extensions.
+@overflow(wrap)
 priv fn pvs(
     mut b: regicide.core.board.Board,
     t: regicide.core.board.Tables,
@@ -653,7 +900,9 @@ priv fn pvs(
     beta: i32,
     is_pv: bool,
     can_null: bool,
-    ext_count: u32
+    ext_count: u32,
+    excluded_move: u32,
+    cut_node: bool
 ) -> i32 needs { SearchClock } {
     st.pv_len[ply] = 0
     if ply.to_u32() > st.seldepth {
@@ -666,7 +915,7 @@ priv fn pvs(
         return 0
     }
     if ply >= regicide.core.types.MAX_PLY - 1 {
-        return eval_pos(b, t, st.cfg)
+        return apply_corrhist(b, st, eval_pos(b, t, st.cfg))
     }
 
     let depth = depth_in
@@ -688,19 +937,22 @@ priv fn pvs(
     let tt_move = regicide.core.types.MOVE_NONE
     let tt_eval = regicide.core.types.SCORE_NONE
     let tt_score: i32 = 0
+    let tt_depth: u32 = 0
     let tt_bound = regicide.core.tt.BOUND_NONE
     let tt_hit_flag = false
     let safe_tt_cutoff = b.halfmove < 80
+    let is_singular_search = excluded_move != regicide.core.types.MOVE_NONE
 
-    if st.cfg.use_tt {
+    if st.cfg.use_tt && !is_singular_search {
         let hit = tt.probe(b.hash, ply)
         if hit.found {
             tt_hit_flag = true
             tt_move = hit.best_move
             tt_eval = hit.static_eval
             tt_score = hit.score
+            tt_depth = hit.depth.to_u32()
             tt_bound = hit.bound
-            if !is_pv && safe_tt_cutoff && hit.depth.to_u32() >= depth {
+            if !is_pv && safe_tt_cutoff && tt_depth >= depth {
                 if hit.bound == regicide.core.tt.BOUND_EXACT {
                     return hit.score
                 }
@@ -714,8 +966,9 @@ priv fn pvs(
         }
     }
 
-    // Static evaluation & improving detection (skipped in check)
+    // Static evaluation, pawn correction history & improving detection (skipped in check)
     let raw_eval: i32 = regicide.core.types.SCORE_NONE
+    let corrected: i32 = regicide.core.types.SCORE_NONE
     let eval: i32 = regicide.core.types.SCORE_NONE
     let improving = false
     if !in_check {
@@ -724,7 +977,8 @@ priv fn pvs(
         } else {
             eval_pos(b, t, st.cfg)
         }
-        eval = raw_eval
+        corrected = apply_corrhist(b, st, raw_eval)
+        eval = corrected
         if tt_hit_flag {
             if tt_bound == regicide.core.tt.BOUND_EXACT
                 || (tt_bound == regicide.core.tt.BOUND_LOWER && tt_score > eval)
@@ -732,73 +986,185 @@ priv fn pvs(
                 eval = tt_score
             }
         }
-        st.eval_stack[ply] = raw_eval
+        st.eval_stack[ply] = corrected
         if ply >= 2 && st.eval_stack[ply - 2] != regicide.core.types.SCORE_NONE {
-            improving = raw_eval > st.eval_stack[ply - 2]
+            improving = corrected > st.eval_stack[ply - 2]
         }
     } else {
         st.eval_stack[ply] = regicide.core.types.SCORE_NONE
     }
 
-    // 1. Reverse Futility Pruning (Static Null Move)
-    if st.cfg.use_rfp && !is_pv && !in_check && depth <= 7
-        && beta > -regicide.core.types.SCORE_MATE_BOUND && beta < regicide.core.types.SCORE_MATE_BOUND {
-        let rfp_margin = 85 * depth.to_i32() - (if improving { 20 } else { 0 })
-        if eval - rfp_margin >= beta {
-            return eval
-        }
-    }
-
-    // 2. Razoring (conservative quadratic margin so tactical queen-sac checkmates are never pruned)
-    if st.cfg.use_razoring && !is_pv && !in_check && depth <= 2
-        && alpha > -regicide.core.types.SCORE_MATE_BOUND && alpha < regicide.core.types.SCORE_MATE_BOUND {
-        let d_i = depth.to_i32()
-        if eval + 450 + 280 * d_i * d_i <= alpha {
-            let qsc = qsearch(mut b, t, mut tt, mut st, stop_flag, ply, alpha, alpha + 1)
-            if st.stopped { return 0 }
-            if qsc <= alpha {
-                return qsc
+    if !is_singular_search {
+        // 1. Reverse Futility Pruning (Static Null Move)
+        if st.cfg.use_rfp && !is_pv && !in_check && depth <= 7
+            && beta > -regicide.core.types.SCORE_MATE_BOUND && beta < regicide.core.types.SCORE_MATE_BOUND {
+            let rfp_margin = 85 * depth.to_i32() - (if improving { 20 } else { 0 })
+            if eval - rfp_margin >= beta {
+                return eval
             }
         }
+
+        // 2. Razoring (conservative quadratic margin so tactical queen-sac checkmates are never pruned)
+        if st.cfg.use_razoring && !is_pv && !in_check && depth <= 2
+            && alpha > -regicide.core.types.SCORE_MATE_BOUND && alpha < regicide.core.types.SCORE_MATE_BOUND {
+            let d_i = depth.to_i32()
+            if eval + 450 + 280 * d_i * d_i <= alpha {
+                let qsc = qsearch(mut b, t, mut tt, mut st, stop_flag, ply, alpha, alpha + 1)
+                if st.stopped { return 0 }
+                if qsc <= alpha {
+                    return qsc
+                }
+            }
+        }
+
+        // 3. Guarded Null Move Pruning (with non-pawn zugzwang protection + high-depth verification)
+        if st.cfg.use_nmp && !is_pv && !in_check && can_null && depth >= 3
+            && eval >= beta && beta > -regicide.core.types.SCORE_MATE_BOUND
+            && b.has_non_pawn_material(b.side) {
+            let bonus_r = (eval - beta) / 200
+            let clamped_bonus = if bonus_r > 3 { 3 } else if bonus_r < 0 { 0 } else { bonus_r }
+            let r: u32 = 3 + depth / 4 + clamped_bonus.to_u32()
+            let next_d: u32 = if depth > 1 + r { depth - 1 - r } else { 0 }
+
+            if ply + 1 < regicide.core.types.MAX_PLY {
+                st.prev_move[ply + 1] = regicide.core.types.MOVE_NONE
+                st.prev_piece[ply + 1] = regicide.core.types.EMPTY
+            }
+            b.make_null_move(t)
+            let nsc = -pvs(mut b, t, mut tt, mut st, stop_flag, next_d, ply + 1, -beta, -beta + 1, false, false, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
+            b.unmake_null_move()
+            if st.stopped {
+                return 0
+            }
+            if nsc >= beta {
+                let ret_sc = if nsc > regicide.core.types.SCORE_MATE_BOUND { beta } else { nsc }
+                if depth >= 12 {
+                    let vsc = pvs(mut b, t, mut tt, mut st, stop_flag, next_d, ply, beta - 1, beta, false, false, next_ext_count, regicide.core.types.MOVE_NONE, false)
+                    if st.stopped { return 0 }
+                    if vsc >= beta {
+                        return ret_sc
+                    }
+                } else {
+                    return ret_sc
+                }
+            }
+        }
+
+        // 4. ProbCut: out-of-line shallow tactical verification (keeps `pvs` stack frame half-sized)
+        if st.cfg.use_probcut && !is_pv && !in_check && depth >= 6
+            && beta > -regicide.core.types.SCORE_MATE_BOUND + 300
+            && beta < regicide.core.types.SCORE_MATE_BOUND - 300 {
+            let pc_beta = beta + 220
+            let pc_depth = depth - 4
+            let tt_blocks_pc = tt_hit_flag && tt_depth >= pc_depth && tt_score < pc_beta
+                && (tt_bound == regicide.core.tt.BOUND_UPPER || tt_bound == regicide.core.tt.BOUND_EXACT)
+            if !tt_blocks_pc {
+                if try_probcut(mut b, t, mut tt, mut st, stop_flag, depth, ply, beta, eval, raw_eval, tt_move, next_ext_count, cut_node, safe_tt_cutoff) is .Some(pc_sc) {
+                    return pc_sc
+                }
+            }
+        }
+
+        // 5. Internal Iterative Reductions (IIR)
+        if st.cfg.use_iir && depth >= 4 && tt_move == regicide.core.types.MOVE_NONE && !in_check {
+            depth -= 1
+        }
     }
 
-    // 3. Guarded Null Move Pruning (with non-pawn zugzwang protection + high-depth verification)
-    if st.cfg.use_nmp && !is_pv && !in_check && can_null && depth >= 3
-        && eval >= beta && beta > -regicide.core.types.SCORE_MATE_BOUND
-        && b.has_non_pawn_material(b.side) {
-        let bonus_r = (eval - beta) / 200
-        let clamped_bonus = if bonus_r > 3 { 3 } else if bonus_r < 0 { 0 } else { bonus_r }
-        let r: u32 = 3 + depth / 4 + clamped_bonus.to_u32()
-        let next_d: u32 = if depth > 1 + r { depth - 1 - r } else { 0 }
+    let want_singular = st.cfg.use_singular && !is_singular_search && !in_check && ply > 0 && depth >= 8
+        && tt_hit_flag && tt_move != regicide.core.types.MOVE_NONE
+        && tt_depth + 3 >= depth
+        && (tt_bound == regicide.core.tt.BOUND_LOWER || tt_bound == regicide.core.tt.BOUND_EXACT)
+        && tt_score > -regicide.core.types.SCORE_MATE_BOUND + 150
+        && tt_score < regicide.core.types.SCORE_MATE_BOUND - 150
+
+    let best_score: i32 = -regicide.core.types.SCORE_INF
+    let best_move = regicide.core.types.MOVE_NONE
+    let child_base = (ply + 1) * 128
+    let my_base = ply * 128
+    let quiet_tried: [u32; 64] = [0; 64]
+    let quiet_pts: [u8; 64] = [0; 64]
+    let quiet_count: u64 = 0
+    let cap_tried_piece: [u8; 32] = [0; 32]
+    let cap_tried_to: [u8; 32] = [0; 32]
+    let cap_tried_vic: [u8; 32] = [0; 32]
+    let cap_count: u64 = 0
+    let moves_searched: u64 = 0
+    let tried_tt_move = regicide.core.types.MOVE_NONE
+
+    let kbase = ply * 2
+    let k1 = st.killers[kbase]
+    let k2 = st.killers[kbase + 1]
+
+    // 6. Staged TT-First Move Execution at cut-nodes: avoid `gen_legal` when `tt_move` immediately cuts off!
+    if st.cfg.use_staged_tt && !is_pv && !is_singular_search && !want_singular
+        && tt_move != regicide.core.types.MOVE_NONE
+        && regicide.core.movegen.is_legal_move(b, t, tt_move) {
+        tried_tt_move = tt_move
+        let is_cap = regicide.core.types.move_is_capture(tt_move)
+        let is_promo = regicide.core.types.move_is_promo(tt_move)
+        let is_quiet = !is_cap && !is_promo
+        let moving_piece = b.mailbox[regicide.core.types.move_from(tt_move).to_u64()]
+        let moving_pt = regicide.core.types.piece_type(moving_piece)
+        let vic_pt = if is_cap { captured_piece_type(b, tt_move) } else { regicide.core.types.PT_PAWN }
 
         if ply + 1 < regicide.core.types.MAX_PLY {
-            st.prev_move[ply + 1] = regicide.core.types.MOVE_NONE
-            st.prev_piece[ply + 1] = regicide.core.types.EMPTY
+            st.prev_move[ply + 1] = tt_move
+            st.prev_piece[ply + 1] = moving_piece
         }
-        b.make_null_move(t)
-        let nsc = -pvs(mut b, t, mut tt, mut st, stop_flag, next_d, ply + 1, -beta, -beta + 1, false, false, next_ext_count)
-        b.unmake_null_move()
+
+        b.make_move(t, tt_move)
+        let sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, ply + 1, -beta, -alpha, false, true, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
+        b.unmake_move()
         if st.stopped {
             return 0
         }
-        if nsc >= beta {
-            let ret_sc = if nsc > regicide.core.types.SCORE_MATE_BOUND { beta } else { nsc }
-            // High-depth verification search guards rare non-pawn zugzwang positions
-            if depth >= 12 {
-                let vsc = pvs(mut b, t, mut tt, mut st, stop_flag, next_d, ply, beta - 1, beta, false, false, next_ext_count)
-                if st.stopped { return 0 }
-                if vsc >= beta {
-                    return ret_sc
+        moves_searched = 1
+        best_score = sc
+        best_move = tt_move
+        if sc > alpha {
+            alpha = sc
+            if alpha >= beta {
+                st.fh_total += 1
+                st.fh_first += 1
+                let d_i = depth.to_i32()
+                let raw_bonus = d_i * d_i * 16
+                let bonus = if raw_bonus > 2000 { 2000 } else { raw_bonus }
+                if is_quiet && st.cfg.use_ordering_heuristics {
+                    if st.killers[kbase] != tt_move {
+                        st.killers[kbase + 1] = st.killers[kbase]
+                        st.killers[kbase] = tt_move
+                    }
+                    if ply > 0 && st.prev_move[ply] != regicide.core.types.MOVE_NONE {
+                        let pm = st.prev_move[ply]
+                        let pf = regicide.core.types.move_from(pm).to_u64()
+                        let pt = regicide.core.types.move_to(pm).to_u64()
+                        st.countermoves[b.side.to_u64() * 4096 + pf * 64 + pt] = tt_move
+                    }
+                    update_quiet_history(mut st, b.side, tt_move, moving_pt, ply, bonus)
+                } else if is_cap && st.cfg.use_cap_cont_hist {
+                    update_cap_history(mut st, moving_piece, regicide.core.types.move_to(tt_move).to_u64(), vic_pt, bonus)
                 }
-            } else {
-                return ret_sc
+                if st.cfg.use_corrhist && !in_check && is_quiet && sc > corrected {
+                    update_corrhist(b, mut st, depth, sc - raw_eval)
+                }
+                if st.cfg.use_tt && safe_tt_cutoff {
+                    let d8: u8 = if depth > 255 { 255 } else { depth.to_u8() }
+                    tt.store(b.hash, tt_move, sc, raw_eval, d8, regicide.core.tt.BOUND_LOWER, ply)
+                }
+                return sc
             }
         }
-    }
-
-    // 4. Internal Iterative Reductions (IIR)
-    if st.cfg.use_iir && depth >= 4 && tt_move == regicide.core.types.MOVE_NONE && !in_check {
-        depth -= 1
+        if is_quiet {
+            quiet_tried[0] = tt_move
+            quiet_pts[0] = moving_pt
+            quiet_count = 1
+        } else if is_cap {
+            cap_tried_piece[0] = moving_piece
+            cap_tried_to[0] = regicide.core.types.move_to(tt_move)
+            cap_tried_vic[0] = vic_pt
+            cap_count = 1
+        }
     }
 
     let list = regicide.core.types.MoveList.new()
@@ -824,21 +1190,11 @@ priv fn pvs(
         scores[i] = score_move_full(b, t, st, list.moves[i], tt_move, ply, counter_mv)
     }
 
-    let best_score: i32 = -regicide.core.types.SCORE_INF
-    let best_move = regicide.core.types.MOVE_NONE
-    let child_base = (ply + 1) * 128
-    let my_base = ply * 128
-    let quiet_tried: [u32; 64] = [0; 64]
-    let quiet_pts: [u8; 64] = [0; 64]
-    let quiet_count: u64 = 0
-    let moves_searched: u64 = 0
-
-    let kbase = ply * 2
-    let k1 = st.killers[kbase]
-    let k2 = st.killers[kbase + 1]
-
     for i in 0..list.count {
         let mv = pick_best_move(mut list.moves, mut scores, i, list.count)
+        if mv == excluded_move || (tried_tt_move != regicide.core.types.MOVE_NONE && mv == tried_tt_move) {
+            continue
+        }
         let mv_score = scores[i]
         let is_cap = regicide.core.types.move_is_capture(mv)
         let is_promo = regicide.core.types.move_is_promo(mv)
@@ -846,13 +1202,37 @@ priv fn pvs(
         let is_special_quiet = mv == k1 || mv == k2 || (mv == counter_mv && counter_mv != regicide.core.types.MOVE_NONE)
         let moving_piece = b.mailbox[regicide.core.types.move_from(mv).to_u64()]
         let moving_pt = regicide.core.types.piece_type(moving_piece)
+        let vic_pt = if is_cap { captured_piece_type(b, mv) } else { regicide.core.types.PT_PAWN }
+
+        // Singular Extensions, Multi-Cut & Negative Extensions (clean +1 singular, no tree blowup)
+        let move_ext: i32 = 0
+        if want_singular && mv == tt_move && next_ext_count < MAX_EXTENSIONS && ply < regicide.core.types.MAX_PLY - 8 {
+            let s_beta = tt_score - 3 * depth.to_i32()
+            let s_depth = (depth - 1) / 2
+            let s_sc = pvs(mut b, t, mut tt, mut st, stop_flag, s_depth, ply, s_beta - 1, s_beta, false, true, next_ext_count, mv, cut_node)
+            if st.stopped {
+                return 0
+            }
+            if s_sc < s_beta {
+                move_ext = 1
+            } else if s_beta >= beta {
+                return s_beta
+            } else if tt_score >= beta {
+                move_ext = -1
+            }
+        }
 
         if ply + 1 < regicide.core.types.MAX_PLY {
             st.prev_move[ply + 1] = mv
             st.prev_piece[ply + 1] = moving_piece
         }
 
-        let hist_sc = if is_quiet { quiet_history_score(b, st, mv, ply) } else { 0 }
+        // Reuse `mv_score` directly for non-special quiet moves instead of re-probing history tables!
+        let hist_sc = if is_quiet {
+            if is_special_quiet || mv == tt_move { quiet_history_score(b, st, mv, ply) } else { mv_score }
+        } else {
+            0
+        }
 
         b.make_move(t, mv)
         let gives_check = b.in_check(t)
@@ -895,10 +1275,13 @@ priv fn pvs(
         }
 
         let sc: i32 = 0
-        let new_depth = depth - 1
+        let raw_new_d = depth.to_i32() - 1 + move_ext
+        let new_depth: u32 = if raw_new_d < 0 { 0u32 } else { raw_new_d.to_u32() }
+        let child_ext_count = if move_ext > 0 { next_ext_count + move_ext.to_u32() } else { next_ext_count }
 
         if moves_searched == 0 || !st.cfg.use_pvs {
-            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, new_depth, ply + 1, -beta, -alpha, is_pv, true, next_ext_count)
+            let child_cut = if is_pv { false } else { !cut_node }
+            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, new_depth, ply + 1, -beta, -alpha, is_pv, true, child_ext_count, regicide.core.types.MOVE_NONE, child_cut)
         } else {
             // Late Move Reductions (LMR) — never reduce direct checking moves
             let reduction: i32 = 0
@@ -909,28 +1292,32 @@ priv fn pvs(
                 reduction = st.lmr_table[d_idx * 64 + m_idx].to_i32()
                 if is_pv { reduction -= 1 }
                 if !improving { reduction += 1 }
+                if st.cfg.use_cut_node_lmr && cut_node { reduction += 1 }
                 if in_check { reduction -= 1 }
                 if is_special_quiet { reduction -= 1 }
                 if is_quiet {
                     let h_adj = hist_sc / 6000
                     let clamped_h = if h_adj > 2 { 2 } else if h_adj < -2 { -2 } else { h_adj }
                     reduction -= clamped_h
+                } else if is_cap && st.cfg.use_cap_cont_hist {
+                    let ch_sc = cap_history_score(st, moving_piece, regicide.core.types.move_to(mv).to_u64(), vic_pt)
+                    if ch_sc > 4000 { reduction -= 1 }
                 }
                 let max_red = new_depth.to_i32() - 1
                 if reduction < 0 { reduction = 0 }
                 if reduction > max_red { reduction = max_red }
             }
 
-            let lmr_depth = (new_depth.to_i32() - reduction).to_u32()
-            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, lmr_depth, ply + 1, -alpha - 1, -alpha, false, true, next_ext_count)
+            let lmr_depth = if new_depth.to_i32() > reduction { (new_depth.to_i32() - reduction).to_u32() } else { 0u32 }
+            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, lmr_depth, ply + 1, -alpha - 1, -alpha, false, true, child_ext_count, regicide.core.types.MOVE_NONE, true)
 
             // If reduced search beat alpha, re-search at full depth with zero window
             if !st.stopped && reduction > 0 && sc > alpha {
-                sc = -pvs(mut b, t, mut tt, mut st, stop_flag, new_depth, ply + 1, -alpha - 1, -alpha, false, true, next_ext_count)
+                sc = -pvs(mut b, t, mut tt, mut st, stop_flag, new_depth, ply + 1, -alpha - 1, -alpha, false, true, child_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
             }
             // If zero-window PVS beat alpha inside PV window, re-search with full window
             if !st.stopped && is_pv && sc > alpha && sc < beta {
-                sc = -pvs(mut b, t, mut tt, mut st, stop_flag, new_depth, ply + 1, -beta, -alpha, true, true, next_ext_count)
+                sc = -pvs(mut b, t, mut tt, mut st, stop_flag, new_depth, ply + 1, -beta, -alpha, true, true, child_ext_count, regicide.core.types.MOVE_NONE, false)
             }
         }
         b.unmake_move()
@@ -958,25 +1345,11 @@ priv fn pvs(
                     if moves_searched == 1 {
                         st.fh_first += 1
                     }
-                    if is_quiet && st.cfg.use_ordering_heuristics {
-                        if st.killers[kbase] != mv {
-                            st.killers[kbase + 1] = st.killers[kbase]
-                            st.killers[kbase] = mv
-                        }
-                        if ply > 0 && st.prev_move[ply] != regicide.core.types.MOVE_NONE {
-                            let pm = st.prev_move[ply]
-                            let pf = regicide.core.types.move_from(pm).to_u64()
-                            let pt = regicide.core.types.move_to(pm).to_u64()
-                            st.countermoves[b.side.to_u64() * 4096 + pf * 64 + pt] = mv
-                        }
-                        let d_i = depth.to_i32()
-                        let raw_bonus = d_i * d_i * 16
-                        let bonus = if raw_bonus > 2000 { 2000 } else { raw_bonus }
-                        update_quiet_history(mut st, b.side, mv, moving_pt, ply, bonus)
-                        for q in 0..quiet_count {
-                            update_quiet_history(mut st, b.side, quiet_tried[q], quiet_pts[q], ply, -bonus)
-                        }
-                    }
+                    record_cutoff_heuristics(
+                        b, mut st, mv, depth, ply, is_quiet, is_cap, moving_piece, moving_pt, vic_pt,
+                        quiet_tried, quiet_pts, quiet_count,
+                        cap_tried_piece, cap_tried_to, cap_tried_vic, cap_count
+                    )
                     break
                 }
             }
@@ -986,10 +1359,20 @@ priv fn pvs(
             quiet_tried[quiet_count] = mv
             quiet_pts[quiet_count] = moving_pt
             quiet_count += 1
+        } else if is_cap && cap_count < 32 {
+            cap_tried_piece[cap_count] = moving_piece
+            cap_tried_to[cap_count] = regicide.core.types.move_to(mv)
+            cap_tried_vic[cap_count] = vic_pt
+            cap_count += 1
         }
     }
 
-    if st.cfg.use_tt && !st.stopped && safe_tt_cutoff {
+    // If all legal moves were excluded (only possible in singular search with 1 legal move), return alpha
+    if moves_searched == 0 && is_singular_search {
+        return orig_alpha
+    }
+
+    if !is_singular_search && !st.stopped {
         let bound = if best_score >= beta {
             regicide.core.tt.BOUND_LOWER
         } else if best_score > orig_alpha {
@@ -997,8 +1380,25 @@ priv fn pvs(
         } else {
             regicide.core.tt.BOUND_UPPER
         }
-        let d8: u8 = if depth > 255 { 255 } else { depth.to_u8() }
-        tt.store(b.hash, best_move, best_score, raw_eval, d8, bound, ply)
+        // Update pawn-hash evaluation correction history on quiet / non-tactical residuals
+        if st.cfg.use_corrhist && !in_check
+            && best_score > -regicide.core.types.SCORE_MATE_BOUND
+            && best_score < regicide.core.types.SCORE_MATE_BOUND {
+            let best_is_tactical = best_move != regicide.core.types.MOVE_NONE
+                && (regicide.core.types.move_is_capture(best_move) || regicide.core.types.move_is_promo(best_move))
+            if !best_is_tactical {
+                let valid_update = bound == regicide.core.tt.BOUND_EXACT
+                    || (bound == regicide.core.tt.BOUND_LOWER && best_score > corrected)
+                    || (bound == regicide.core.tt.BOUND_UPPER && best_score < corrected)
+                if valid_update {
+                    update_corrhist(b, mut st, depth, best_score - raw_eval)
+                }
+            }
+        }
+        if st.cfg.use_tt && safe_tt_cutoff {
+            let d8: u8 = if depth > 255 { 255 } else { depth.to_u8() }
+            tt.store(b.hash, best_move, best_score, raw_eval, d8, bound, ply)
+        }
     }
     best_score
 }
@@ -1063,11 +1463,11 @@ priv fn search_root_window(
         b.make_move(t, mv)
         let sc: i32 = 0
         if i == 0 || !st.cfg.use_pvs {
-            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, 1, -beta, -alpha, true, true, 0)
+            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, 1, -beta, -alpha, true, true, 0, regicide.core.types.MOVE_NONE, false)
         } else {
-            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, 1, -alpha - 1, -alpha, false, true, 0)
+            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, 1, -alpha - 1, -alpha, false, true, 0, regicide.core.types.MOVE_NONE, true)
             if !st.stopped && sc > alpha && sc < beta {
-                sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, 1, -beta, -alpha, true, true, 0)
+                sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, 1, -beta, -alpha, true, true, 0, regicide.core.types.MOVE_NONE, false)
             }
         }
         b.unmake_move()

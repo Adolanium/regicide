@@ -107,12 +107,13 @@ priv fn run_single_pass(
     (total, rows)
 }
 
-/// Run the reproducible 16-position multi-phase benchmark with warmup and repeated samples.
-pub fn run_bench(depth: u32, samples_in: u64, hash_mb: u64) -> BenchSummary {
+/// Run the reproducible 16-position multi-phase benchmark with custom `SearchConfig`.
+pub fn run_bench_cfg(depth: u32, samples_in: u64, hash_mb: u64, cfg: regicide.core.search.SearchConfig) -> BenchSummary {
     let samples = if samples_in < 1 { 1 } else if samples_in > 15 { 15 } else { samples_in }
     let t = regicide.core.board.Tables.new()
     let tt = regicide.core.tt.TranspositionTable.new_mb(hash_mb)
     let st = regicide.core.search.SearchState.new()
+    st.cfg = cfg
     let stop_flag = std.sync.Atomic.new(false)
 
     // Warmup pass
@@ -155,6 +156,11 @@ pub fn run_bench(depth: u32, samples_in: u64, hash_mb: u64) -> BenchSummary {
         median_nps,
         per_pos: last_rows,
     }
+}
+
+/// Run the reproducible 16-position multi-phase benchmark with default `SearchConfig`.
+pub fn run_bench(depth: u32, samples_in: u64, hash_mb: u64) -> BenchSummary {
+    run_bench_cfg(depth, samples_in, hash_mb, regicide.core.search.SearchConfig {})
 }
 
 /// Format a human- and log-friendly benchmark report.

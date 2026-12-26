@@ -165,12 +165,14 @@ test "tt reduces nodes substantially and respects rule50 boundary" {
         use_tt: false, use_pvs: true, use_aspiration: true, use_ordering_heuristics: true,
         use_qsearch_see_pruning: true, use_rfp: false, use_razoring: false, use_nmp: false,
         use_iir: false, use_futility_lmp: false, use_lmr: false, use_extensions: false,
+        use_corrhist: false, use_singular: false, use_probcut: false, use_cut_node_lmr: false,
     }
     let st_tt = SearchState.new()
     st_tt.cfg = SearchConfig {
         use_tt: true, use_pvs: true, use_aspiration: true, use_ordering_heuristics: true,
         use_qsearch_see_pruning: true, use_rfp: false, use_razoring: false, use_nmp: false,
         use_iir: false, use_futility_lmp: false, use_lmr: false, use_extensions: false,
+        use_corrhist: false, use_singular: false, use_probcut: false, use_cut_node_lmr: false,
     }
 
     let b_no = regicide.core.board.Board.startpos(t)
@@ -209,6 +211,8 @@ test "pvs and ordering match full-width alpha-beta identically with selective pr
             use_tt: false, use_pvs: false, use_aspiration: false, use_ordering_heuristics: false,
             use_qsearch_see_pruning: false, use_rfp: false, use_razoring: false, use_nmp: false,
             use_iir: false, use_futility_lmp: false, use_lmr: false, use_extensions: false,
+            use_corrhist: false, use_singular: false, use_probcut: false, use_staged_tt: false,
+            use_cut_node_lmr: false,
         }
         let b_fw = regicide.core.board.Board.from_fen(fens[i], t)?
         let r_fw = provide { SearchReporter.Null, SearchClock.Live } {
@@ -221,6 +225,8 @@ test "pvs and ordering match full-width alpha-beta identically with selective pr
             use_tt: true, use_pvs: true, use_aspiration: true, use_ordering_heuristics: true,
             use_qsearch_see_pruning: false, use_rfp: false, use_razoring: false, use_nmp: false,
             use_iir: false, use_futility_lmp: false, use_lmr: false, use_extensions: false,
+            use_corrhist: false, use_singular: false, use_probcut: false, use_staged_tt: true,
+            use_cut_node_lmr: false,
         }
         let b_pvs = regicide.core.board.Board.from_fen(fens[i], t)?
         let r_pvs = provide { SearchReporter.Null, SearchClock.Live } {
@@ -352,4 +358,28 @@ test "complete timed self-play game with zero illegal moves" {
         let expected_winner = if color_case == 0 { regicide.core.types.WHITE } else { regicide.core.types.BLACK }
         assert regicide.core.movegen.game_status(b, t) == regicide.core.board.GameStatus.Checkmate { winner: expected_winner }
     }
+}
+
+test "modern search upgrades find deep tactical fork and keep corrhist bounded" {
+    let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(8)
+    let stop_flag = std.sync.Atomic.new(false)
+    let st = SearchState.new()
+
+    // Classic tactical deflection + royal fork: White plays 1.Rxc6! (Qxc6 2.Ne7+ wins the queen; Qd2 protects d5)
+    let fork_b = regicide.core.board.Board.from_fen("5rk1/p4ppp/2r1q3/3N4/8/2R1P2P/PP1Q1PP1/6K1 w - - 0 1", t)?
+    let rf = provide { SearchReporter.Null, SearchClock.Live } {
+        search(mut fork_b, t, mut tt, SearchLimits { max_depth: 9 }, [], stop_flag, mut st)
+    }
+    assert regicide.core.types.move_to_uci(rf.best_move) == "c3c6"
+    assert rf.score > 300
+
+    // Verify corrhist stayed strictly bounded inside [-CORR_MAX, CORR_MAX]
+    let non_zero: u64 = 0
+    for i in 0..st.pawn_corrhist.len() {
+        let v = st.pawn_corrhist[i].to_i32()
+        assert v >= -CORR_MAX && v <= CORR_MAX
+        if v != 0 { non_zero += 1 }
+    }
+    assert non_zero > 0
 }
