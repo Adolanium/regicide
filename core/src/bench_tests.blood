@@ -1,0 +1,18 @@
+namespace regicide.core.bench
+
+test "bench suite parses all 16 positions and produces exact deterministic node counts" {
+    let t = regicide.core.board.Tables.new()
+    for i in 0..16 {
+        let b = regicide.core.board.Board.from_fen(BENCH_FENS[i], t)?
+        assert b.king_sq[0] < 64 && b.king_sq[1] < 64
+    }
+    let s = run_bench(4, 2, 4)
+    assert s.nodes_consistent
+    assert s.total_nodes > 0
+    assert s.per_pos.len() == 16
+    for i in 0..16 {
+        assert s.per_pos[i].best_move != regicide.core.types.MOVE_NONE
+    }
+    let rep = format_bench_report(s)
+    assert rep.contains("deterministic_nodes=true")
+}

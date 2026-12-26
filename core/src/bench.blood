@@ -1,0 +1,198 @@
+namespace regicide.core.bench
+
+/// Curated 16-position multi-phase benchmark suite (4 opening, 4 tactical, 4 positional, 4 endgame).
+pub const BENCH_FENS: [str; 16] = [
+    // Opening (4)
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "rnbqkb1r/1p2pppp/p2p1n2/8/3NP3/2N5/PPP2PPP/R1BQKB1R w KQkq - 0 6",
+    "rnbqk2r/ppp1bppp/4pn2/3p4/2PP4/2N2N2/PP2PPPP/R1BQKB1R w KQkq - 4 5",
+    "r1bqkbnr/1ppp1ppp/p1n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 4",
+    // Sharp / Tactical Middlegame (4)
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+    "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+    "r2q1rk1/pp2ppbp/2np1np1/8/3NP1b1/2N1BP2/PPPQ2PP/2KR1B1R w - - 2 10",
+    // Quiet Positional Middlegame (4)
+    "2r2rk1/pp2bppp/2n1pn2/q2p4/3P4/P1N1PN2/1P2BPPP/R1BQ1RK1 b - - 2 11",
+    "r1bq1rk1/pp1nbppp/2p1pn2/3p4/2PP4/2N1PN2/PP2BPPP/R1BQ1RK1 w - - 4 8",
+    "r2q1rk1/1p1bbppp/p1np1n2/4p3/2P1P3/2N2N2/PP2BPPP/R1BQ1RK1 w - - 2 10",
+    "r1b2rk1/2q1bppp/p2ppn2/1p6/3NPP2/2N1B3/PPP1Q1PP/2KR1B1R w - - 0 12",
+    // Endgame (4)
+    "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+    "4k3/6p1/8/3b4/8/2B5/5PP1/4K3 w - - 0 40",
+    "6k1/5p1p/3p2p1/p2P4/1p2P3/1P3N2/P4PPP/6K1 w - - 0 32",
+    "8/8/8/2Kp4/3Pk3/8/8/8 w - - 0 1"
+]
+
+/// Per-position search telemetry captured during a benchmark run.
+@derive(Copy, Eq)
+pub struct BenchPosResult {
+    pub idx: u64
+    pub depth: u32
+    pub nodes: u64
+    pub best_move: u32
+    pub score: i32
+}
+
+/// Aggregated deterministic benchmark report with repeated-sample median and spread.
+pub struct BenchSummary {
+    pub depth: u32
+    pub samples: u64
+    pub hash_mb: u64
+    pub total_nodes: u64
+    pub nodes_consistent: bool
+    pub median_ms: u64
+    pub min_ms: u64
+    pub max_ms: u64
+    pub median_nps: u64
+    pub per_pos: Vec<BenchPosResult>
+}
+
+priv fn sort_u64_asc(mut arr: Vec<u64>) {
+    let n = arr.len()
+    for i in 1..n {
+        let key = arr[i]
+        let j = i
+        while j > 0 && arr[j - 1] > key {
+            arr[j] = arr[j - 1]
+            j -= 1
+        }
+        arr[j] = key
+    }
+}
+
+priv fn run_single_pass(
+    t: regicide.core.board.Tables,
+    mut tt: regicide.core.tt.TranspositionTable,
+    mut st: regicide.core.search.SearchState,
+    stop_flag: std.sync.Atomic<bool>,
+    depth: u32
+) -> (u64, Vec<BenchPosResult>) {
+    let total: u64 = 0
+    let rows: Vec<BenchPosResult> = Vec.with_capacity(16)
+    let lim = regicide.core.search.SearchLimits { max_depth: depth }
+    for i in 0..16 {
+        tt.clear()
+        st.clear_heuristics()
+        let b = try {
+            regicide.core.board.Board.from_fen(BENCH_FENS[i], t)?
+        } catch {
+            regicide.core.board.FenError.BadFieldCount
+            | regicide.core.board.FenError.BadRankCount
+            | regicide.core.board.FenError.BadRankWidth
+            | regicide.core.board.FenError.BadPieceChar
+            | regicide.core.board.FenError.BadKingCount
+            | regicide.core.board.FenError.PawnOnBackRank
+            | regicide.core.board.FenError.BadSide
+            | regicide.core.board.FenError.BadCastling
+            | regicide.core.board.FenError.BadEnPassant
+            | regicide.core.board.FenError.BadHalfmove
+            | regicide.core.board.FenError.BadFullmove
+            | regicide.core.board.FenError.OpponentInCheck => {
+                regicide.core.board.Board.startpos(t)
+            },
+        }
+        let res = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
+            regicide.core.search.search(mut b, t, mut tt, lim, [], stop_flag, mut st)
+        }
+        total += res.nodes
+        rows.push(BenchPosResult {
+            idx: i,
+            depth: res.depth,
+            nodes: res.nodes,
+            best_move: res.best_move,
+            score: res.score,
+        })
+    }
+    (total, rows)
+}
+
+/// Run the reproducible 16-position multi-phase benchmark with warmup and repeated samples.
+pub fn run_bench(depth: u32, samples_in: u64, hash_mb: u64) -> BenchSummary {
+    let samples = if samples_in < 1 { 1 } else if samples_in > 15 { 15 } else { samples_in }
+    let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(hash_mb)
+    let st = regicide.core.search.SearchState.new()
+    let stop_flag = std.sync.Atomic.new(false)
+
+    // Warmup pass
+    let warm_d = if depth > 5 { 5 } else { depth }
+    let _ = run_single_pass(t, mut tt, mut st, stop_flag, warm_d)
+
+    let times_ns: Vec<u64> = Vec.with_capacity(samples)
+    let first_nodes: u64 = 0
+    let consistent = true
+    let last_rows: Vec<BenchPosResult> = []
+
+    for s in 0..samples {
+        let t0 = std.perf.now_ns()
+        let (nodes, rows) = run_single_pass(t, mut tt, mut st, stop_flag, depth)
+        let dt = std.perf.now_ns() - t0
+        times_ns.push(dt)
+        if s == 0 {
+            first_nodes = nodes
+        } else if nodes != first_nodes {
+            consistent = false
+        }
+        last_rows = rows
+    }
+
+    sort_u64_asc(mut times_ns)
+    let min_ns = times_ns[0]
+    let max_ns = times_ns[samples - 1]
+    let med_ns = times_ns[samples / 2]
+    let median_nps = if med_ns > 0 { (first_nodes * 1_000_000_000) / med_ns } else { 0 }
+
+    BenchSummary {
+        depth,
+        samples,
+        hash_mb,
+        total_nodes: first_nodes,
+        nodes_consistent: consistent,
+        median_ms: med_ns / 1_000_000,
+        min_ms: min_ns / 1_000_000,
+        max_ms: max_ns / 1_000_000,
+        median_nps,
+        per_pos: last_rows,
+    }
+}
+
+/// Format a human- and log-friendly benchmark report.
+pub fn format_bench_report(s: BenchSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("=== Regicide Bench Suite (16 positions, 1T, clear-hash per pos) ===\n")
+    out.push_str("depth=")
+    out.push_u64(s.depth.to_u64())
+    out.push_str(" samples=")
+    out.push_u64(s.samples)
+    out.push_str(" hash_mb=")
+    out.push_u64(s.hash_mb)
+    out.push_str(" deterministic_nodes=")
+    out.push_str(if s.nodes_consistent { "true" } else { "false" })
+    out.push_str("\ntotal_nodes=")
+    out.push_u64(s.total_nodes)
+    out.push_str(" median_ms=")
+    out.push_u64(s.median_ms)
+    out.push_str(" spread_ms=[")
+    out.push_u64(s.min_ms)
+    out.push_str(", ")
+    out.push_u64(s.max_ms)
+    out.push_str("] median_nps=")
+    out.push_u64(s.median_nps)
+    out.push_byte('\n')
+    for i in 0..s.per_pos.len() {
+        let r = s.per_pos[i]
+        out.push_str("pos[")
+        out.push_u64(r.idx)
+        out.push_str("] d=")
+        out.push_u64(r.depth.to_u64())
+        out.push_str(" bm=")
+        out.push_str(regicide.core.types.move_to_uci(r.best_move))
+        out.push_str(" sc=")
+        out.push_i64(r.score.to_i64())
+        out.push_str(" nodes=")
+        out.push_u64(r.nodes)
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
