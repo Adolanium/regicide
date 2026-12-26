@@ -1,0 +1,443 @@
+namespace regicide.uci
+
+/// UCI output reporter layer that writes formatted `info` lines directly to stdout.
+priv layer UciReporter: regicide.core.search.SearchReporter needs { std.sys.Stdio } {
+    fn report(info: regicide.core.search.SearchInfo) {
+        let line = regicide.core.search.format_info_line(info)
+        try {
+            std.sys.Stdio.write_out(line)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("warn: stdout write failed during info")
+            },
+        }
+    }
+}
+
+/// Job payload sent from the stdin UCI thread to the persistent search worker.
+priv struct SearchJob {
+    board: regicide.core.board.Board
+    limits: regicide.core.search.SearchLimits
+    search_moves: Vec<u32>
+}
+
+priv fn write_out_line(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Persistent search worker running in a scoped task. Emits exactly one `bestmove` per job.
+priv fn search_worker_loop(
+    tables: regicide.core.board.Tables,
+    jobs: std.sync.Channel<SearchJob>,
+    done_sink: std.sync.Sink<u64>,
+    stop_flag: std.sync.Atomic<bool>
+) needs { std.sys.Stdio, std.sys.Clock } {
+    let st = regicide.core.search.SearchState.new()
+    loop {
+        let job = try {
+            jobs.recv()?
+        } catch {
+            std.sync.ChannelClosed { .. } => { break },
+        }
+        let b = job.board
+        let res = provide { UciReporter } {
+            regicide.core.search.search(mut b, tables, job.limits, job.search_moves, stop_flag, mut st)
+        }
+        // In UCI `go infinite`, never emit bestmove until `stop` or `quit` sets stop_flag.
+        while job.limits.infinite && !stop_flag.load(std.sync.Ordering.Acquire) {
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_str("bestmove ")
+        out.push_str(regicide.core.types.move_to_uci(res.best_move))
+        out.push_byte('\n')
+        let _ = try {
+            std.sys.Stdio.write_out(out)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = done_sink.send(res.nodes)
+    }
+}
+
+/// Split a UCI line on ASCII spaces/tabs, skipping empty tokens.
+pub fn split_tokens(line: str) -> Vec<str> {
+    let raw: [u8] = line
+    let out: Vec<str> = Vec.with_capacity(16)
+    let i: u64 = 0
+    while i < raw.len() {
+        while i < raw.len() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
+            i += 1
+        }
+        let start = i
+        while i < raw.len() && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' && raw[i] != '\n' {
+            i += 1
+        }
+        if i > start {
+            let tok = std.text.from_utf8_lossy(raw[start..i])
+            if !tok.is_empty() {
+                out.push(tok)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Parse a `position` command into a fresh Board; returns `.None` on error without mutating caller's board.
+pub fn parse_position(tokens: [str], tables: regicide.core.board.Tables) -> Option<regicide.core.board.Board> {
+    if tokens.len() < 2 {
+        return .None
+    }
+    let idx: u64 = 1
+    let b = if tokens[idx] == "startpos" {
+        idx += 1
+        regicide.core.board.Board.startpos(tables)
+    } else if tokens[idx] == "fen" {
+        idx += 1
+        if idx + 6 > tokens.len() {
+            return .None
+        }
+        let fen_buf = std.bytes.Bytes.with_capacity(96)
+        for k in 0..6 {
+            if k > 0 { fen_buf.push_byte(' ') }
+            fen_buf.push_str(tokens[idx + k])
+        }
+        idx += 6
+        let fen = try {
+            std.bytes.Bytes.into_str(move fen_buf)?
+        } catch {
+            std.Malformed { .. } => { return .None },
+        }
+        try {
+            regicide.core.board.Board.from_fen(fen, tables)?
+        } catch {
+            regicide.core.board.FenError.BadFieldCount
+            | regicide.core.board.FenError.BadRankCount
+            | regicide.core.board.FenError.BadRankWidth
+            | regicide.core.board.FenError.BadPieceChar
+            | regicide.core.board.FenError.BadKingCount
+            | regicide.core.board.FenError.PawnOnBackRank
+            | regicide.core.board.FenError.BadSide
+            | regicide.core.board.FenError.BadCastling
+            | regicide.core.board.FenError.BadEnPassant
+            | regicide.core.board.FenError.BadHalfmove
+            | regicide.core.board.FenError.BadFullmove
+            | regicide.core.board.FenError.OpponentInCheck => { return .None },
+        }
+    } else {
+        return .None
+    }
+
+    if idx < tokens.len() && tokens[idx] == "moves" {
+        idx += 1
+        while idx < tokens.len() {
+            let om = regicide.core.movegen.parse_uci_move(b, tables, tokens[idx])
+            let .Some(mv) = om else { return .None }
+            b.make_move(tables, mv)
+            idx += 1
+        }
+    }
+    .Some(b)
+}
+
+/// Parse a `go` command into `SearchLimits` and optional `searchmoves`.
+pub fn parse_go(
+    tokens: [str],
+    b: regicide.core.board.Board,
+    tables: regicide.core.board.Tables,
+    move_overhead_ms: u64
+) -> (regicide.core.search.SearchLimits, Vec<u32>) {
+    let lim = regicide.core.search.SearchLimits { move_overhead_ms }
+    let smoves: Vec<u32> = Vec.with_capacity(8)
+    let explicit_limit = false
+    let i: u64 = 1
+    while i < tokens.len() {
+        let kw = tokens[i]
+        if kw == "infinite" {
+            lim.infinite = true
+            explicit_limit = true
+            i += 1
+        } else if kw == "depth" && i + 1 < tokens.len() {
+            if parse_u64_opt(tokens[i + 1]) is .Some(d) {
+                lim.max_depth = if d > 64 { 64u32 } else { d.to_u32() }
+                explicit_limit = true
+            }
+            i += 2
+        } else if kw == "nodes" && i + 1 < tokens.len() {
+            if parse_u64_opt(tokens[i + 1]) is .Some(n) {
+                lim.max_nodes = n
+                explicit_limit = true
+            }
+            i += 2
+        } else if kw == "movetime" && i + 1 < tokens.len() {
+            if parse_u64_opt(tokens[i + 1]) is .Some(ms) {
+                lim.movetime_ms = ms
+                explicit_limit = true
+            }
+            i += 2
+        } else if kw == "wtime" && i + 1 < tokens.len() {
+            if parse_u64_opt(tokens[i + 1]) is .Some(ms) {
+                lim.wtime_ms = ms
+                lim.has_clock = true
+                explicit_limit = true
+            }
+            i += 2
+        } else if kw == "btime" && i + 1 < tokens.len() {
+            if parse_u64_opt(tokens[i + 1]) is .Some(ms) {
+                lim.btime_ms = ms
+                lim.has_clock = true
+                explicit_limit = true
+            }
+            i += 2
+        } else if kw == "winc" && i + 1 < tokens.len() {
+            if parse_u64_opt(tokens[i + 1]) is .Some(ms) {
+                lim.winc_ms = ms
+            }
+            i += 2
+        } else if kw == "binc" && i + 1 < tokens.len() {
+            if parse_u64_opt(tokens[i + 1]) is .Some(ms) {
+                lim.binc_ms = ms
+            }
+            i += 2
+        } else if kw == "movestogo" && i + 1 < tokens.len() {
+            if parse_u64_opt(tokens[i + 1]) is .Some(mtg) {
+                lim.movestogo = mtg
+            }
+            i += 2
+        } else if kw == "searchmoves" {
+            i += 1
+            while i < tokens.len() {
+                let t = tokens[i]
+                if t == "depth" || t == "nodes" || t == "movetime" || t == "wtime" || t == "btime"
+                    || t == "winc" || t == "binc" || t == "movestogo" || t == "infinite" {
+                    break
+                }
+                if regicide.core.movegen.parse_uci_move(b, tables, t) is .Some(mv) {
+                    smoves.push(mv)
+                }
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    if !explicit_limit {
+        lim.max_depth = 6
+    }
+    (lim, smoves)
+}
+
+/// Parse `setoption name <name> value <val>` for supported options.
+priv fn apply_setoption(tokens: [str], mut move_overhead_ms: u64) {
+    // Expect: setoption name Move Overhead value <N>
+    let name_buf = std.bytes.Bytes.with_capacity(32)
+    let val_buf = std.bytes.Bytes.with_capacity(32)
+    let mode: u8 = 0
+    for i in 1..tokens.len() {
+        let tok = tokens[i]
+        if tok == "name" && mode == 0 {
+            mode = 1
+        } else if tok == "value" && mode == 1 {
+            mode = 2
+        } else if mode == 1 {
+            if name_buf.len() > 0 { name_buf.push_byte(' ') }
+            name_buf.push_str(tok)
+        } else if mode == 2 {
+            if val_buf.len() > 0 { val_buf.push_byte(' ') }
+            val_buf.push_str(tok)
+        }
+    }
+    let name = std.text.from_utf8_lossy(name_buf.view_of())
+    let val = std.text.from_utf8_lossy(val_buf.view_of())
+    if name == "Move Overhead" || name == "move overhead" {
+        if parse_u64_opt(val) is .Some(v) {
+            if v <= 5000 {
+                move_overhead_ms = v
+            }
+        }
+    }
+}
+
+priv fn wait_worker_idle(
+    mut worker_busy: bool,
+    stop_flag: std.sync.Atomic<bool>,
+    done_ch: std.sync.Channel<u64>,
+    request_stop: bool
+) {
+    if !worker_busy {
+        while done_ch.try_recv() is .Ok(_) {}
+        return
+    }
+    if request_stop {
+        stop_flag.store(true, std.sync.Ordering.Release)
+    }
+    let _ = try {
+        let _ = done_ch.recv()?
+        true
+    } catch {
+        std.sync.ChannelClosed { .. } => false,
+    }
+    worker_busy = false
+    while done_ch.try_recv() is .Ok(_) {}
+}
+
+/// Process a single UCI command line; returns `true` to quit the UCI loop.
+priv fn dispatch_line(
+    line: str,
+    tables: regicide.core.board.Tables,
+    mut board: regicide.core.board.Board,
+    mut move_overhead_ms: u64,
+    mut worker_busy: bool,
+    job_sink: std.sync.Sink<SearchJob>,
+    done_ch: std.sync.Channel<u64>,
+    stop_flag: std.sync.Atomic<bool>
+) -> bool needs { std.sys.Stdio } {
+    let tokens = split_tokens(line)
+    if tokens.len() == 0 {
+        return false
+    }
+    let cmd = tokens[0]
+    if cmd == "uci" {
+        let v = regicide.core.version()
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_str("id name Regicide ")
+        out.push_str(v)
+        out.push_str("\nid author Adolanium\n")
+        out.push_str("option name Move Overhead type spin default 15 min 0 max 5000\n")
+        out.push_str("uciok\n")
+        let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "uciok\n")
+        return false
+    }
+    if cmd == "isready" {
+        let _ = write_out_line("readyok\n")
+        return false
+    }
+    if cmd == "setoption" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        apply_setoption(tokens, mut move_overhead_ms)
+        return false
+    }
+    if cmd == "ucinewgame" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        board = regicide.core.board.Board.startpos(tables)
+        return false
+    }
+    if cmd == "position" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        if parse_position(tokens, tables) is .Some(nb) {
+            board = nb
+        } else {
+            std.sys.Stdio.eprintln("warn: ignored malformed position command")
+        }
+        return false
+    }
+    if cmd == "go" {
+        // If a prior search finished naturally, drain its done token; if still running, stop and join it first.
+        if worker_busy {
+            if done_ch.try_recv() is .Ok(_) {
+                worker_busy = false
+            } else {
+                wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+            }
+        }
+        let (limits, search_moves) = parse_go(tokens, board, tables, move_overhead_ms)
+        stop_flag.store(false, std.sync.Ordering.Release)
+        let job = SearchJob {
+            board: board.clone(),
+            limits,
+            search_moves,
+        }
+        if job_sink.send(move job) is .Ok(_) {
+            worker_busy = true
+        }
+        return false
+    }
+    if cmd == "stop" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        return false
+    }
+    if cmd == "quit" {
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
+        return true
+    }
+    false
+}
+
+/// Main concurrent UCI protocol loop over `std.sys.Stdio`.
+pub fn run_uci_loop() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let tables = regicide.core.board.Tables.new()
+    let board = regicide.core.board.Board.startpos(tables)
+    let move_overhead_ms: u64 = 15
+    let worker_busy = false
+
+    let job_ch: std.sync.Channel<SearchJob> = std.sync.Channel.new(16)
+    let job_sink = job_ch.sink()
+    let done_ch: std.sync.Channel<u64> = std.sync.Channel.new(16)
+    let done_sink = done_ch.sink()
+    let stop_flag = std.sync.Atomic.new(false)
+
+    scope {
+        let worker = fork { search_worker_loop(tables, job_ch, done_sink, stop_flag) }
+
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        let quit_now = false
+        while !quit_now {
+            let n = try {
+                std.sys.Stdio.read_in(mut buf)?
+            } catch {
+                std.sys.IoError { .. } => 0,
+            }
+            if n == 0 {
+                // Flush any trailing line without newline before EOF exit
+                if buf.len() > 0 {
+                    let rem = std.text.from_utf8_lossy(buf.view_of())
+                    buf.clear()
+                    let _ = dispatch_line(rem, tables, mut board, mut move_overhead_ms, mut worker_busy, job_sink, done_ch, stop_flag)
+                }
+                break
+            }
+
+            // Process every complete line currently buffered (handles LF and CRLF)
+            loop {
+                let d = buf.view_of()
+                let nl = std.bytes.find_byte(d, 0, d.len(), '\n')
+                if nl >= d.len() {
+                    break
+                }
+                let line_end = if nl > 0 && d[nl - 1] == '\r' { nl - 1 } else { nl }
+                let line = std.text.from_utf8_lossy(d[0..line_end])
+                buf.consume(nl + 1)
+                if dispatch_line(line, tables, mut board, mut move_overhead_ms, mut worker_busy, job_sink, done_ch, stop_flag) {
+                    quit_now = true
+                    break
+                }
+            }
+        }
+
+        // Wait cleanly if a non-infinite search was just kicked off right before EOF
+        wait_worker_idle(mut worker_busy, stop_flag, done_ch, quit_now)
+        std.sync.Sink.close(job_sink)
+        std.sync.Channel.close(job_ch)
+        std.tasks.Task.join_ok(move worker)
+    }
+
+    std.sync.Sink.release(move job_sink)
+    std.sync.Sink.release(move done_sink)
+    std.sync.Channel.release(move job_ch)
+    std.sync.Channel.release(move done_ch)
+    0
+}
