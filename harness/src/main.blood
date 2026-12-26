@@ -1,0 +1,11 @@
+namespace harness
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let v = regicide.core.version()
+    try {
+        std.sys.Stdio.write_out("regicide-harness $v\n")?
+    } catch {
+        std.sys.IoError { .. } => { return 1 }
+    }
+    0
+}

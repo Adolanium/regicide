@@ -1,0 +1,45 @@
+namespace regicide
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "--probe" {
+        let rep = provide { std.tasks.PoolTasks } { regicide.core.probe.run_probe() }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("probe ok\n")
+        out.push_str("bitops_checksum=")
+        out.push_u64(rep.bitops_checksum)
+        out.push_str("\nfixed_buf_checksum=")
+        out.push_u64(rep.fixed_buf_checksum)
+        out.push_str("\nalloc_delta=")
+        out.push_u64(rep.alloc_delta)
+        out.push_str("\nmonotonic_delta_ns=")
+        out.push_u64(rep.monotonic_delta_ns)
+        out.push_str("\natomic_sum=")
+        out.push_u64(rep.atomic_sum)
+        out.push_str("\ncancel_observed=")
+        out.push_str(if rep.cancel_observed { "true" } else { "false" })
+        out.push_str("\nsimd_i16_match=")
+        out.push_str(if rep.simd_i16_match { "true" } else { "false" })
+        out.push_str("\nsimd_sdot_match=")
+        out.push_str(if rep.simd_sdot_match { "true" } else { "false" })
+        out.push_str("\nsimd_checksum=")
+        out.push_i64(rep.simd_checksum.to_i64())
+        out.push_str("\n")
+        try {
+            std.sys.Stdio.write_out(out)?
+        } catch {
+            std.sys.IoError { .. } => { return 1 }
+        }
+        if rep.alloc_delta == 0 && rep.atomic_sum == 10000 && rep.cancel_observed && rep.simd_i16_match && rep.simd_sdot_match {
+            return 0
+        }
+        return 1
+    }
+    let v = regicide.core.version()
+    try {
+        std.sys.Stdio.write_out("regicide $v\n")?
+    } catch {
+        std.sys.IoError { .. } => { return 1 }
+    }
+    0
+}
