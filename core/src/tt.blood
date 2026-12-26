@@ -1,0 +1,281 @@
+namespace regicide.core.tt
+
+pub const BOUND_NONE: u8 = 0
+pub const BOUND_EXACT: u8 = 1
+pub const BOUND_LOWER: u8 = 2
+pub const BOUND_UPPER: u8 = 3
+
+/// Compact 16-byte XOR-verified transposition table slot (lockless-ready for SMP).
+@derive(Copy, Eq)
+pub struct TtSlot {
+    pub key_xor: u64
+    pub data: u64
+}
+
+/// Decoded transposition table probe result.
+@derive(Copy, Eq)
+pub struct TtHit {
+    pub found: bool
+    pub best_move: u32
+    pub score: i32
+    pub static_eval: i32
+    pub depth: u8
+    pub bound: u8
+}
+
+/// Bounded 2-way associative Transposition Table with generation aging and full 64-bit key verification.
+pub struct TranspositionTable {
+    pub slots: Vec<TtSlot>
+    pub bucket_mask: u64
+    pub generation: u8
+    pub size_mb: u64
+}
+
+/// Adjust mate scores from ply-relative to TT-root-relative before storing.
+@inline(always)
+pub fn score_to_tt(score: i32, ply: u64) -> i32 {
+    if score > regicide.core.types.SCORE_MATE_BOUND {
+        score + ply.to_i32()
+    } else if score < -regicide.core.types.SCORE_MATE_BOUND {
+        score - ply.to_i32()
+    } else {
+        score
+    }
+}
+
+/// Adjust mate scores from TT-root-relative back to current search `ply` after probing.
+@inline(always)
+pub fn score_from_tt(score: i32, ply: u64) -> i32 {
+    if score > regicide.core.types.SCORE_MATE_BOUND {
+        score - ply.to_i32()
+    } else if score < -regicide.core.types.SCORE_MATE_BOUND {
+        score + ply.to_i32()
+    } else {
+        score
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_data(mv: u32, score: i32, depth: u8, bound: u8, gen: u8, static_eval: i32) -> u64 {
+    let m16 = (mv & 0xFFFF).to_u64()
+    let s16 = score.to_i16().to_u16().to_u64()
+    let d8 = depth.to_u64()
+    let b2 = (bound & 3).to_u64()
+    let g6 = (gen & 63).to_u64()
+    let e16 = static_eval.to_i16().to_u16().to_u64()
+    m16 | (s16 << 16) | (d8 << 32) | (b2 << 40) | (g6 << 42) | (e16 << 48)
+}
+
+@inline(always)
+priv fn unpack_move(data: u64) -> u32 {
+    (data & 0xFFFF).to_u32()
+}
+
+@inline(always)
+priv fn unpack_score(data: u64) -> i32 {
+    ((data >> 16) & 0xFFFF).to_u16().to_i16().to_i32()
+}
+
+@inline(always)
+priv fn unpack_depth(data: u64) -> u8 {
+    ((data >> 32) & 0xFF).to_u8()
+}
+
+@inline(always)
+priv fn unpack_bound(data: u64) -> u8 {
+    ((data >> 40) & 3).to_u8()
+}
+
+@inline(always)
+priv fn unpack_gen(data: u64) -> u8 {
+    ((data >> 42) & 63).to_u8()
+}
+
+@inline(always)
+priv fn unpack_eval(data: u64) -> i32 {
+    ((data >> 48) & 0xFFFF).to_u16().to_i16().to_i32()
+}
+
+priv fn compute_bucket_count(mb: u64) -> u64 {
+    let clamped = if mb < 1 { 1 } else if mb > 2048 { 2048 } else { mb }
+    // Each bucket holds 2 slots * 16 bytes = 32 bytes
+    let max_buckets = (clamped * 1024 * 1024) / 32
+    let buckets: u64 = 1
+    while (buckets << 1) <= max_buckets {
+        buckets = buckets << 1
+    }
+    buckets
+}
+
+pub fn TranspositionTable.new_mb(mb: u64) -> TranspositionTable {
+    let buckets = compute_bucket_count(mb)
+    let num_slots = buckets * 2
+    let slots: Vec<TtSlot> = Vec.with_capacity(num_slots)
+    let zero = TtSlot { key_xor: 0, data: 0 }
+    for _ in 0..num_slots {
+        slots.push(zero)
+    }
+    TranspositionTable {
+        slots,
+        bucket_mask: buckets - 1,
+        generation: 1,
+        size_mb: if mb < 1 { 1 } else if mb > 2048 { 2048 } else { mb },
+    }
+}
+
+/// Construct a tiny table with exact power-of-two bucket count (for collision & replacement unit tests).
+pub fn TranspositionTable.with_buckets(buckets: u64) -> TranspositionTable {
+    let b = if buckets < 1 { 1 } else { buckets }
+    let p: u64 = 1
+    while (p << 1) <= b {
+        p = p << 1
+    }
+    let num_slots = p * 2
+    let slots: Vec<TtSlot> = Vec.with_capacity(num_slots)
+    let zero = TtSlot { key_xor: 0, data: 0 }
+    for _ in 0..num_slots {
+        slots.push(zero)
+    }
+    TranspositionTable {
+        slots,
+        bucket_mask: p - 1,
+        generation: 1,
+        size_mb: 0,
+    }
+}
+
+pub fn TranspositionTable.clear(mut tt: TranspositionTable) {
+    let zero = TtSlot { key_xor: 0, data: 0 }
+    for i in 0..tt.slots.len() {
+        tt.slots[i] = zero
+    }
+    tt.generation = 1
+}
+
+pub fn TranspositionTable.resize_mb(mut tt: TranspositionTable, mb: u64) {
+    let clamped = if mb < 1 { 1 } else if mb > 2048 { 2048 } else { mb }
+    let buckets = compute_bucket_count(clamped)
+    let num_slots = buckets * 2
+    tt.slots.clear()
+    tt.slots.reserve(num_slots)
+    let zero = TtSlot { key_xor: 0, data: 0 }
+    for _ in 0..num_slots {
+        tt.slots.push(zero)
+    }
+    tt.bucket_mask = buckets - 1
+    tt.generation = 1
+    tt.size_mb = clamped
+}
+
+@inline(always)
+pub fn TranspositionTable.new_generation(mut tt: TranspositionTable) {
+    tt.generation = (tt.generation + 1) & 63
+    if tt.generation == 0 {
+        tt.generation = 1
+    }
+}
+
+@inline(always)
+priv fn age_distance(cur_gen: u8, entry_gen: u8) -> i32 {
+    ((cur_gen.to_u32() + 64 - entry_gen.to_u32()) & 63).to_i32()
+}
+
+/// Probe the 2-way bucket for `hash`, adjusting mate scores for `ply`.
+@inline(always)
+pub fn TranspositionTable.probe(tt: TranspositionTable, hash: u64, ply: u64) -> TtHit {
+    let base = (hash & tt.bucket_mask) << 1
+    for off in 0..2 {
+        let slot = tt.slots[base + off]
+        let data = slot.data
+        let bound = unpack_bound(data)
+        if bound != BOUND_NONE && (slot.key_xor ^ data) == hash {
+            return TtHit {
+                found: true,
+                best_move: unpack_move(data),
+                score: score_from_tt(unpack_score(data), ply),
+                static_eval: unpack_eval(data),
+                depth: unpack_depth(data),
+                bound,
+            }
+        }
+    }
+    TtHit {
+        found: false,
+        best_move: regicide.core.types.MOVE_NONE,
+        score: 0,
+        static_eval: regicide.core.types.SCORE_NONE,
+        depth: 0,
+        bound: BOUND_NONE,
+    }
+}
+
+/// Store a search result into the 2-way bucket using depth+age replacement and preserving prior best_move.
+@inline(always)
+pub fn TranspositionTable.store(
+    mut tt: TranspositionTable,
+    hash: u64,
+    mv: u32,
+    score: i32,
+    static_eval: i32,
+    depth: u8,
+    bound: u8,
+    ply: u64
+) {
+    let base = (hash & tt.bucket_mask) << 1
+    let adj_score = score_to_tt(score, ply)
+    let clamped_score = if adj_score > 32000 { 32000 } else if adj_score < -32000 { -32000 } else { adj_score }
+    let clamped_eval = if static_eval > 32000 { 32000 } else if static_eval < -32000 { -32000 } else { static_eval }
+
+    let replace_idx = base
+    let worst_priority: i32 = 1000000
+
+    for off in 0..2 {
+        let idx = base + off
+        let slot = tt.slots[idx]
+        let old_data = slot.data
+        let old_bound = unpack_bound(old_data)
+        if old_bound == BOUND_NONE {
+            let new_data = pack_data(mv, clamped_score, depth, bound, tt.generation, clamped_eval)
+            tt.slots[idx] = TtSlot { key_xor: hash ^ new_data, data: new_data }
+            return
+        }
+        if (slot.key_xor ^ old_data) == hash {
+            // Same position: preserve existing best_move if new move is MOVE_NONE
+            let final_mv = if mv != regicide.core.types.MOVE_NONE { mv } else { unpack_move(old_data) }
+            let old_depth = unpack_depth(old_data)
+            let old_gen = unpack_gen(old_data)
+            if bound == BOUND_EXACT || depth.to_i32() + 3 >= old_depth.to_i32() || old_gen != tt.generation {
+                let new_data = pack_data(final_mv, clamped_score, depth, bound, tt.generation, clamped_eval)
+                tt.slots[idx] = TtSlot { key_xor: hash ^ new_data, data: new_data }
+            }
+            return
+        }
+        let age = age_distance(tt.generation, unpack_gen(old_data))
+        let prio = unpack_depth(old_data).to_i32() - age * 4
+        if prio < worst_priority {
+            worst_priority = prio
+            replace_idx = idx
+        }
+    }
+
+    let new_data = pack_data(mv, clamped_score, depth, bound, tt.generation, clamped_eval)
+    tt.slots[replace_idx] = TtSlot { key_xor: hash ^ new_data, data: new_data }
+}
+
+/// Approximate occupancy in permille (0..1000) for UCI `hashfull`.
+pub fn TranspositionTable.hashfull_permille(tt: TranspositionTable) -> u64 {
+    let n = tt.slots.len()
+    let sample = if n < 1000 { n } else { 1000 }
+    if sample == 0 {
+        return 0
+    }
+    let used: u64 = 0
+    for i in 0..sample {
+        let d = tt.slots[i].data
+        if unpack_bound(d) != BOUND_NONE && unpack_gen(d) == tt.generation {
+            used += 1
+        }
+    }
+    (used * 1000) / sample
+}

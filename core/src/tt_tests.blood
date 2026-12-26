@@ -1,0 +1,90 @@
+namespace regicide.core.tt
+
+test "tt store probe mate normalization across distinct plies" {
+    let tt = TranspositionTable.with_buckets(16)
+    let h: u64 = 0x1234_5678_9ABC_DEF1
+    let mv = regicide.core.types.make_move(12, 28, regicide.core.types.FLAG_DOUBLE_PAWN)
+
+    // Store mate-in-3 discovered at ply 2: score = SCORE_MATE - 5 = 30995
+    let mate_at_ply2 = regicide.core.types.SCORE_MATE - 5
+    tt.store(h, mv, mate_at_ply2, 120, 6, BOUND_EXACT, 2)
+
+    // Probe back at ply 2 -> exact match
+    let hit2 = tt.probe(h, 2)
+    assert hit2.found
+    assert hit2.best_move == mv
+    assert hit2.score == mate_at_ply2
+    assert hit2.static_eval == 120
+    assert hit2.depth == 6
+    assert hit2.bound == BOUND_EXACT
+
+    // Probe the SAME position transposed to ply 5 -> mate score adjusted by -(5 - 2) = -3!
+    let hit5 = tt.probe(h, 5)
+    assert hit5.found
+    assert hit5.score == regicide.core.types.SCORE_MATE - 8
+
+    // Negative mate score (being mated) symmetrically adjusts the opposite way
+    let h2: u64 = 0xDEAD_BEEF_CAFE_0002
+    let mated_at_ply3 = -(regicide.core.types.SCORE_MATE - 7)
+    tt.store(h2, mv, mated_at_ply3, -400, 4, BOUND_UPPER, 3)
+    let mhit6 = tt.probe(h2, 6)
+    assert mhit6.found
+    assert mhit6.score == -(regicide.core.types.SCORE_MATE - 10)
+}
+
+test "tt 2-way collision replacement generation aging and move preservation" {
+    // 1 bucket -> 2 slots; all keys map to bucket 0
+    let tt = TranspositionTable.with_buckets(1)
+    let k1: u64 = 0x1111_0000_0000_0000
+    let k2: u64 = 0x2222_0000_0000_0000
+    let k3: u64 = 0x3333_0000_0000_0000
+    let m1 = regicide.core.types.make_move(1, 18, regicide.core.types.FLAG_QUIET)
+    let m2 = regicide.core.types.make_move(6, 21, regicide.core.types.FLAG_QUIET)
+    let m3 = regicide.core.types.make_move(12, 28, regicide.core.types.FLAG_DOUBLE_PAWN)
+
+    // Fill both slots with depth 10 (k1) and depth 3 (k2)
+    tt.store(k1, m1, 50, 40, 10, BOUND_EXACT, 0)
+    tt.store(k2, m2, -20, -15, 3, BOUND_LOWER, 0)
+    assert tt.probe(k1, 0).found
+    assert tt.probe(k2, 0).found
+
+    // Preserving move on same-key store with MOVE_NONE
+    tt.store(k1, regicide.core.types.MOVE_NONE, 60, 40, 11, BOUND_EXACT, 0)
+    let h1 = tt.probe(k1, 0)
+    assert h1.found && h1.best_move == m1 && h1.score == 60 && h1.depth == 11
+
+    // 3rd colliding key evicts shallower k2 (depth 3), keeping deeper k1 (depth 11)
+    tt.store(k3, m3, 10, 5, 5, BOUND_EXACT, 0)
+    assert tt.probe(k1, 0).found
+    assert tt.probe(k3, 0).found
+    assert !tt.probe(k2, 0).found
+
+    // Age k1 and k3 by advancing generation 4 times; stale deep entry becomes evictable
+    tt.new_generation()
+    tt.new_generation()
+    tt.new_generation()
+    tt.new_generation()
+    // Refresh k3 to current gen, then insert k2 -> k1 (stale) should be evicted
+    tt.store(k3, m3, 12, 5, 6, BOUND_EXACT, 0)
+    tt.store(k2, m2, 0, 0, 2, BOUND_EXACT, 0)
+    assert tt.probe(k3, 0).found
+    assert tt.probe(k2, 0).found
+    assert !tt.probe(k1, 0).found
+}
+
+test "tt resize clear and hashfull permille" {
+    let tt = TranspositionTable.new_mb(1)
+    assert tt.slots.len() == 65536
+    assert tt.hashfull_permille() == 0
+
+    tt.store(0x100, regicide.core.types.make_move(12, 28, regicide.core.types.FLAG_DOUBLE_PAWN), 25, 25, 4, BOUND_EXACT, 0)
+    assert tt.probe(0x100, 0).found
+
+    tt.clear()
+    assert !tt.probe(0x100, 0).found
+    assert tt.hashfull_permille() == 0
+
+    tt.resize_mb(2)
+    assert tt.slots.len() == 131072
+    assert tt.size_mb == 2
+}
