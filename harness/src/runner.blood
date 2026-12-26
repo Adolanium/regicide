@@ -1,0 +1,861 @@
+namespace harness.runner
+
+/// Specification for launching one UCI engine binary.
+pub struct EngineSpec {
+    pub name: str
+    pub path: str
+    pub args: Vec<str>
+    pub options: Vec<(str, str)>
+}
+
+/// Time control in milliseconds (base + increment per move).
+@derive(Copy, Eq, Show)
+pub struct TimeControl {
+    pub base_ms: u64
+    pub inc_ms: u64
+}
+
+/// Reason a game ended.
+@derive(Copy, Eq, Show)
+pub enum Termination {
+    Checkmate
+    Stalemate
+    InsufficientMaterial
+    ThreefoldRepetition
+    FiftyMoveRule
+    MoveLimitDraw
+    IllegalMove
+    Timeout
+    Crash
+    ProtocolError
+}
+
+/// Single completed game result and move history.
+pub struct GameRecord {
+    pub pair_idx: u64
+    pub game_in_pair: u64
+    pub opening_fen: str
+    pub white_name: str
+    pub black_name: str
+    pub result_str: str
+    pub outcome_a: harness.stats.GameOutcome
+    pub term: Termination
+    pub moves: Vec<str>
+    pub white_time_loss: bool
+    pub black_time_loss: bool
+}
+
+/// Response from an engine to one UCI `go` turn.
+priv enum MoveReply {
+    Played { mv: str, elapsed_ms: u64 }
+    Timeout
+    Crash
+    ProtocolError
+}
+
+/// Format Termination as compact string tag.
+pub fn term_to_str(t: Termination) -> str {
+    match t {
+        Termination.Checkmate => "checkmate",
+        Termination.Stalemate => "stalemate",
+        Termination.InsufficientMaterial => "insufficient_material",
+        Termination.ThreefoldRepetition => "threefold_repetition",
+        Termination.FiftyMoveRule => "fifty_move_rule",
+        Termination.MoveLimitDraw => "move_limit_draw",
+        Termination.IllegalMove => "illegal_move",
+        Termination.Timeout => "timeout",
+        Termination.Crash => "crash",
+        Termination.ProtocolError => "protocol_error",
+    }
+}
+
+pub fn outcome_to_str(o: harness.stats.GameOutcome) -> str {
+    match o {
+        harness.stats.GameOutcome.WinA => "A",
+        harness.stats.GameOutcome.Draw => "D",
+        harness.stats.GameOutcome.WinB => "B",
+    }
+}
+
+pub fn parse_outcome(s: str) -> Option<harness.stats.GameOutcome> {
+    if s == "A" { .Some(harness.stats.GameOutcome.WinA) }
+    else if s == "D" { .Some(harness.stats.GameOutcome.Draw) }
+    else if s == "B" { .Some(harness.stats.GameOutcome.WinB) }
+    else { .None }
+}
+
+/// Read one complete line from child stdout before `deadline_ns` (monotonic ns).
+/// Returns `.Some(line)` on line, `.None` on timeout/EOF/error (`eof_flag` distinguishes EOF/crash).
+priv fn read_child_line(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    deadline_ns: u64,
+    mut crashed: bool
+) -> Option<str> {
+    loop {
+        let d = buf.view_of()
+        let nl = std.bytes.find_byte(d, 0, d.len(), '\n')
+        if nl < d.len() {
+            let line_end = if nl > 0 && d[nl - 1] == '\r' { nl - 1 } else { nl }
+            let line = std.text.from_utf8_lossy(d[0..line_end])
+            buf.consume(nl + 1)
+            return .Some(line)
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            return .None
+        }
+        let rem = deadline_ns - now
+        let wait_ns = if rem > 25_000_000 { 25_000_000 } else { rem }
+        let read_res: Result<u64, std.sys.IoKind> = try {
+            .Ok(child.read_stdout_within(mut buf, wait_ns)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.TimedOut || kind is std.sys.IoKind.WouldBlock {
+                    .Ok(0u64)
+                } else {
+                    crashed = true
+                    .Err(kind)
+                }
+            },
+        }
+        match read_res {
+            .Err(_) => { return .None },
+            .Ok(n) => {
+                if n == 0 {
+                    // Distinguish timeout vs EOF/exited child
+                    let exited = try {
+                        child.try_wait()? is .Some(_)
+                    } catch {
+                        std.sys.IoError { .. } => true,
+                    }
+                    if exited {
+                        // Try one final non-blocking drain in case output landed right before exit
+                        let drained = try {
+                            child.read_stdout_within(mut buf, 1_000_000)?
+                        } catch {
+                            std.sys.IoError { .. } => 0,
+                        }
+                        if drained == 0 {
+                            let d2 = buf.view_of()
+                            if std.bytes.find_byte(d2, 0, d2.len(), '\n') >= d2.len() {
+                                crashed = true
+                                return .None
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    .None
+}
+
+priv fn send_child_line(mut child: std.sys.IoChild, line: str) -> bool {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1)
+    b.push_str(line)
+    b.push_byte('\n')
+    try {
+        child.write_all(b.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn wait_for_token(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    expected: str,
+    timeout_ms: u64
+) -> bool {
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000
+    let crashed = false
+    loop {
+        let ol = read_child_line(mut child, mut buf, deadline, mut crashed)
+        let .Some(line) = ol else { return false }
+        if line.trim() == expected {
+            return true
+        }
+    }
+    false
+}
+
+priv fn spawn_uci_engine(spec: EngineSpec) -> Option<(std.sys.IoChild, std.bytes.Bytes)> needs { std.sys.Process } {
+    let cmd = std.sys.command(spec.path)
+    cmd.args = spec.args.clone()
+    let opts = std.sys.SpawnOptions.piped()
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+
+    if !send_child_line(mut child, "uci") || !wait_for_token(mut child, mut buf, "uciok", 10000) {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    for i in 0..spec.options.len() {
+        let (k, v) = spec.options[i]
+        let opt_line = std.bytes.Bytes.with_capacity(64)
+        opt_line.push_str("setoption name ")
+        opt_line.push_str(k)
+        if !v.is_empty() {
+            opt_line.push_str(" value ")
+            opt_line.push_str(v)
+        }
+        let s = std.text.from_utf8_lossy(opt_line.view_of())
+        if !send_child_line(mut child, s) {
+            std.sys.IoChild.abort(move child)
+            return .None
+        }
+    }
+    if !send_child_line(mut child, "isready") || !wait_for_token(mut child, mut buf, "readyok", 15000) {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    if !send_child_line(mut child, "ucinewgame") || !send_child_line(mut child, "isready") || !wait_for_token(mut child, mut buf, "readyok", 15000) {
+        std.sys.IoChild.abort(move child)
+        return .None
+    }
+    .Some((child, buf))
+}
+
+priv fn shutdown_uci_engine(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let _ = send_child_line(mut child, "quit")
+    let exited = try {
+        child.wait_within(300_000_000)? is .Some(_)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exited {
+        let _ = try {
+            let _ = std.sys.IoChild.close_exit(move child)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Ask one UCI engine for its next move under live clock state.
+priv fn ask_move(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    start_fen: str,
+    moves: [str],
+    wtime_ms: u64,
+    btime_ms: u64,
+    inc_ms: u64,
+    my_rem_ms: u64
+) -> MoveReply {
+    let pos_cmd = std.bytes.Bytes.with_capacity(128 + moves.len() * 6)
+    pos_cmd.push_str("position fen ")
+    pos_cmd.push_str(start_fen)
+    if moves.len() > 0 {
+        pos_cmd.push_str(" moves")
+        for i in 0..moves.len() {
+            pos_cmd.push_byte(' ')
+            pos_cmd.push_str(moves[i])
+        }
+    }
+    if !send_child_line(mut child, std.text.from_utf8_lossy(pos_cmd.view_of())) {
+        return MoveReply.Crash
+    }
+
+    let go_cmd = std.bytes.Bytes.with_capacity(96)
+    go_cmd.push_str("go wtime ")
+    go_cmd.push_u64(wtime_ms)
+    go_cmd.push_str(" btime ")
+    go_cmd.push_u64(btime_ms)
+    go_cmd.push_str(" winc ")
+    go_cmd.push_u64(inc_ms)
+    go_cmd.push_str(" binc ")
+    go_cmd.push_u64(inc_ms)
+
+    let t0 = std.perf.now_ns()
+    if !send_child_line(mut child, std.text.from_utf8_lossy(go_cmd.view_of())) {
+        return MoveReply.Crash
+    }
+
+    // Strict clock deadline (allow 50 ms I/O polling slack past clock before cutting off,
+    // then strictly adjudicate elapsed_ms > my_rem_ms as a clock timeout).
+    let hard_deadline = t0 + (my_rem_ms + 50) * 1_000_000
+    let crashed = false
+    loop {
+        let ol = read_child_line(mut child, mut buf, hard_deadline, mut crashed)
+        let .Some(line) = ol else {
+            return if crashed { MoveReply.Crash } else { MoveReply.Timeout }
+        }
+        let trimmed = line.trim()
+        if trimmed.starts_with("bestmove ") {
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+            if elapsed_ms > my_rem_ms {
+                return MoveReply.Timeout
+            }
+            let parts = trimmed.split(" ")
+            if parts.len() < 2 || parts[1].is_empty() {
+                return MoveReply.ProtocolError
+            }
+            return MoveReply.Played { mv: parts[1].clone(), elapsed_ms }
+        }
+    }
+    MoveReply.Timeout
+}
+
+/// Play one complete timed UCI game between White and Black from `opening_fen`.
+/// `a_is_white` maps the game result accurately back to Engine A's perspective.
+pub fn play_game(
+    white_spec: EngineSpec,
+    black_spec: EngineSpec,
+    a_is_white: bool,
+    pair_idx: u64,
+    game_in_pair: u64,
+    opening_fen: str,
+    tc: TimeControl,
+    tables: regicide.core.board.Tables
+) -> GameRecord needs { std.sys.Process } {
+    let b = try {
+        regicide.core.board.Board.from_fen(opening_fen, tables)?
+    } catch {
+        regicide.core.board.FenError.BadFieldCount
+        | regicide.core.board.FenError.BadRankCount
+        | regicide.core.board.FenError.BadRankWidth
+        | regicide.core.board.FenError.BadPieceChar
+        | regicide.core.board.FenError.BadKingCount
+        | regicide.core.board.FenError.PawnOnBackRank
+        | regicide.core.board.FenError.BadSide
+        | regicide.core.board.FenError.BadCastling
+        | regicide.core.board.FenError.BadEnPassant
+        | regicide.core.board.FenError.BadHalfmove
+        | regicide.core.board.FenError.BadFullmove
+        | regicide.core.board.FenError.OpponentInCheck => regicide.core.board.Board.startpos(tables),
+    }
+
+    let w_opt = spawn_uci_engine(white_spec)
+    let .Some((w_child, w_buf)) = w_opt else {
+        let out_a = if a_is_white { harness.stats.GameOutcome.WinB } else { harness.stats.GameOutcome.WinA }
+        return GameRecord {
+            pair_idx, game_in_pair, opening_fen: opening_fen.clone(),
+            white_name: white_spec.name.clone(), black_name: black_spec.name.clone(),
+            result_str: "0-1", outcome_a: out_a, term: Termination.Crash,
+            moves: [], white_time_loss: false, black_time_loss: false,
+        }
+    }
+    let b_opt = spawn_uci_engine(black_spec)
+    let .Some((b_child, b_buf)) = b_opt else {
+        shutdown_uci_engine(move w_child)
+        let out_a = if a_is_white { harness.stats.GameOutcome.WinA } else { harness.stats.GameOutcome.WinB }
+        return GameRecord {
+            pair_idx, game_in_pair, opening_fen: opening_fen.clone(),
+            white_name: white_spec.name.clone(), black_name: black_spec.name.clone(),
+            result_str: "1-0", outcome_a: out_a, term: Termination.Crash,
+            moves: [], white_time_loss: false, black_time_loss: false,
+        }
+    }
+
+    let moves: Vec<str> = Vec.with_capacity(128)
+    let wtime = tc.base_ms
+    let btime = tc.base_ms
+    let res_str = "1/2-1/2"
+    let out_a = harness.stats.GameOutcome.Draw
+    let term = Termination.MoveLimitDraw
+    let w_tl = false
+    let b_tl = false
+
+    let ply: u64 = 0
+    while ply < 500 {
+        // Check symmetric chess termination rules before asking for a move
+        let st = regicide.core.movegen.game_status(b, tables)
+        if st != regicide.core.board.GameStatus.Ongoing {
+            match st {
+                regicide.core.board.GameStatus.Checkmate { winner } => {
+                    term = Termination.Checkmate
+                    if winner == regicide.core.types.WHITE {
+                        res_str = "1-0"
+                        out_a = if a_is_white { harness.stats.GameOutcome.WinA } else { harness.stats.GameOutcome.WinB }
+                    } else {
+                        res_str = "0-1"
+                        out_a = if a_is_white { harness.stats.GameOutcome.WinB } else { harness.stats.GameOutcome.WinA }
+                    }
+                },
+                regicide.core.board.GameStatus.Stalemate => {
+                    term = Termination.Stalemate
+                    res_str = "1/2-1/2"
+                    out_a = harness.stats.GameOutcome.Draw
+                },
+                regicide.core.board.GameStatus.DrawInsufficientMaterial => {
+                    term = Termination.InsufficientMaterial
+                    res_str = "1/2-1/2"
+                    out_a = harness.stats.GameOutcome.Draw
+                },
+                regicide.core.board.GameStatus.DrawThreefoldClaimable
+                | regicide.core.board.GameStatus.DrawFivefoldRepetition => {
+                    term = Termination.ThreefoldRepetition
+                    res_str = "1/2-1/2"
+                    out_a = harness.stats.GameOutcome.Draw
+                },
+                regicide.core.board.GameStatus.DrawFiftyMoveClaimable
+                | regicide.core.board.GameStatus.DrawSeventyFiveMove => {
+                    term = Termination.FiftyMoveRule
+                    res_str = "1/2-1/2"
+                    out_a = harness.stats.GameOutcome.Draw
+                },
+                regicide.core.board.GameStatus.Ongoing => {},
+            }
+            break
+        }
+
+        let side = b.side
+        let reply = if side == regicide.core.types.WHITE {
+            ask_move(mut w_child, mut w_buf, opening_fen, moves, wtime, btime, tc.inc_ms, wtime)
+        } else {
+            ask_move(mut b_child, mut b_buf, opening_fen, moves, wtime, btime, tc.inc_ms, btime)
+        }
+
+        let side_lost = false
+        match reply {
+            MoveReply.Played { mv, elapsed_ms } => {
+                if side == regicide.core.types.WHITE {
+                    wtime = wtime - elapsed_ms + tc.inc_ms
+                } else {
+                    btime = btime - elapsed_ms + tc.inc_ms
+                }
+                let parsed = regicide.core.movegen.parse_uci_move(b, tables, mv)
+                if parsed is .Some(m) {
+                    b.make_move(tables, m)
+                    moves.push(mv)
+                    ply += 1
+                } else {
+                    term = Termination.IllegalMove
+                    side_lost = true
+                }
+            },
+            MoveReply.Timeout => {
+                term = Termination.Timeout
+                if side == regicide.core.types.WHITE { w_tl = true } else { b_tl = true }
+                side_lost = true
+            },
+            MoveReply.Crash => {
+                term = Termination.Crash
+                side_lost = true
+            },
+            MoveReply.ProtocolError => {
+                term = Termination.ProtocolError
+                side_lost = true
+            },
+        }
+
+        if side_lost {
+            if side == regicide.core.types.WHITE {
+                res_str = "0-1"
+                out_a = if a_is_white { harness.stats.GameOutcome.WinB } else { harness.stats.GameOutcome.WinA }
+            } else {
+                res_str = "1-0"
+                out_a = if a_is_white { harness.stats.GameOutcome.WinA } else { harness.stats.GameOutcome.WinB }
+            }
+            break
+        }
+    }
+
+    shutdown_uci_engine(move w_child)
+    shutdown_uci_engine(move b_child)
+
+    GameRecord {
+        pair_idx,
+        game_in_pair,
+        opening_fen: opening_fen.clone(),
+        white_name: white_spec.name.clone(),
+        black_name: black_spec.name.clone(),
+        result_str: res_str,
+        outcome_a: out_a,
+        term,
+        moves,
+        white_time_loss: w_tl,
+        black_time_loss: b_tl,
+    }
+}
+
+/// Format a completed `GameRecord` as a clean PGN entry (using UCI coordinate moves in comment/movetext).
+pub fn format_pgn(rec: GameRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("[Event \"Regicide Match\"]\n")
+    out.push_str("[Round \"")
+    out.push_u64(rec.pair_idx + 1)
+    out.push_byte('.')
+    out.push_u64(rec.game_in_pair + 1)
+    out.push_str("\"]\n")
+    out.push_str("[White \"")
+    out.push_str(rec.white_name)
+    out.push_str("\"]\n[Black \"")
+    out.push_str(rec.black_name)
+    out.push_str("\"]\n[Result \"")
+    out.push_str(rec.result_str)
+    out.push_str("\"]\n[Termination \"")
+    out.push_str(term_to_str(rec.term))
+    out.push_str("\"]\n[SetUp \"1\"]\n[FEN \"")
+    out.push_str(rec.opening_fen)
+    out.push_str("\"]\n\n")
+    for i in 0..rec.moves.len() {
+        if i > 0 {
+            if (i % 12) == 0 { out.push_byte('\n') } else { out.push_byte(' ') }
+        }
+        out.push_str(rec.moves[i])
+    }
+    if rec.moves.len() > 0 {
+        out.push_byte(' ')
+    }
+    out.push_str(rec.result_str)
+    out.push_str("\n\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Format a single TSV checkpoint row for resumable batch state.
+pub fn format_tsv_row(rec: GameRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_u64(rec.pair_idx)
+    out.push_byte('\t')
+    out.push_u64(rec.game_in_pair)
+    out.push_byte('\t')
+    out.push_str(outcome_to_str(rec.outcome_a))
+    out.push_byte('\t')
+    out.push_str(rec.result_str)
+    out.push_byte('\t')
+    out.push_str(term_to_str(rec.term))
+    out.push_byte('\t')
+    out.push_u64(if rec.white_time_loss { 1 } else { 0 })
+    out.push_byte('\t')
+    out.push_u64(if rec.black_time_loss { 1 } else { 0 })
+    out.push_byte('\t')
+    out.push_u64(rec.moves.len())
+    out.push_byte('\t')
+    out.push_str(rec.opening_fen)
+    out.push_byte('\n')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parsed resumable row from `results.tsv`.
+@derive(Copy, Eq)
+pub struct SavedRow {
+    pub pair_idx: u64
+    pub game_in_pair: u64
+    pub outcome_a: harness.stats.GameOutcome
+    pub w_tl: bool
+    pub b_tl: bool
+}
+
+/// Parse existing `results.tsv` text into saved rows (skipping header/blank lines).
+pub fn parse_tsv_rows(text: str) -> Vec<SavedRow> {
+    let out: Vec<SavedRow> = Vec.with_capacity(64)
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.is_empty() || l.starts_with("pair\t") {
+            continue
+        }
+        let cols = l.split("\t")
+        if cols.len() < 7 {
+            continue
+        }
+        let op: Option<u64> = try { .Some(std.num.parse_u64(cols[0])?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        let og: Option<u64> = try { .Some(std.num.parse_u64(cols[1])?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        let oo = parse_outcome(cols[2])
+        if op is .Some(pair_idx) && og is .Some(game_in_pair) && oo is .Some(outcome_a) {
+            out.push(SavedRow {
+                pair_idx,
+                game_in_pair,
+                outcome_a,
+                w_tl: cols[5] == "1",
+                b_tl: cols[6] == "1",
+            })
+        }
+    }
+    out
+}
+
+/// Deterministically shuffle opening indices using Fisher-Yates + SplitMix64.
+@overflow(wrap)
+pub fn shuffle_indices(n: u64, seed: u64) -> Vec<u64> {
+    let idxs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        idxs.push(i)
+    }
+    let state = seed ^ 0x9E37_79B9_7F4A_7C15
+    if n <= 1 {
+        return idxs
+    }
+    let i = n - 1
+    while i > 0 {
+        state += 0x9E37_79B9_7F4A_7C15
+        let z = state
+        z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+        let r = z ^ (z >> 31)
+        let j = r % (i + 1)
+        let tmp = idxs[i]
+        idxs[i] = idxs[j]
+        idxs[j] = tmp
+        i -= 1
+    }
+    idxs
+}
+
+/// Load non-empty FEN lines from an EPD/FEN opening file.
+pub fn load_openings(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let lines = text.lines()
+    let out: Vec<str> = Vec.with_capacity(lines.len())
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if !l.is_empty() && !l.starts_with("#") {
+            out.push(l)
+        }
+    }
+    out
+}
+
+priv fn find_saved_outcome(rows: [SavedRow], pair_idx: u64, game_in_pair: u64) -> Option<harness.stats.GameOutcome> {
+    for i in 0..rows.len() {
+        if rows[i].pair_idx == pair_idx && rows[i].game_in_pair == game_in_pair {
+            return .Some(rows[i].outcome_a)
+        }
+    }
+    .None
+}
+
+priv fn append_text_file(path: str, chunk: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = if std.sys.Fs.exists(path)? {
+        std.sys.Fs.read(path)?
+    } else {
+        []
+    }
+    let buf = std.bytes.Bytes.from_vec(move existing)
+    buf.push_str(chunk)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
+}
+
+/// Batch match execution summary.
+pub struct BatchSummary {
+    pub counts: harness.stats.PentaCounts
+    pub stats: harness.stats.MatchStats
+    pub sprt: Option<harness.stats.SprtResult>
+    pub newly_played_games: u64
+    pub time_losses_a: u64
+    pub time_losses_b: u64
+    pub incidents: u64
+}
+
+/// Run a resumable paired color-reversed match batch (never duplicating completed games).
+pub fn run_match_batch(
+    spec_a: EngineSpec,
+    spec_b: EngineSpec,
+    openings: [str],
+    pairs_target: u64,
+    tc: TimeControl,
+    seed: u64,
+    out_dir: str,
+    use_sprt: bool,
+    elo0: f64,
+    elo1: f64
+) -> BatchSummary needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let tsv_path = std.path.join(out_dir, "results.tsv")
+    let pgn_path = std.path.join(out_dir, "games.pgn")
+
+    let saved: Vec<SavedRow> = if std.sys.Fs.exists(tsv_path)? {
+        let raw_bytes = std.sys.Fs.read(tsv_path)?
+        let raw = std.text.from_utf8_lossy(raw_bytes)
+        parse_tsv_rows(raw)
+    } else {
+        append_text_file(tsv_path, "pair\tgame\toutcome_a\tresult\ttermination\tw_tl\tb_tl\tplies\tfen\n")?
+        []
+    }
+
+    let tables = regicide.core.board.Tables.new()
+    let order = if openings.len() > 0 { shuffle_indices(openings.len(), seed) } else { [] }
+    let counts = harness.stats.PentaCounts.empty()
+    let newly_played: u64 = 0
+    let tl_a: u64 = 0
+    let tl_b: u64 = 0
+    let incidents: u64 = 0
+    let last_sprt: Option<harness.stats.SprtResult> = .None
+
+    for pair_idx in 0..pairs_target {
+        let fen = if order.len() > 0 {
+            openings[order[pair_idx % order.len()]]
+        } else {
+            regicide.core.types.STARTPOS_FEN
+        }
+        // Alternate which color Engine A plays first across pairs
+        let g0_a_white = (pair_idx & 1) == 0
+
+        let o0 = if find_saved_outcome(saved, pair_idx, 0) is .Some(prev0) {
+            prev0
+        } else {
+            let rec = if g0_a_white {
+                play_game(spec_a, spec_b, true, pair_idx, 0, fen, tc, tables)
+            } else {
+                play_game(spec_b, spec_a, false, pair_idx, 0, fen, tc, tables)
+            }
+            if g0_a_white {
+                if rec.white_time_loss { tl_a += 1 }
+                if rec.black_time_loss { tl_b += 1 }
+            } else {
+                if rec.black_time_loss { tl_a += 1 }
+                if rec.white_time_loss { tl_b += 1 }
+            }
+            if rec.term is Termination.IllegalMove | Termination.Crash | Termination.Timeout | Termination.ProtocolError {
+                incidents += 1
+            }
+            append_text_file(tsv_path, format_tsv_row(rec))?
+            append_text_file(pgn_path, format_pgn(rec))?
+            newly_played += 1
+            rec.outcome_a
+        }
+
+        let o1 = if find_saved_outcome(saved, pair_idx, 1) is .Some(prev1) {
+            prev1
+        } else {
+            let rec = if g0_a_white {
+                play_game(spec_b, spec_a, false, pair_idx, 1, fen, tc, tables)
+            } else {
+                play_game(spec_a, spec_b, true, pair_idx, 1, fen, tc, tables)
+            }
+            if g0_a_white {
+                if rec.black_time_loss { tl_a += 1 }
+                if rec.white_time_loss { tl_b += 1 }
+            } else {
+                if rec.white_time_loss { tl_a += 1 }
+                if rec.black_time_loss { tl_b += 1 }
+            }
+            if rec.term is Termination.IllegalMove | Termination.Crash | Termination.Timeout | Termination.ProtocolError {
+                incidents += 1
+            }
+            append_text_file(tsv_path, format_tsv_row(rec))?
+            append_text_file(pgn_path, format_pgn(rec))?
+            newly_played += 1
+            rec.outcome_a
+        }
+
+        counts.add_pair(o0, o1)
+        if use_sprt {
+            let sp = harness.stats.pentanomial_sprt(counts, elo0, elo1, 0.05, 0.05)
+            let done_sprt = sp.verdict != harness.stats.SprtVerdict.Continue
+            last_sprt = .Some(sp)
+            if done_sprt {
+                break
+            }
+        }
+    }
+
+    let st = harness.stats.analyze_pairs(counts)
+    BatchSummary {
+        counts,
+        stats: st,
+        sprt: last_sprt,
+        newly_played_games: newly_played,
+        time_losses_a: tl_a,
+        time_losses_b: tl_b,
+        incidents,
+    }
+}
+
+/// Built-in dummy UCI opponent for fault-injection testing:
+/// mode = "legal" | "illegal" | "crash" | "hang" | "overrun"
+pub fn run_dummy_uci(mode: str) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let tables = regicide.core.board.Tables.new()
+    let board = regicide.core.board.Board.startpos(tables)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        let n = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        loop {
+            let d = buf.view_of()
+            let nl = std.bytes.find_byte(d, 0, d.len(), '\n')
+            if nl >= d.len() { break }
+            let end = if nl > 0 && d[nl - 1] == '\r' { nl - 1 } else { nl }
+            let line = std.text.from_utf8_lossy(d[0..end]).trim()
+            buf.consume(nl + 1)
+
+            if line == "uci" {
+                let _ = try { std.sys.Stdio.write_out("id name Dummy-$mode\nuciok\n")?; true } catch { std.sys.IoError { .. } => false }
+            } else if line == "isready" {
+                let _ = try { std.sys.Stdio.write_out("readyok\n")?; true } catch { std.sys.IoError { .. } => false }
+            } else if line == "ucinewgame" {
+                board = regicide.core.board.Board.startpos(tables)
+            } else if line.starts_with("position ") {
+                let toks = line.split(" ")
+                let idx: u64 = 1
+                if idx < toks.len() && toks[idx] == "startpos" {
+                    board = regicide.core.board.Board.startpos(tables)
+                    idx += 1
+                } else if idx < toks.len() && toks[idx] == "fen" && idx + 6 < toks.len() {
+                    let fb = std.bytes.Bytes.with_capacity(96)
+                    for k in 0..6 {
+                        if k > 0 { fb.push_byte(' ') }
+                        fb.push_str(toks[idx + 1 + k])
+                    }
+                    idx += 7
+                    let fen_s = std.text.from_utf8_lossy(fb.view_of())
+                    board = try {
+                        regicide.core.board.Board.from_fen(fen_s, tables)?
+                    } catch {
+                        regicide.core.board.FenError.BadFieldCount
+                        | regicide.core.board.FenError.BadRankCount
+                        | regicide.core.board.FenError.BadRankWidth
+                        | regicide.core.board.FenError.BadPieceChar
+                        | regicide.core.board.FenError.BadKingCount
+                        | regicide.core.board.FenError.PawnOnBackRank
+                        | regicide.core.board.FenError.BadSide
+                        | regicide.core.board.FenError.BadCastling
+                        | regicide.core.board.FenError.BadEnPassant
+                        | regicide.core.board.FenError.BadHalfmove
+                        | regicide.core.board.FenError.BadFullmove
+                        | regicide.core.board.FenError.OpponentInCheck => regicide.core.board.Board.startpos(tables),
+                    }
+                }
+                if idx < toks.len() && toks[idx] == "moves" {
+                    idx += 1
+                    while idx < toks.len() {
+                        if regicide.core.movegen.parse_uci_move(board, tables, toks[idx]) is .Some(m) {
+                            board.make_move(tables, m)
+                        }
+                        idx += 1
+                    }
+                }
+            } else if line.starts_with("go") {
+                if mode == "crash" {
+                    return 42
+                }
+                if mode == "hang" {
+                    std.sys.Clock.sleep(std.time.millis(30000))
+                    return 0
+                }
+                if mode == "overrun" {
+                    std.sys.Clock.sleep(std.time.millis(350))
+                }
+                if mode == "illegal" {
+                    let _ = try { std.sys.Stdio.write_out("bestmove a1h8\n")?; true } catch { std.sys.IoError { .. } => false }
+                } else {
+                    let list = regicide.core.types.MoveList.new()
+                    regicide.core.movegen.gen_legal(board, tables, mut list)
+                    let mv_s = if list.count > 0 { regicide.core.types.move_to_uci(list.moves[0]) } else { "0000" }
+                    let _ = try { std.sys.Stdio.write_out("bestmove $mv_s\n")?; true } catch { std.sys.IoError { .. } => false }
+                }
+            } else if line == "quit" {
+                return 0
+            }
+        }
+    }
+    0
+}

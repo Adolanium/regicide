@@ -1,0 +1,78 @@
+namespace harness.stats
+
+test "logistic elo transform monotonicity and boundaries" {
+    assert std.f64.abs(elo_to_score(0.0) - 0.5) < 1e-12
+    assert std.f64.abs(score_to_elo(0.5)) < 1e-12
+    let s100 = elo_to_score(100.0)
+    assert std.f64.abs(score_to_elo(s100) - 100.0) < 1e-9
+    let sm50 = elo_to_score(-50.0)
+    assert std.f64.abs(score_to_elo(sm50) + 50.0) < 1e-9
+    assert std.f64.is_infinite(score_to_elo(1.0)) && score_to_elo(1.0) > 0.0
+    assert std.f64.is_infinite(score_to_elo(0.0)) && score_to_elo(0.0) < 0.0
+}
+
+test "analyze_pairs on known balanced and skewed synthetic distributions" {
+    // 100 balanced pairs: 10 LL, 20 LD, 40 DD/WL, 20 WD, 10 WW -> score = 0.50 exact
+    let p_bal = PentaCounts { p0: 10, p1: 20, p2: 40, p3: 20, p4: 10, wins: 40, draws: 120, losses: 40 }
+    let st_bal = analyze_pairs(p_bal)
+    assert st_bal.pairs == 100 && st_bal.games == 200
+    assert std.f64.abs(st_bal.score - 0.5) < 1e-12
+    assert !st_bal.degenerate
+    assert st_bal.ci_lo_score < 0.5 && st_bal.ci_hi_score > 0.5
+    assert st_bal.elo_lo < 0.0 && st_bal.elo_hi > 0.0
+
+    // Strong positive treatment: 200 pairs scoring 60% -> lower 95% bound strictly > 50%
+    let p_win = PentaCounts { p0: 10, p1: 20, p2: 70, p3: 60, p4: 40, wins: 140, draws: 200, losses: 60 }
+    let st_win = analyze_pairs(p_win)
+    assert st_win.pairs == 200 && st_win.games == 400
+    assert std.f64.abs(st_win.score - 0.6) < 1e-12
+    assert st_win.ci_lo_score > 0.5
+    assert st_win.elo_lo > 0.0
+}
+
+test "analyze_pairs handles degenerate all-win all-loss and all-draw conservatively" {
+    // 10/10 WW pairs -> must NOT report finite Elo or 100% lower bound
+    let all_win = PentaCounts { p0: 0, p1: 0, p2: 0, p3: 0, p4: 10, wins: 20, draws: 0, losses: 0 }
+    let sw = analyze_pairs(all_win)
+    assert sw.degenerate
+    assert std.f64.is_infinite(sw.elo) && sw.elo > 0.0
+    assert sw.ci_lo_score > 0.5 && sw.ci_lo_score < 1.0
+
+    // 10/10 LL pairs -> must NOT report finite Elo
+    let all_loss = PentaCounts { p0: 10, p1: 0, p2: 0, p3: 0, p4: 0, wins: 0, draws: 0, losses: 20 }
+    let sl = analyze_pairs(all_loss)
+    assert sl.degenerate
+    assert std.f64.is_infinite(sl.elo) && sl.elo < 0.0
+    assert sl.ci_hi_score > 0.0 && sl.ci_hi_score < 0.5
+
+    // 20/20 identical 1.0 pairs -> non-zero CI spanning 0.5
+    let all_draw = PentaCounts { p0: 0, p1: 0, p2: 20, p3: 0, p4: 0, wins: 0, draws: 40, losses: 0 }
+    let sd = analyze_pairs(all_draw)
+    assert sd.degenerate
+    assert sd.ci_lo_score < 0.5 && sd.ci_hi_score > 0.5
+}
+
+test "pentanomial sprt accepts H1, accepts H0, and continues appropriately" {
+    // Clearly stronger (+90 Elo over 200 pairs) vs H0=0, H1=10 (expected LLR ~ +4.7 > 2.94)
+    let strong = PentaCounts { p0: 8, p1: 24, p2: 68, p3: 60, p4: 40, wins: 140, draws: 220, losses: 40 }
+    let r_h1 = pentanomial_sprt(strong, 0.0, 10.0, 0.05, 0.05)
+    assert r_h1.verdict == SprtVerdict.AcceptH1
+    assert r_h1.llr > r_h1.upper_bound
+
+    // Clearly weaker (-90 Elo over 200 pairs) vs H0=0, H1=10 (expected LLR ~ -5.2 < -2.94)
+    let weak = PentaCounts { p0: 40, p1: 60, p2: 68, p3: 24, p4: 8, wins: 40, draws: 220, losses: 140 }
+    let r_h0 = pentanomial_sprt(weak, 0.0, 10.0, 0.05, 0.05)
+    assert r_h0.verdict == SprtVerdict.AcceptH0
+    assert r_h0.llr < r_h0.lower_bound
+
+    // Tiny balanced sample -> Continue
+    let tiny = PentaCounts { p0: 1, p1: 2, p2: 4, p3: 2, p4: 1, wins: 4, draws: 12, losses: 4 }
+    let r_mid = pentanomial_sprt(tiny, 0.0, 10.0, 0.05, 0.05)
+    assert r_mid.verdict == SprtVerdict.Continue
+}
+
+test "required_pairs_90_power calculation sanity" {
+    // Typical chess pair variance ~0.07 -> +5 Elo (~0.007195 score delta) requires ~14,000+ pairs
+    let n = required_pairs_90_power(0.07, 5.0)
+    assert n > 10000 && n < 20000
+}

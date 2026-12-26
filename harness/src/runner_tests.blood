@@ -1,0 +1,57 @@
+namespace harness.runner
+
+test "shuffle_indices produces exact permutation and is deterministic" {
+    let a = shuffle_indices(32, 12345)
+    let b = shuffle_indices(32, 12345)
+    assert a.len() == 32
+    for i in 0..32 {
+        assert a[i] == b[i]
+    }
+    let seen: [bool; 32] = [false; 32]
+    for i in 0..32 {
+        assert !seen[a[i]]
+        seen[a[i]] = true
+    }
+}
+
+test "tsv row formatting and resume parser round trip" {
+    let rec = GameRecord {
+        pair_idx: 3,
+        game_in_pair: 1,
+        opening_fen: regicide.core.types.STARTPOS_FEN,
+        white_name: "Regicide",
+        black_name: "Stockfish 19",
+        result_str: "1/2-1/2",
+        outcome_a: harness.stats.GameOutcome.Draw,
+        term: Termination.ThreefoldRepetition,
+        moves: ["e2e4", "e7e5", "g1f3", "b8c6"],
+        white_time_loss: false,
+        black_time_loss: false,
+    }
+    let tsv = "pair\tgame\toutcome_a\tresult\ttermination\tw_tl\tb_tl\tplies\tfen\n"
+    tsv.push(format_tsv_row(rec))
+    let parsed = parse_tsv_rows(tsv)
+    assert parsed.len() == 1
+    assert parsed[0].pair_idx == 3
+    assert parsed[0].game_in_pair == 1
+    assert parsed[0].outcome_a == harness.stats.GameOutcome.Draw
+    assert !parsed[0].w_tl && !parsed[0].b_tl
+
+    let pgn = format_pgn(rec)
+    assert pgn.contains("[White \"Regicide\"]")
+    assert pgn.contains("[Black \"Stockfish 19\"]")
+    assert pgn.contains("[Termination \"threefold_repetition\"]")
+    assert pgn.contains("e2e4 e7e5 g1f3 b8c6 1/2-1/2")
+}
+
+test "dev openings file parses strictly as valid chess FENs" {
+    provide { std.sys.Host } {
+        let fens = load_openings("data/openings_dev.epd")?
+        assert fens.len() >= 32
+        let tables = regicide.core.board.Tables.new()
+        for i in 0..fens.len() {
+            let b = regicide.core.board.Board.from_fen(fens[i], tables)?
+            assert b.king_sq[0] < 64 && b.king_sq[1] < 64
+        }
+    }
+}

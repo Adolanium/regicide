@@ -1,0 +1,324 @@
+namespace harness.stats
+
+/// Outcome of a single completed game from Engine A's perspective.
+@derive(Copy, Eq, Show)
+pub enum GameOutcome {
+    WinA
+    Draw
+    WinB
+}
+
+/// Pentanomial pair buckets for color-reversed pairs from Engine A's perspective:
+/// p0 = LL (0.0), p1 = LD (0.5), p2 = DD or WL (1.0), p3 = WD (1.5), p4 = WW (2.0).
+@derive(Copy, Eq, Show)
+pub struct PentaCounts {
+    pub p0: u64
+    pub p1: u64
+    pub p2: u64
+    pub p3: u64
+    pub p4: u64
+    pub wins: u64
+    pub draws: u64
+    pub losses: u64
+}
+
+pub fn PentaCounts.empty() -> PentaCounts {
+    PentaCounts { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0, wins: 0, draws: 0, losses: 0 }
+}
+
+pub fn PentaCounts.add_pair(mut p: PentaCounts, g1: GameOutcome, g2: GameOutcome) {
+    let pts: u64 = 0
+    match g1 {
+        GameOutcome.WinA => { p.wins += 1; pts += 2 },
+        GameOutcome.Draw => { p.draws += 1; pts += 1 },
+        GameOutcome.WinB => { p.losses += 1 },
+    }
+    match g2 {
+        GameOutcome.WinA => { p.wins += 1; pts += 2 },
+        GameOutcome.Draw => { p.draws += 1; pts += 1 },
+        GameOutcome.WinB => { p.losses += 1 },
+    }
+    if pts == 0 { p.p0 += 1 }
+    else if pts == 1 { p.p1 += 1 }
+    else if pts == 2 { p.p2 += 1 }
+    else if pts == 3 { p.p3 += 1 }
+    else { p.p4 += 1 }
+}
+
+pub fn PentaCounts.pairs(p: PentaCounts) -> u64 {
+    p.p0 + p.p1 + p.p2 + p.p3 + p.p4
+}
+
+pub fn PentaCounts.games(p: PentaCounts) -> u64 {
+    p.wins + p.draws + p.losses
+}
+
+/// Paired match statistical summary with 95% score & logistic Elo CIs.
+@derive(Show)
+pub struct MatchStats {
+    pub games: u64
+    pub pairs: u64
+    pub wins: u64
+    pub draws: u64
+    pub losses: u64
+    pub score: f64
+    pub draw_rate: f64
+    pub pair_variance: f64
+    pub std_error: f64
+    pub ci_lo_score: f64
+    pub ci_hi_score: f64
+    pub elo: f64
+    pub elo_lo: f64
+    pub elo_hi: f64
+    pub degenerate: bool
+}
+
+/// SPRT status verdict.
+@derive(Copy, Eq, Show)
+pub enum SprtVerdict {
+    Continue
+    AcceptH1
+    AcceptH0
+}
+
+@derive(Copy, Show)
+pub struct SprtResult {
+    pub llr: f64
+    pub lower_bound: f64
+    pub upper_bound: f64
+    pub verdict: SprtVerdict
+}
+
+/// Logistic expected score from relative Elo difference.
+pub fn elo_to_score(elo: f64) -> f64 {
+    1.0 / (1.0 + std.f64.pow(10.0, -elo / 400.0))
+}
+
+/// Monotonic inverse logistic transform: 400 * log10(s / (1 - s)).
+/// Boundary cases: returns -INF for s <= 0, +INF for s >= 1.
+pub fn score_to_elo(score: f64) -> f64 {
+    if score <= 0.0 {
+        return std.f64.NEG_INFINITY
+    }
+    if score >= 1.0 {
+        return std.f64.INFINITY
+    }
+    400.0 * std.f64.log10(score / (1.0 - score))
+}
+
+const T_TABLE_95: [f64; 30] = [
+    12.7062, 4.3027, 3.1824, 2.7764, 2.5706,
+    2.4469,  2.3646, 2.3060, 2.2622, 2.2281,
+    2.2010,  2.1788, 2.1604, 2.1448, 2.1314,
+    2.1199,  2.1098, 2.1009, 2.0930, 2.0860,
+    2.0796,  2.0739, 2.0687, 2.0639, 2.0595,
+    2.0555,  2.0518, 2.0484, 2.0452, 2.0423
+]
+
+/// Two-sided 95% Student's t critical value for `df` degrees of freedom.
+pub fn t_crit_95(df: u64) -> f64 {
+    if df == 0 {
+        return 12.7062
+    }
+    if df <= 30 {
+        return T_TABLE_95[df - 1]
+    }
+    let d = df.to_f64()
+    1.959964 + 2.37227 / d + 2.8225 / (d * d)
+}
+
+/// Analyze paired match results treating whole opening pairs as the sampling unit.
+pub fn analyze_pairs(p: PentaCounts) -> MatchStats {
+    let pairs = p.pairs()
+    let games = p.games()
+    if pairs == 0 || games == 0 {
+        return MatchStats {
+            games,
+            pairs,
+            wins: p.wins,
+            draws: p.draws,
+            losses: p.losses,
+            score: 0.5,
+            draw_rate: 0.0,
+            pair_variance: 0.0,
+            std_error: 0.5,
+            ci_lo_score: 0.0,
+            ci_hi_score: 1.0,
+            elo: 0.0,
+            elo_lo: std.f64.NEG_INFINITY,
+            elo_hi: std.f64.INFINITY,
+            degenerate: true,
+        }
+    }
+
+    let nf = pairs.to_f64()
+    let gf = games.to_f64()
+    let score = (p.wins.to_f64() + 0.5 * p.draws.to_f64()) / gf
+    let draw_rate = p.draws.to_f64() / gf
+
+    // Pair scores normalized to [0, 1]: x_k = k / 4.0
+    let counts: [f64; 5] = [
+        p.p0.to_f64(),
+        p.p1.to_f64(),
+        p.p2.to_f64(),
+        p.p3.to_f64(),
+        p.p4.to_f64()
+    ]
+    let xs: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0]
+    let sum_sq: f64 = 0.0
+    for k in 0..5 {
+        let diff = xs[k] - score
+        sum_sq += counts[k] * diff * diff
+    }
+
+    let pair_variance = if pairs >= 2 { sum_sq / (nf - 1.0) } else { 0.0 }
+
+    // Conservative handling of degenerate / small / all-win / all-loss / zero-variance samples
+    let degenerate = pairs < 2 || pair_variance <= 1e-12 || score <= 0.0 || score >= 1.0
+    let ci_lo: f64 = 0.0
+    let ci_hi: f64 = 1.0
+    let se: f64 = 0.0
+
+    if score >= 1.0 {
+        // Exact one-sided/two-sided 95% Clopper-Pearson lower bound over independent pairs: 0.025^(1/N)
+        ci_lo = std.f64.pow(0.025, 1.0 / nf)
+        ci_hi = 1.0
+        se = 0.0
+    } else if score <= 0.0 {
+        ci_lo = 0.0
+        ci_hi = 1.0 - std.f64.pow(0.025, 1.0 / nf)
+        se = 0.0
+    } else if pairs < 2 || pair_variance <= 1e-12 {
+        // Zero observed variance with interior score (e.g. all 1.0 pairs): apply conservative continuity bound
+        se = 0.25 / std.f64.sqrt(nf + 1.0)
+        let margin = 1.959964 * se
+        ci_lo = std.f64.clamp(score - margin, 0.0, 1.0)
+        ci_hi = std.f64.clamp(score + margin, 0.0, 1.0)
+    } else {
+        se = std.f64.sqrt(pair_variance / nf)
+        let t = t_crit_95(pairs - 1)
+        let margin = t * se
+        ci_lo = std.f64.clamp(score - margin, 0.0, 1.0)
+        ci_hi = std.f64.clamp(score + margin, 0.0, 1.0)
+    }
+
+    MatchStats {
+        games,
+        pairs,
+        wins: p.wins,
+        draws: p.draws,
+        losses: p.losses,
+        score,
+        draw_rate,
+        pair_variance,
+        std_error: se,
+        ci_lo_score: ci_lo,
+        ci_hi_score: ci_hi,
+        elo: score_to_elo(score),
+        elo_lo: score_to_elo(ci_lo),
+        elo_hi: score_to_elo(ci_hi),
+        degenerate,
+    }
+}
+
+/// Compute exact maximum-likelihood pentanomial distribution under mean constraint `sum(p_k * x_k) = mu`
+/// via monotone bisection on the Lagrange multiplier `lambda`.
+priv fn mle_penta_probs(q: [f64; 5], mu: f64) -> [f64; 5] {
+    let xs: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0]
+    let eps: f64 = 1e-12
+    // Domain where 1 + lambda * (x_k - mu) > 0 for all x_k in [0, 1]:
+    // lambda in (-1 / (1 - mu), 1 / mu).
+    let lo = -1.0 / (1.0 - mu) + eps
+    let hi = 1.0 / mu - eps
+
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi)
+        let f: f64 = 0.0
+        for k in 0..5 {
+            let d = xs[k] - mu
+            f += (q[k] * d) / (1.0 + mid * d)
+        }
+        if f > 0.0 {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+
+    let lam = 0.5 * (lo + hi)
+    let out: [f64; 5] = [0.0; 5]
+    let norm: f64 = 0.0
+    for k in 0..5 {
+        let pk = q[k] / (1.0 + lam * (xs[k] - mu))
+        out[k] = pk
+        norm += pk
+    }
+    for k in 0..5 {
+        out[k] = out[k] / norm
+    }
+    out
+}
+
+/// Validated pentanomial Generalized Likelihood Ratio SPRT (Fishtest formulation).
+pub fn pentanomial_sprt(
+    p: PentaCounts,
+    elo0: f64,
+    elo1: f64,
+    alpha: f64,
+    beta: f64
+) -> SprtResult {
+    let lower_bound = std.f64.ln(beta / (1.0 - alpha))
+    let upper_bound = std.f64.ln((1.0 - beta) / alpha)
+    let pairs = p.pairs()
+    if pairs == 0 {
+        return SprtResult { llr: 0.0, lower_bound, upper_bound, verdict: SprtVerdict.Continue }
+    }
+
+    // Regularize empirical counts with +0.5 Jeffreys prior to avoid log(0) on empty buckets
+    let raw: [f64; 5] = [
+        p.p0.to_f64(),
+        p.p1.to_f64(),
+        p.p2.to_f64(),
+        p.p3.to_f64(),
+        p.p4.to_f64()
+    ]
+    let denom = pairs.to_f64() + 2.5
+    let q: [f64; 5] = [0.0; 5]
+    for k in 0..5 {
+        q[k] = (raw[k] + 0.5) / denom
+    }
+
+    let mu0 = elo_to_score(elo0)
+    let mu1 = elo_to_score(elo1)
+    let p_h0 = mle_penta_probs(q, mu0)
+    let p_h1 = mle_penta_probs(q, mu1)
+
+    let llr: f64 = 0.0
+    for k in 0..5 {
+        if raw[k] > 0.0 {
+            llr += raw[k] * std.f64.ln(p_h1[k] / p_h0[k])
+        }
+    }
+
+    let verdict = if llr >= upper_bound {
+        SprtVerdict.AcceptH1
+    } else if llr <= lower_bound {
+        SprtVerdict.AcceptH0
+    } else {
+        SprtVerdict.Continue
+    }
+
+    SprtResult { llr, lower_bound, upper_bound, verdict }
+}
+
+/// Pre-registration sample-size calculation: required independent opening pairs for
+/// 90% power at two-sided 5% significance to detect `+target_elo` given pilot paired variance `s2`.
+pub fn required_pairs_90_power(pair_variance: f64, target_elo: f64) -> u64 {
+    if pair_variance <= 0.0 || target_elo <= 0.0 {
+        return 0
+    }
+    let delta_mu = elo_to_score(target_elo) - 0.5
+    let z_sum = 1.959964 + 1.281552
+    let n = (pair_variance * z_sum * z_sum) / (delta_mu * delta_mu)
+    std.f64.ceil(n).to_u64()
+}
