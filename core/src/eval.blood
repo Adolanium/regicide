@@ -1,12 +1,12 @@
 namespace regicide.core.eval
 
-// Original deterministic baseline material + piece-square table evaluator.
-// Tables are indexed in LERF order from White's perspective (a1=0 .. h8=63).
-// Black squares are mirrored vertically via `sq ^ 56`.
+// ============================================================================
+// 1. Simple Baseline Evaluator (kept intact for debugging & A/B ablations)
+// ============================================================================
 
 pub const PIECE_VAL: [i32; 6] = [100, 320, 330, 500, 900, 0]
 
-const PAWN_PST: [i32; 64] = [
+const SIMPLE_PAWN_PST: [i32; 64] = [
       0,   0,   0,   0,   0,   0,   0,   0,
       4,   8,   8, -16, -16,   8,   8,   4,
       4,  -2,  -4,   4,   4,  -4,  -2,   4,
@@ -17,7 +17,7 @@ const PAWN_PST: [i32; 64] = [
       0,   0,   0,   0,   0,   0,   0,   0
 ]
 
-const KNIGHT_PST: [i32; 64] = [
+const SIMPLE_KNIGHT_PST: [i32; 64] = [
     -42, -32, -24, -20, -20, -24, -32, -42,
     -32, -16,  -4,   2,   2,  -4, -16, -32,
     -24,   0,  10,  14,  14,  10,   0, -24,
@@ -28,7 +28,7 @@ const KNIGHT_PST: [i32; 64] = [
     -42, -32, -24, -20, -20, -24, -32, -42
 ]
 
-const BISHOP_PST: [i32; 64] = [
+const SIMPLE_BISHOP_PST: [i32; 64] = [
     -18, -10, -10, -10, -10, -10, -10, -18,
     -10,   6,   2,   4,   4,   2,   6, -10,
     -10,   4,  12,  10,  10,  12,   4, -10,
@@ -39,7 +39,7 @@ const BISHOP_PST: [i32; 64] = [
     -18, -10, -10, -10, -10, -10, -10, -18
 ]
 
-const ROOK_PST: [i32; 64] = [
+const SIMPLE_ROOK_PST: [i32; 64] = [
       0,   2,   6,  10,  10,   6,   2,   0,
      -4,   0,   0,   0,   0,   0,   0,  -4,
      -4,   0,   0,   0,   0,   0,   0,  -4,
@@ -50,7 +50,7 @@ const ROOK_PST: [i32; 64] = [
       4,   6,   8,  10,  10,   8,   6,   4
 ]
 
-const QUEEN_PST: [i32; 64] = [
+const SIMPLE_QUEEN_PST: [i32; 64] = [
     -16,  -8,  -6,  -4,  -4,  -6,  -8, -16,
      -8,   0,   2,   2,   2,   2,   0,  -8,
      -6,   2,   6,   6,   6,   6,   2,  -6,
@@ -61,7 +61,7 @@ const QUEEN_PST: [i32; 64] = [
     -16,  -8,  -6,  -4,  -4,  -6,  -8, -16
 ]
 
-const KING_MG_PST: [i32; 64] = [
+const SIMPLE_KING_MG_PST: [i32; 64] = [
      16,  24,   8,  -6,  -4,   6,  24,  16,
      12,  14,  -4, -12, -12,  -4,  14,  12,
     -10, -16, -20, -24, -24, -20, -16, -10,
@@ -72,7 +72,7 @@ const KING_MG_PST: [i32; 64] = [
     -30, -36, -40, -44, -44, -40, -36, -30
 ]
 
-const KING_EG_PST: [i32; 64] = [
+const SIMPLE_KING_EG_PST: [i32; 64] = [
     -36, -24, -18, -14, -14, -18, -24, -36,
     -24, -10,  -4,   0,   0,  -4, -10, -24,
     -18,  -4,  10,  16,  16,  10,  -4, -18,
@@ -84,25 +84,17 @@ const KING_EG_PST: [i32; 64] = [
 ]
 
 @inline(always)
-priv fn pst_val(pt: u64, sq: u64, is_endgame: bool) -> i32 {
-    if pt == 0 {
-        PAWN_PST[sq]
-    } else if pt == 1 {
-        KNIGHT_PST[sq]
-    } else if pt == 2 {
-        BISHOP_PST[sq]
-    } else if pt == 3 {
-        ROOK_PST[sq]
-    } else if pt == 4 {
-        QUEEN_PST[sq]
-    } else if is_endgame {
-        KING_EG_PST[sq]
-    } else {
-        KING_MG_PST[sq]
-    }
+priv fn simple_pst_val(pt: u64, sq: u64, is_endgame: bool) -> i32 {
+    if pt == 0 { SIMPLE_PAWN_PST[sq] }
+    else if pt == 1 { SIMPLE_KNIGHT_PST[sq] }
+    else if pt == 2 { SIMPLE_BISHOP_PST[sq] }
+    else if pt == 3 { SIMPLE_ROOK_PST[sq] }
+    else if pt == 4 { SIMPLE_QUEEN_PST[sq] }
+    else if is_endgame { SIMPLE_KING_EG_PST[sq] }
+    else { SIMPLE_KING_MG_PST[sq] }
 }
 
-/// Deterministic baseline evaluator: material + piece-square tables, from side-to-move perspective.
+/// Deterministic simple evaluator: material + piece-square tables, side-to-move perspective.
 @overflow(wrap)
 pub fn eval_simple(b: regicide.core.board.Board) -> i32 {
     let non_pawn_phase = (b.pieces[1].popcount() + b.pieces[7].popcount())
@@ -117,16 +109,647 @@ pub fn eval_simple(b: regicide.core.board.Board) -> i32 {
         let wbb = b.pieces[pt]
         while wbb != 0 {
             let sq = wbb.trailing_zeros()
-            score += base_val + pst_val(pt, sq, is_eg)
+            score += base_val + simple_pst_val(pt, sq, is_eg)
             wbb = wbb.clear_lowest()
         }
         let bbb = b.pieces[pt + 6]
         while bbb != 0 {
             let sq = bbb.trailing_zeros()
-            score -= base_val + pst_val(pt, sq ^ 56, is_eg)
+            score -= base_val + simple_pst_val(pt, sq ^ 56, is_eg)
             bbb = bbb.clear_lowest()
         }
     }
 
     if b.side == regicide.core.types.WHITE { score } else { -score }
+}
+
+// ============================================================================
+// 2. Independent Tapered Classical Evaluator (MG/EG phase, mobility, pawn
+//    structure, passed pawns, king danger, outposts, draw scaling)
+// ============================================================================
+
+const MG_VAL: [i32; 6] = [88, 318, 338, 495, 965, 0]
+const EG_VAL: [i32; 6] = [108, 305, 325, 540, 1020, 0]
+
+const MG_PAWN_PST: [i32; 64] = [
+      0,   0,   0,   0,   0,   0,   0,   0,
+     -4,   4,   6, -12, -12,   6,   4,  -4,
+     -2,  -2,   2,   6,   6,   2,  -2,  -2,
+     -2,   2,   8,  20,  20,   8,   2,  -2,
+      4,   8,  14,  24,  24,  14,   8,   4,
+     16,  20,  26,  34,  34,  26,  20,  16,
+     42,  46,  50,  56,  56,  50,  46,  42,
+      0,   0,   0,   0,   0,   0,   0,   0
+]
+
+const EG_PAWN_PST: [i32; 64] = [
+      0,   0,   0,   0,   0,   0,   0,   0,
+     -6,  -8, -10, -10, -10, -10,  -8,  -6,
+     -4,  -4,  -6,  -6,  -6,  -6,  -4,  -4,
+      4,   4,   2,   0,   0,   2,   4,   4,
+     16,  16,  14,  12,  12,  14,  16,  16,
+     36,  36,  34,  30,  30,  34,  36,  36,
+     78,  80,  82,  82,  82,  82,  80,  78,
+      0,   0,   0,   0,   0,   0,   0,   0
+]
+
+const MG_KNIGHT_PST: [i32; 64] = [
+    -46, -34, -26, -20, -20, -26, -34, -46,
+    -32, -14,  -2,   4,   4,  -2, -14, -32,
+    -20,   2,  12,  16,  16,  12,   2, -20,
+    -16,   6,  16,  24,  24,  16,   6, -16,
+    -14,  10,  22,  28,  28,  22,  10, -14,
+    -20,   8,  22,  24,  24,  22,   8, -20,
+    -30, -10,   4,   8,   8,   4, -10, -30,
+    -48, -32, -22, -18, -18, -22, -32, -48
+]
+
+const EG_KNIGHT_PST: [i32; 64] = [
+    -42, -30, -22, -18, -18, -22, -30, -42,
+    -30, -14,  -6,   0,   0,  -6, -14, -30,
+    -22,  -4,   8,  14,  14,   8,  -4, -22,
+    -18,   2,  14,  22,  22,  14,   2, -18,
+    -18,   2,  14,  22,  22,  14,   2, -18,
+    -22,  -4,   8,  14,  14,   8,  -4, -22,
+    -30, -14,  -6,   0,   0,  -6, -14, -30,
+    -42, -30, -22, -18, -18, -22, -30, -42
+]
+
+const MG_BISHOP_PST: [i32; 64] = [
+    -20, -12, -12, -10, -10, -12, -12, -20,
+    -10,   8,   4,   6,   6,   4,   8, -10,
+     -8,   6,  14,  12,  12,  14,   6,  -8,
+     -8,   8,  14,  18,  18,  14,   8,  -8,
+     -8,   8,  14,  18,  18,  14,   8,  -8,
+    -10,   6,  12,  12,  12,  12,   6, -10,
+    -12,   2,   0,   2,   2,   0,   2, -12,
+    -22, -12, -12, -10, -10, -12, -12, -22
+]
+
+const EG_BISHOP_PST: [i32; 64] = [
+    -18, -12,  -8,  -8,  -8,  -8, -12, -18,
+    -12,  -2,   0,   2,   2,   0,  -2, -12,
+     -8,   2,   8,  10,  10,   8,   2,  -8,
+     -8,   2,  10,  14,  14,  10,   2,  -8,
+     -8,   2,  10,  14,  14,  10,   2,  -8,
+     -8,   2,   8,  10,  10,   8,   2,  -8,
+    -12,  -2,   0,   2,   2,   0,  -2, -12,
+    -18, -12,  -8,  -8,  -8,  -8, -12, -18
+]
+
+const MG_ROOK_PST: [i32; 64] = [
+     -2,   0,   6,  10,  10,   6,   0,  -2,
+     -8,  -4,   0,   2,   2,   0,  -4,  -8,
+     -8,  -2,   0,   0,   0,   0,  -2,  -8,
+     -6,  -2,   0,   2,   2,   0,  -2,  -6,
+     -4,   0,   2,   4,   4,   2,   0,  -4,
+     -2,   4,   6,   8,   8,   6,   4,  -2,
+     14,  18,  20,  22,  22,  20,  18,  14,
+      6,   8,  10,  12,  12,  10,   8,   6
+]
+
+const EG_ROOK_PST: [i32; 64] = [
+     -6,  -4,  -2,   0,   0,  -2,  -4,  -6,
+     -6,  -2,   0,   2,   2,   0,  -2,  -6,
+     -4,   0,   2,   4,   4,   2,   0,  -4,
+     -2,   2,   4,   6,   6,   4,   2,  -2,
+      0,   4,   6,   8,   8,   6,   4,   0,
+      2,   6,   8,  10,  10,   8,   6,   2,
+      8,  12,  14,  14,  14,  14,  12,   8,
+      4,   6,   8,   8,   8,   8,   6,   4
+]
+
+const MG_QUEEN_PST: [i32; 64] = [
+    -16,  -8,  -6,  -2,  -2,  -6,  -8, -16,
+     -8,   2,   4,   4,   4,   4,   2,  -8,
+     -6,   4,   6,   6,   6,   6,   4,  -6,
+     -4,   2,   6,   8,   8,   6,   2,  -4,
+     -4,   2,   6,   8,   8,   6,   2,  -4,
+     -6,   2,   6,   6,   6,   6,   2,  -6,
+     -8,   0,   2,   2,   2,   2,   0,  -8,
+    -16,  -8,  -6,  -4,  -4,  -6,  -8, -16
+]
+
+const EG_QUEEN_PST: [i32; 64] = [
+    -24, -14, -10,  -8,  -8, -10, -14, -24,
+    -14,  -4,   0,   2,   2,   0,  -4, -14,
+    -10,   0,   8,  10,  10,   8,   0, -10,
+     -8,   2,  10,  16,  16,  10,   2,  -8,
+     -8,   2,  10,  16,  16,  10,   2,  -8,
+    -10,   0,   8,  10,  10,   8,   0, -10,
+    -14,  -4,   0,   2,   2,   0,  -4, -14,
+    -24, -14, -10,  -8,  -8, -10, -14, -24
+]
+
+const MG_KING_PST: [i32; 64] = [
+     22,  30,  12,  -6,  -4,   8,  30,  22,
+     14,  16,  -4, -14, -14,  -4,  16,  14,
+    -12, -18, -22, -26, -26, -22, -18, -12,
+    -22, -28, -32, -36, -36, -32, -28, -22,
+    -28, -34, -38, -42, -42, -38, -34, -28,
+    -32, -38, -42, -46, -46, -42, -38, -32,
+    -34, -40, -44, -48, -48, -44, -40, -34,
+    -34, -40, -44, -48, -48, -44, -40, -34
+]
+
+const EG_KING_PST: [i32; 64] = [
+    -42, -28, -20, -16, -16, -20, -28, -42,
+    -26, -10,  -2,   2,   2,  -2, -10, -26,
+    -18,  -2,  12,  18,  18,  12,  -2, -18,
+    -14,   4,  18,  28,  28,  18,   4, -14,
+    -14,   4,  18,  28,  28,  18,   4, -14,
+    -18,  -2,  12,  18,  18,  12,  -2, -18,
+    -26, -10,  -2,   2,   2,  -2, -10, -26,
+    -42, -28, -20, -16, -16, -20, -28, -42
+]
+
+const FILE_MASKS: [u64; 8] = [
+    0x0101_0101_0101_0101,
+    0x0202_0202_0202_0202,
+    0x0404_0404_0404_0404,
+    0x0808_0808_0808_0808,
+    0x1010_1010_1010_1010,
+    0x2020_2020_2020_2020,
+    0x4040_4040_4040_4040,
+    0x8080_8080_8080_8080
+]
+
+const ADJ_FILE_MASKS: [u64; 8] = [
+    0x0202_0202_0202_0202,
+    0x0505_0505_0505_0505,
+    0x0A0A_0A0A_0A0A_0A0A,
+    0x1414_1414_1414_1414,
+    0x2828_2828_2828_2828,
+    0x5050_5050_5050_5050,
+    0xA0A0_A0A0_A0A0_A0A0,
+    0x4040_4040_4040_4040
+]
+
+const PASSED_MG: [i32; 8] = [0, 6, 12, 22, 42, 74, 118, 0]
+const PASSED_EG: [i32; 8] = [0, 12, 24, 48, 86, 144, 220, 0]
+
+@inline(always)
+@overflow(wrap)
+priv fn forward_ranks_w(rank: u64) -> u64 {
+    if rank >= 7 { 0 } else { 0xFFFF_FFFF_FFFF_FFFF << ((rank + 1) * 8) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn forward_ranks_b(rank: u64) -> u64 {
+    if rank == 0 { 0 } else { (1u64 << (rank * 8)) - 1 }
+}
+
+@inline(always)
+priv fn chebyshev_dist(s1: u8, s2: u8) -> i32 {
+    let dr = (s1 >> 3).to_i32() - (s2 >> 3).to_i32()
+    let df = (s1 & 7).to_i32() - (s2 & 7).to_i32()
+    let adr = if dr < 0 { -dr } else { dr }
+    let adf = if df < 0 { -df } else { df }
+    if adr > adf { adr } else { adf }
+}
+
+/// Zero-allocation independent tapered classical evaluation from side-to-move perspective.
+@overflow(wrap)
+pub fn eval_classical(b: regicide.core.board.Board, t: regicide.core.board.Tables) -> i32 {
+    let wp = b.pieces[0]
+    let wn = b.pieces[1]
+    let wb = b.pieces[2]
+    let wr = b.pieces[3]
+    let wq = b.pieces[4]
+
+    let bp = b.pieces[6]
+    let bn = b.pieces[7]
+    let bb_b = b.pieces[8]
+    let br = b.pieces[9]
+    let bq = b.pieces[10]
+
+    let all_occ = b.occ[2]
+    let w_occ = b.occ[0]
+    let b_occ = b.occ[1]
+
+    let wk_sq = b.king_sq[0]
+    let bk_sq = b.king_sq[1]
+
+    // Game phase (0 = pure endgame, 24 = full opening/middlegame)
+    let phase_raw = (wn.popcount() + bn.popcount())
+        + (wb.popcount() + bb_b.popcount())
+        + (wr.popcount() + br.popcount()) * 2
+        + (wq.popcount() + bq.popcount()) * 4
+    let phase: i32 = if phase_raw > 24 { 24 } else { phase_raw.to_i32() }
+
+    let mg: i32 = 0
+    let eg: i32 = 0
+
+    // All pawn attacks in 2 bitwise ops per side
+    let w_pawn_att = ((wp & (~regicide.core.types.FILE_A)) << 7) | ((wp & (~regicide.core.types.FILE_H)) << 9)
+    let b_pawn_att = ((bp & (~regicide.core.types.FILE_A)) >> 9) | ((bp & (~regicide.core.types.FILE_H)) >> 7)
+    let w_phalanx = ((wp & (~regicide.core.types.FILE_A)) >> 1) | ((wp & (~regicide.core.types.FILE_H)) << 1)
+    let b_phalanx = ((bp & (~regicide.core.types.FILE_A)) >> 1) | ((bp & (~regicide.core.types.FILE_H)) << 1)
+
+    // King zones (king + 8 neighbors + 1 rank forward)
+    let wk_zone = t.attacks.king[wk_sq.to_u64()] | regicide.core.types.sq_bb(wk_sq)
+    let wk_zone_ext = wk_zone | (wk_zone << 8)
+    let bk_zone = t.attacks.king[bk_sq.to_u64()] | regicide.core.types.sq_bb(bk_sq)
+    let bk_zone_ext = bk_zone | (bk_zone >> 8)
+
+    let w_king_attack_units: i32 = 0
+    let w_king_attackers: i32 = 0
+    let b_king_attack_units: i32 = 0
+    let b_king_attackers: i32 = 0
+
+    // --- King PST + Pawn Shield ---
+    mg += MG_KING_PST[wk_sq.to_u64()] - MG_KING_PST[(bk_sq ^ 56).to_u64()]
+    eg += EG_KING_PST[wk_sq.to_u64()] - EG_KING_PST[(bk_sq ^ 56).to_u64()]
+
+    let wk_file = (wk_sq & 7).to_u64()
+    let wk_rank = (wk_sq >> 3).to_u64()
+    if wk_rank <= 1 {
+        let shield_files = FILE_MASKS[wk_file] | ADJ_FILE_MASKS[wk_file]
+        let r1_mask = regicide.core.types.RANK_1 << ((wk_rank + 1) * 8)
+        let r2_mask = regicide.core.types.RANK_1 << ((wk_rank + 2) * 8)
+        let c1 = (wp & shield_files & r1_mask).popcount().to_i32()
+        let c2 = (wp & shield_files & r2_mask).popcount().to_i32()
+        mg += c1 * 14 + c2 * 7
+        // Penalty for open file directly on king
+        if (wp & FILE_MASKS[wk_file]) == 0 {
+            mg -= if (bp & FILE_MASKS[wk_file]) == 0 { 22 } else { 12 }
+        }
+    }
+
+    let bk_file = (bk_sq & 7).to_u64()
+    let bk_rank = (bk_sq >> 3).to_u64()
+    if bk_rank >= 6 {
+        let shield_files = FILE_MASKS[bk_file] | ADJ_FILE_MASKS[bk_file]
+        let r1_mask = regicide.core.types.RANK_1 << ((bk_rank - 1) * 8)
+        let r2_mask = regicide.core.types.RANK_1 << ((bk_rank - 2) * 8)
+        let c1 = (bp & shield_files & r1_mask).popcount().to_i32()
+        let c2 = (bp & shield_files & r2_mask).popcount().to_i32()
+        mg -= c1 * 14 + c2 * 7
+        if (bp & FILE_MASKS[bk_file]) == 0 {
+            mg += if (wp & FILE_MASKS[bk_file]) == 0 { 22 } else { 12 }
+        }
+    }
+
+    // --- Pawns (Material, PST, Doubled, Isolated, Connected, Passed + King Proximity) ---
+    let w_doubled = (wp & (wp >> 8)).popcount().to_i32()
+    let b_doubled = (bp & (bp << 8)).popcount().to_i32()
+    mg -= (w_doubled - b_doubled) * 14
+    eg -= (w_doubled - b_doubled) * 22
+
+    let cur = wp
+    while cur != 0 {
+        let sq = cur.trailing_zeros()
+        let f = sq & 7
+        let r = sq >> 3
+        let bit = 1u64 << sq
+        mg += MG_VAL[0] + MG_PAWN_PST[sq]
+        eg += EG_VAL[0] + EG_PAWN_PST[sq]
+
+        if (wp & ADJ_FILE_MASKS[f]) == 0 {
+            mg -= 14
+            eg -= 18
+        } else if ((w_pawn_att | w_phalanx) & bit) != 0 {
+            let r_bonus = r.to_i32()
+            mg += 6 + r_bonus * 2
+            eg += 4 + r_bonus * 2
+        }
+
+        // Passed pawn
+        let span = (FILE_MASKS[f] | ADJ_FILE_MASKS[f]) & forward_ranks_w(r)
+        if (bp & span) == 0 {
+            mg += PASSED_MG[r]
+            eg += PASSED_EG[r]
+            let stop_sq = (sq + 8).to_u8()
+            let stop_bit = 1u64 << (sq + 8)
+            if (all_occ & stop_bit) == 0 && (b_pawn_att & stop_bit) == 0 {
+                mg += 8
+                eg += 20
+            }
+            if r >= 3 {
+                let scale = (r - 2).to_i32()
+                let own_d = chebyshev_dist(wk_sq, stop_sq)
+                let opp_d = chebyshev_dist(bk_sq, stop_sq)
+                eg += (opp_d * 5 - own_d * 3) * scale
+            }
+            // Friendly rook behind passer
+            if (wr & FILE_MASKS[f] & forward_ranks_b(r)) != 0 {
+                mg += 10
+                eg += 22
+            }
+        }
+        cur = cur.clear_lowest()
+    }
+
+    cur = bp
+    while cur != 0 {
+        let sq = cur.trailing_zeros()
+        let msq = sq ^ 56
+        let f = sq & 7
+        let r = sq >> 3
+        let rel_r = 7 - r
+        let bit = 1u64 << sq
+        mg -= MG_VAL[0] + MG_PAWN_PST[msq]
+        eg -= EG_VAL[0] + EG_PAWN_PST[msq]
+
+        if (bp & ADJ_FILE_MASKS[f]) == 0 {
+            mg += 14
+            eg += 18
+        } else if ((b_pawn_att | b_phalanx) & bit) != 0 {
+            let r_bonus = rel_r.to_i32()
+            mg -= 6 + r_bonus * 2
+            eg -= 4 + r_bonus * 2
+        }
+
+        let span = (FILE_MASKS[f] | ADJ_FILE_MASKS[f]) & forward_ranks_b(r)
+        if (wp & span) == 0 {
+            mg -= PASSED_MG[rel_r]
+            eg -= PASSED_EG[rel_r]
+            let stop_sq = (sq - 8).to_u8()
+            let stop_bit = 1u64 << (sq - 8)
+            if (all_occ & stop_bit) == 0 && (w_pawn_att & stop_bit) == 0 {
+                mg -= 8
+                eg -= 20
+            }
+            if rel_r >= 3 {
+                let scale = (rel_r - 2).to_i32()
+                let own_d = chebyshev_dist(bk_sq, stop_sq)
+                let opp_d = chebyshev_dist(wk_sq, stop_sq)
+                eg -= (opp_d * 5 - own_d * 3) * scale
+            }
+            if (br & FILE_MASKS[f] & forward_ranks_w(r)) != 0 {
+                mg -= 10
+                eg -= 22
+            }
+        }
+        cur = cur.clear_lowest()
+    }
+
+    // --- Bishop Pair ---
+    if wb.popcount() >= 2 { mg += 32; eg += 48 }
+    if bb_b.popcount() >= 2 { mg -= 32; eg -= 48 }
+
+    // --- Knights (Material, PST, Safe Mobility, Outposts, King Danger) ---
+    let w_safe = (~w_occ) & (~b_pawn_att)
+    let b_safe = (~b_occ) & (~w_pawn_att)
+
+    cur = wn
+    while cur != 0 {
+        let sq = cur.trailing_zeros()
+        let f = sq & 7
+        let r = sq >> 3
+        let bit = 1u64 << sq
+        mg += MG_VAL[1] + MG_KNIGHT_PST[sq]
+        eg += EG_VAL[1] + EG_KNIGHT_PST[sq]
+
+        let att = t.attacks.knight[sq]
+        let mob = (att & w_safe).popcount().to_i32() - 4
+        mg += mob * 4
+        eg += mob * 4
+
+        if r >= 3 && r <= 5 && (w_pawn_att & bit) != 0 && (bp & ADJ_FILE_MASKS[f] & forward_ranks_w(r)) == 0 {
+            mg += 22
+            eg += 14
+        }
+        if (att & bk_zone_ext) != 0 {
+            b_king_attackers += 1
+            b_king_attack_units += 2
+        }
+        cur = cur.clear_lowest()
+    }
+
+    cur = bn
+    while cur != 0 {
+        let sq = cur.trailing_zeros()
+        let msq = sq ^ 56
+        let f = sq & 7
+        let r = sq >> 3
+        let rel_r = 7 - r
+        let bit = 1u64 << sq
+        mg -= MG_VAL[1] + MG_KNIGHT_PST[msq]
+        eg -= EG_VAL[1] + EG_KNIGHT_PST[msq]
+
+        let att = t.attacks.knight[sq]
+        let mob = (att & b_safe).popcount().to_i32() - 4
+        mg -= mob * 4
+        eg -= mob * 4
+
+        if rel_r >= 3 && rel_r <= 5 && (b_pawn_att & bit) != 0 && (wp & ADJ_FILE_MASKS[f] & forward_ranks_b(r)) == 0 {
+            mg -= 22
+            eg -= 14
+        }
+        if (att & wk_zone_ext) != 0 {
+            w_king_attackers += 1
+            w_king_attack_units += 2
+        }
+        cur = cur.clear_lowest()
+    }
+
+    // --- Bishops ---
+    cur = wb
+    while cur != 0 {
+        let sq = cur.trailing_zeros()
+        mg += MG_VAL[2] + MG_BISHOP_PST[sq]
+        eg += EG_VAL[2] + EG_BISHOP_PST[sq]
+        let att = t.attacks.bishop(sq.to_u8(), all_occ)
+        let mob = (att & w_safe).popcount().to_i32() - 6
+        mg += mob * 5
+        eg += mob * 5
+        if (att & bk_zone_ext) != 0 {
+            b_king_attackers += 1
+            b_king_attack_units += 2
+        }
+        cur = cur.clear_lowest()
+    }
+
+    cur = bb_b
+    while cur != 0 {
+        let sq = cur.trailing_zeros()
+        let msq = sq ^ 56
+        mg -= MG_VAL[2] + MG_BISHOP_PST[msq]
+        eg -= EG_VAL[2] + EG_BISHOP_PST[msq]
+        let att = t.attacks.bishop(sq.to_u8(), all_occ)
+        let mob = (att & b_safe).popcount().to_i32() - 6
+        mg -= mob * 5
+        eg -= mob * 5
+        if (att & wk_zone_ext) != 0 {
+            w_king_attackers += 1
+            w_king_attack_units += 2
+        }
+        cur = cur.clear_lowest()
+    }
+
+    // --- Rooks (Material, PST, Mobility, Open/Semi-Open Files, 7th Rank, King Danger) ---
+    cur = wr
+    while cur != 0 {
+        let sq = cur.trailing_zeros()
+        let f = sq & 7
+        let r = sq >> 3
+        mg += MG_VAL[3] + MG_ROOK_PST[sq]
+        eg += EG_VAL[3] + EG_ROOK_PST[sq]
+        let att = t.attacks.rook(sq.to_u8(), all_occ)
+        let mob = (att & w_safe).popcount().to_i32() - 7
+        mg += mob * 3
+        eg += mob * 4
+        if (wp & FILE_MASKS[f]) == 0 {
+            if (bp & FILE_MASKS[f]) == 0 {
+                mg += 24
+                eg += 12
+            } else {
+                mg += 12
+                eg += 6
+            }
+        }
+        if r == 6 && (bk_rank == 7 || (bp & regicide.core.types.RANK_7) != 0) {
+            mg += 20
+            eg += 28
+        }
+        if (att & bk_zone_ext) != 0 {
+            b_king_attackers += 1
+            b_king_attack_units += 3
+        }
+        cur = cur.clear_lowest()
+    }
+
+    cur = br
+    while cur != 0 {
+        let sq = cur.trailing_zeros()
+        let msq = sq ^ 56
+        let f = sq & 7
+        let r = sq >> 3
+        mg -= MG_VAL[3] + MG_ROOK_PST[msq]
+        eg -= EG_VAL[3] + EG_ROOK_PST[msq]
+        let att = t.attacks.rook(sq.to_u8(), all_occ)
+        let mob = (att & b_safe).popcount().to_i32() - 7
+        mg -= mob * 3
+        eg -= mob * 4
+        if (bp & FILE_MASKS[f]) == 0 {
+            if (wp & FILE_MASKS[f]) == 0 {
+                mg -= 24
+                eg -= 12
+            } else {
+                mg -= 12
+                eg -= 6
+            }
+        }
+        if r == 1 && (wk_rank == 0 || (wp & regicide.core.types.RANK_2) != 0) {
+            mg -= 20
+            eg -= 28
+        }
+        if (att & wk_zone_ext) != 0 {
+            w_king_attackers += 1
+            w_king_attack_units += 3
+        }
+        cur = cur.clear_lowest()
+    }
+
+    // --- Queens ---
+    cur = wq
+    while cur != 0 {
+        let sq = cur.trailing_zeros()
+        mg += MG_VAL[4] + MG_QUEEN_PST[sq]
+        eg += EG_VAL[4] + EG_QUEEN_PST[sq]
+        let att = t.attacks.queen(sq.to_u8(), all_occ)
+        let mob = (att & w_safe).popcount().to_i32() - 14
+        mg += mob * 2
+        eg += mob * 3
+        if (att & bk_zone_ext) != 0 {
+            b_king_attackers += 1
+            b_king_attack_units += 5
+        }
+        cur = cur.clear_lowest()
+    }
+
+    cur = bq
+    while cur != 0 {
+        let sq = cur.trailing_zeros()
+        let msq = sq ^ 56
+        mg -= MG_VAL[4] + MG_QUEEN_PST[msq]
+        eg -= EG_VAL[4] + EG_QUEEN_PST[msq]
+        let att = t.attacks.queen(sq.to_u8(), all_occ)
+        let mob = (att & b_safe).popcount().to_i32() - 14
+        mg -= mob * 2
+        eg -= mob * 3
+        if (att & wk_zone_ext) != 0 {
+            w_king_attackers += 1
+            w_king_attack_units += 5
+        }
+        cur = cur.clear_lowest()
+    }
+
+    // --- Quadratic King Danger (Middlegame only, requires >= 2 distinct attackers) ---
+    if b_king_attackers >= 2 {
+        let bonus = (b_king_attack_units * b_king_attack_units) / 2
+        mg += if bonus > 450 { 450 } else { bonus }
+    }
+    if w_king_attackers >= 2 {
+        let pen = (w_king_attack_units * w_king_attack_units) / 2
+        mg -= if pen > 450 { 450 } else { pen }
+    }
+
+    // --- Tempo Bonus ---
+    if b.side == regicide.core.types.WHITE {
+        mg += 12
+        eg += 8
+    } else {
+        mg -= 12
+        eg -= 8
+    }
+
+    // --- Endgame Draw Scaling ---
+    let scale: i32 = 64
+    let wn_c = wn.popcount()
+    let wb_c = wb.popcount()
+    let wr_c = wr.popcount()
+    let wq_c = wq.popcount()
+    let bn_c = bn.popcount()
+    let bb_c = bb_b.popcount()
+    let br_c = br.popcount()
+    let bq_c = bq.popcount()
+
+    // 1. Opposite-colored bishops pure endgame draw dampening
+    if wn_c == 0 && bn_c == 0 && wr_c == 0 && br_c == 0 && wq_c == 0 && bq_c == 0 && wb_c == 1 && bb_c == 1 {
+        let w_on_light = (wb & regicide.core.types.LIGHT_SQUARES) != 0
+        let b_on_light = (bb_b & regicide.core.types.LIGHT_SQUARES) != 0
+        if w_on_light != b_on_light {
+            let wp_c = wp.popcount().to_i32()
+            let bp_c = bp.popcount().to_i32()
+            let pdiff = if wp_c >= bp_c { wp_c - bp_c } else { bp_c - wp_c }
+            if pdiff <= 2 {
+                scale = 32
+            }
+        }
+    }
+
+    // 2. Strong side has 0 pawns and insufficient non-pawn margin to force mate cleanly
+    if eg > 0 && wp == 0 {
+        let w_npm = wn_c * 305 + wb_c * 325 + wr_c * 540 + wq_c * 1020
+        let b_npm = bn_c * 305 + bb_c * 325 + br_c * 540 + bq_c * 1020
+        if w_npm <= 350 {
+            scale = 16
+        } else if w_npm <= b_npm + 350 && w_npm < 650 {
+            scale = 32
+        }
+    } else if eg < 0 && bp == 0 {
+        let w_npm = wn_c * 305 + wb_c * 325 + wr_c * 540 + wq_c * 1020
+        let b_npm = bn_c * 305 + bb_c * 325 + br_c * 540 + bq_c * 1020
+        if b_npm <= 350 {
+            scale = 16
+        } else if b_npm <= w_npm + 350 && b_npm < 650 {
+            scale = 32
+        }
+    }
+
+    let scaled_eg = (eg * scale) / 64
+    let tapered = (mg * phase + scaled_eg * (24 - phase)) / 24
+
+    // 3. Smooth 50-move rule dampening when approaching 100 halfmoves
+    let final_white = if b.halfmove > 40 {
+        let rem = if b.halfmove >= 100 { 10 } else { 110 - b.halfmove.to_i32() }
+        (tapered * rem) / 110
+    } else {
+        tapered
+    }
+
+    if b.side == regicide.core.types.WHITE { final_white } else { -final_white }
 }

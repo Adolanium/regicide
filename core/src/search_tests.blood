@@ -175,11 +175,11 @@ test "tt reduces nodes substantially and respects rule50 boundary" {
 
     let b_no = regicide.core.board.Board.startpos(t)
     let r_no = provide { SearchReporter.Null, SearchClock.Live } {
-        search(mut b_no, t, mut tt, SearchLimits { max_depth: 6 }, [], stop_flag, mut st_nott)
+        search(mut b_no, t, mut tt, SearchLimits { max_depth: 7 }, [], stop_flag, mut st_nott)
     }
     let b_yes = regicide.core.board.Board.startpos(t)
     let r_yes = provide { SearchReporter.Null, SearchClock.Live } {
-        search(mut b_yes, t, mut tt, SearchLimits { max_depth: 6 }, [], stop_flag, mut st_tt)
+        search(mut b_yes, t, mut tt, SearchLimits { max_depth: 7 }, [], stop_flag, mut st_tt)
     }
     assert r_yes.nodes * 100 < r_no.nodes * 65
     assert tt.hashfull_permille() > 0

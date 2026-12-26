@@ -1,0 +1,84 @@
+namespace regicide.core.eval
+
+/// Vertically mirror a board and flip all piece colors + side to move (for exact eval symmetry testing).
+priv fn mirror_color_board(b: regicide.core.board.Board, t: regicide.core.board.Tables) -> regicide.core.board.Board {
+    let m = regicide.core.board.Board.empty()
+    for sq in 0..64 {
+        let p = b.mailbox[sq]
+        if p < 12 {
+            let flipped_p: u8 = if p < 6 { p + 6 } else { p - 6 }
+            let msq = (sq ^ 56).to_u8()
+            let bit = regicide.core.types.sq_bb(msq)
+            let c = regicide.core.types.piece_color(flipped_p).to_u64()
+            m.pieces[flipped_p.to_u64()] |= bit
+            m.occ[c] |= bit
+            m.occ[2] |= bit
+            m.mailbox[msq.to_u64()] = flipped_p
+            if flipped_p == regicide.core.types.WK { m.king_sq[0] = msq }
+            if flipped_p == regicide.core.types.BK { m.king_sq[1] = msq }
+        }
+    }
+    m.side = regicide.core.types.flip_color(b.side)
+    m.halfmove = b.halfmove
+    m.fullmove = b.fullmove
+    let (h, ph) = m.compute_hashes(t)
+    m.hash = h
+    m.pawn_hash = ph
+    m
+}
+
+test "eval_classical exact color-mirror symmetry across diverse positions and zero allocations" {
+    let t = regicide.core.board.Tables.new()
+    let fens: [str; 6] = [
+        regicide.core.types.STARTPOS_FEN,
+        regicide.core.types.KIWIPETE_FEN,
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "2r2rk1/pp2bppp/2n1pn2/q2p4/3P4/P1N1PN2/1P2BPPP/R1BQ1RK1 b - - 2 11",
+        "4k3/1p6/4b3/3P4/8/2B5/6P1/4K3 w - - 0 40"
+    ]
+
+    // Warmup once
+    let wb = regicide.core.board.Board.startpos(t)
+    let _ = eval_classical(wb, t).black_box()
+
+    let alloc_before = std.perf.heap_allocs()
+    for i in 0..6 {
+        let b = regicide.core.board.Board.from_fen(fens[i], t)?
+        let mb = mirror_color_board(b, t)
+        let s1 = eval_classical(b, t)
+        let s2 = eval_classical(mb, t)
+        assert s1 == s2
+    }
+    // Check alloc delta directly on hot eval calls
+    let b0 = regicide.core.board.Board.from_fen(regicide.core.types.KIWIPETE_FEN, t)?
+    let a0 = std.perf.heap_allocs()
+    let acc: i32 = 0
+    for _ in 0..100 {
+        acc = acc.wrapping_add(eval_classical(b0, t))
+    }
+    let a1 = std.perf.heap_allocs()
+    assert a1 == a0
+    assert acc.black_box() != -999999999
+    let _ = alloc_before
+}
+
+test "eval_classical rewards passed pawns bishop pair open files and dampens OCB endgames" {
+    let t = regicide.core.board.Tables.new()
+
+    // 1. Advanced passed pawn vs blocked pawn
+    let passer = regicide.core.board.Board.from_fen("7k/8/3P4/8/8/8/8/4K3 w - - 0 1", t)?
+    let blocked = regicide.core.board.Board.from_fen("7k/3p4/3P4/8/8/8/8/4K3 w - - 0 1", t)?
+    assert eval_classical(passer, t) > eval_classical(blocked, t) + 150
+
+    // 2. Bishop pair advantage over knight pair in open position
+    let bishops = regicide.core.board.Board.from_fen("4k3/ppp2ppp/8/8/8/8/PPP2PPP/2B1KB2 w - - 0 1", t)?
+    let knights = regicide.core.board.Board.from_fen("4k3/ppp2ppp/8/8/8/8/PPP2PPP/2N1KN2 w - - 0 1", t)?
+    assert eval_classical(bishops, t) > eval_classical(knights, t) + 40
+
+    // 3. Opposite-colored bishop endgame scales down extra pawn advantage vs same-colored bishops
+    // c3 is a dark square; d5 is a light square (OCB), c5 is a dark square (SCB)
+    let ocb = regicide.core.board.Board.from_fen("4k3/6p1/8/3b4/8/2B5/5PP1/4K3 w - - 0 1", t)?
+    let scb = regicide.core.board.Board.from_fen("4k3/6p1/8/2b5/8/2B5/5PP1/4K3 w - - 0 1", t)?
+    assert eval_classical(ocb, t) < eval_classical(scb, t)
+}
