@@ -61,7 +61,7 @@ priv fn search_worker_loop(
             },
             WorkerMsg.Search { board, limits, search_moves } => {
                 let b = board
-                let res = provide { UciReporter } {
+                let res = provide { UciReporter, regicide.core.search.SearchClock.Live } {
                     regicide.core.search.search(mut b, tables, mut tt, limits, search_moves, stop_flag, mut st)
                 }
                 while limits.infinite && !stop_flag.load(std.sync.Ordering.Acquire) {
