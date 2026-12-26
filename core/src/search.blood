@@ -26,6 +26,7 @@ pub struct SearchConfig {
     pub use_futility_lmp: bool = true
     pub use_lmr: bool = true
     pub use_extensions: bool = true
+    pub use_classical_eval: bool = true
 }
 
 /// Search limits derived from UCI `go` parameters.
@@ -509,6 +510,15 @@ priv fn pick_best_move(mut moves: [u32; 256], mut scores: [i32; 256], idx: u64, 
     moves[idx]
 }
 
+@inline(always)
+priv fn eval_pos(b: regicide.core.board.Board, t: regicide.core.board.Tables, cfg: SearchConfig) -> i32 {
+    if cfg.use_classical_eval {
+        regicide.core.eval.eval_classical(b, t)
+    } else {
+        regicide.core.eval.eval_simple(b)
+    }
+}
+
 /// Quiescence search with TT probe/store and SEE losing-capture pruning.
 priv fn qsearch(
     mut b: regicide.core.board.Board,
@@ -531,7 +541,7 @@ priv fn qsearch(
         return 0
     }
     if ply >= regicide.core.types.MAX_PLY - 1 {
-        return regicide.core.eval.eval_simple(b)
+        return eval_pos(b, t, st.cfg)
     }
 
     let orig_alpha = alpha_in
@@ -567,7 +577,7 @@ priv fn qsearch(
         let stand_pat = if tt_eval != regicide.core.types.SCORE_NONE {
             tt_eval
         } else {
-            regicide.core.eval.eval_simple(b)
+            eval_pos(b, t, st.cfg)
         }
         static_eval = stand_pat
         if stand_pat >= beta {
@@ -656,7 +666,7 @@ priv fn pvs(
         return 0
     }
     if ply >= regicide.core.types.MAX_PLY - 1 {
-        return regicide.core.eval.eval_simple(b)
+        return eval_pos(b, t, st.cfg)
     }
 
     let depth = depth_in
@@ -712,7 +722,7 @@ priv fn pvs(
         raw_eval = if tt_eval != regicide.core.types.SCORE_NONE {
             tt_eval
         } else {
-            regicide.core.eval.eval_simple(b)
+            eval_pos(b, t, st.cfg)
         }
         eval = raw_eval
         if tt_hit_flag {
@@ -1112,7 +1122,7 @@ pub fn search(
     st.aspiration_researches = 0
     st.prev_move[0] = regicide.core.types.MOVE_NONE
     st.prev_piece[0] = regicide.core.types.EMPTY
-    st.eval_stack[0] = if b.in_check(t) { regicide.core.types.SCORE_NONE } else { regicide.core.eval.eval_simple(b) }
+    st.eval_stack[0] = if b.in_check(t) { regicide.core.types.SCORE_NONE } else { eval_pos(b, t, st.cfg) }
 
     decay_heuristics(mut st)
     if st.cfg.use_tt {
