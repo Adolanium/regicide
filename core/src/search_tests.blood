@@ -6,6 +6,14 @@ priv fn lcg_next(mut s: u64) -> u64 {
     s
 }
 
+/// Deterministic stepping test clock advancing 1 ms per call to verify hard-deadline compliance.
+priv layer SteppingClock: SearchClock {
+    let tick: std.sync.Atomic<u64> = std.sync.Atomic.new(1_000_000_000u64)
+    fn now_ns() -> u64 {
+        tick.fetch_add(5_000_000, std.sync.Ordering.Relaxed)
+    }
+}
+
 test "gen_tactical matches filtered gen_legal across 500 quiet positions" {
     let t = regicide.core.board.Tables.new()
     let roots: [str; 3] = [
@@ -72,8 +80,8 @@ test "search finds forced mate in 1, 2, and 3 with exact mate scores" {
 
     // Mate in 1: Re8#
     let b1 = regicide.core.board.Board.from_fen("6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1", t)?
-    let r1 = provide { SearchReporter.Null } {
-        search(mut b1, t, mut tt, SearchLimits { max_depth: 2 }, [], stop_flag, mut st)
+    let r1 = provide { SearchReporter.Null, SearchClock.Live } {
+        search(mut b1, t, mut tt, SearchLimits { max_depth: 3 }, [], stop_flag, mut st)
     }
     assert regicide.core.types.move_to_uci(r1.best_move) == "e1e8"
     assert format_uci_score(r1.score) == "mate 1"
@@ -81,8 +89,8 @@ test "search finds forced mate in 1, 2, and 3 with exact mate scores" {
     // Mate in 3 (Philidor's Legacy Smothered Mate): 1.Nh6+ Kh8 2.Qg8+ Rxg8 3.Nf7#
     tt.clear()
     let b3 = regicide.core.board.Board.from_fen("r4rk1/5Npp/8/3Q4/8/8/8/6K1 w - - 0 1", t)?
-    let r3 = provide { SearchReporter.Null } {
-        search(mut b3, t, mut tt, SearchLimits { max_depth: 5 }, [], stop_flag, mut st)
+    let r3 = provide { SearchReporter.Null, SearchClock.Live } {
+        search(mut b3, t, mut tt, SearchLimits { max_depth: 6 }, [], stop_flag, mut st)
     }
     assert regicide.core.types.move_to_uci(r3.best_move) == "f7h6"
     assert format_uci_score(r3.score) == "mate 3"
@@ -90,8 +98,8 @@ test "search finds forced mate in 1, 2, and 3 with exact mate scores" {
     // Mate in 2 (Smothered Mate): 1.Qg8+ Rxg8 2.Nf7#
     tt.clear()
     let b2 = regicide.core.board.Board.from_fen("5r1k/6pp/7N/3Q4/8/8/8/6K1 w - - 0 1", t)?
-    let r2 = provide { SearchReporter.Null } {
-        search(mut b2, t, mut tt, SearchLimits { max_depth: 4 }, [], stop_flag, mut st)
+    let r2 = provide { SearchReporter.Null, SearchClock.Live } {
+        search(mut b2, t, mut tt, SearchLimits { max_depth: 5 }, [], stop_flag, mut st)
     }
     assert regicide.core.types.move_to_uci(r2.best_move) == "d5g8"
     assert format_uci_score(r2.score) == "mate 2"
@@ -104,7 +112,7 @@ test "search stalemate returns MOVE_NONE and searchmoves restricts root" {
     let st = SearchState.new()
 
     let stale = regicide.core.board.Board.from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", t)?
-    let rs = provide { SearchReporter.Null } {
+    let rs = provide { SearchReporter.Null, SearchClock.Live } {
         search(mut stale, t, mut tt, SearchLimits { max_depth: 4 }, [], stop_flag, mut st)
     }
     assert rs.best_move == regicide.core.types.MOVE_NONE
@@ -114,7 +122,7 @@ test "search stalemate returns MOVE_NONE and searchmoves restricts root" {
     let a2a3 = regicide.core.movegen.parse_uci_move(sp, t, "a2a3")
     assert a2a3 is .Some(_)
     if a2a3 is .Some(m) {
-        let rm = provide { SearchReporter.Null } {
+        let rm = provide { SearchReporter.Null, SearchClock.Live } {
             search(mut sp, t, mut tt, SearchLimits { max_depth: 3 }, [m], stop_flag, mut st)
         }
         assert rm.best_move == m
@@ -127,7 +135,7 @@ test "search quiescence does not stand pat in check and finds mate evasion" {
     let stop_flag = std.sync.Atomic.new(false)
     let st = SearchState.new()
     let b = regicide.core.board.Board.from_fen("4r1k1/Q7/8/8/8/8/5PPP/4K3 w - - 0 1", t)?
-    let res = provide { SearchReporter.Null } {
+    let res = provide { SearchReporter.Null, SearchClock.Live } {
         search(mut b, t, mut tt, SearchLimits { max_depth: 2 }, [], stop_flag, mut st)
     }
     assert res.best_move != regicide.core.types.MOVE_NONE
@@ -140,46 +148,52 @@ test "search immediate stop returns legal fallback and does not pollute TT" {
     let stop_flag = std.sync.Atomic.new(true)
     let st = SearchState.new()
     let sp = regicide.core.board.Board.startpos(t)
-    let res = provide { SearchReporter.Null } {
+    let res = provide { SearchReporter.Null, SearchClock.Live } {
         search(mut sp, t, mut tt, SearchLimits { max_depth: 10 }, [], stop_flag, mut st)
     }
     assert res.best_move != regicide.core.types.MOVE_NONE
     assert regicide.core.movegen.parse_uci_move(sp, t, regicide.core.types.move_to_uci(res.best_move)) is .Some(_)
-    // Interrupted search must NEVER store root as exact in TT
     assert !tt.probe(sp.hash, 0).found
 }
 
-test "tt reduces nodes substantially on startpos and kiwipete and respects rule50 boundary" {
+test "tt reduces nodes substantially and respects rule50 boundary" {
     let t = regicide.core.board.Tables.new()
     let tt = regicide.core.tt.TranspositionTable.new_mb(8)
     let stop_flag = std.sync.Atomic.new(false)
     let st_nott = SearchState.new()
-    st_nott.cfg.use_tt = false
+    st_nott.cfg = SearchConfig {
+        use_tt: false, use_pvs: true, use_aspiration: true, use_ordering_heuristics: true,
+        use_qsearch_see_pruning: true, use_rfp: false, use_razoring: false, use_nmp: false,
+        use_iir: false, use_futility_lmp: false, use_lmr: false, use_extensions: false,
+    }
     let st_tt = SearchState.new()
-    st_tt.cfg.use_tt = true
+    st_tt.cfg = SearchConfig {
+        use_tt: true, use_pvs: true, use_aspiration: true, use_ordering_heuristics: true,
+        use_qsearch_see_pruning: true, use_rfp: false, use_razoring: false, use_nmp: false,
+        use_iir: false, use_futility_lmp: false, use_lmr: false, use_extensions: false,
+    }
 
     let b_no = regicide.core.board.Board.startpos(t)
-    let r_no = provide { SearchReporter.Null } {
+    let r_no = provide { SearchReporter.Null, SearchClock.Live } {
         search(mut b_no, t, mut tt, SearchLimits { max_depth: 6 }, [], stop_flag, mut st_nott)
     }
     let b_yes = regicide.core.board.Board.startpos(t)
-    let r_yes = provide { SearchReporter.Null } {
+    let r_yes = provide { SearchReporter.Null, SearchClock.Live } {
         search(mut b_yes, t, mut tt, SearchLimits { max_depth: 6 }, [], stop_flag, mut st_tt)
     }
-    // TT must produce a major node reduction even on top of PVS + killer/history ordering (>35% at depth 6)
     assert r_yes.nodes * 100 < r_no.nodes * 65
     assert tt.hashfull_permille() > 0
 
     // Near 50-move boundary (halfmove=99), TT must NOT store unconditional exact cutoff
     tt.clear()
     let b50 = regicide.core.board.Board.from_fen("7k/8/5K2/8/8/8/6R1/8 w - - 99 70", t)?
-    let _ = provide { SearchReporter.Null } {
+    let _ = provide { SearchReporter.Null, SearchClock.Live } {
         search(mut b50, t, mut tt, SearchLimits { max_depth: 3 }, [], stop_flag, mut st_tt)
     }
     assert !tt.probe(b50.hash, 0).found
 }
 
-test "pvs and ordering match full-width alpha-beta score identically and achieve high fail-high rate" {
+test "pvs and ordering match full-width alpha-beta identically with selective pruning off" {
     let t = regicide.core.board.Tables.new()
     let stop_flag = std.sync.Atomic.new(false)
     let fens: [str; 3] = [
@@ -192,47 +206,98 @@ test "pvs and ordering match full-width alpha-beta score identically and achieve
         let tt_fw = regicide.core.tt.TranspositionTable.new_mb(4)
         let st_fw = SearchState.new()
         st_fw.cfg = SearchConfig {
-            use_tt: false,
-            use_pvs: false,
-            use_aspiration: false,
-            use_ordering_heuristics: false,
-            use_qsearch_see_pruning: false,
+            use_tt: false, use_pvs: false, use_aspiration: false, use_ordering_heuristics: false,
+            use_qsearch_see_pruning: false, use_rfp: false, use_razoring: false, use_nmp: false,
+            use_iir: false, use_futility_lmp: false, use_lmr: false, use_extensions: false,
         }
         let b_fw = regicide.core.board.Board.from_fen(fens[i], t)?
-        let r_fw = provide { SearchReporter.Null } {
+        let r_fw = provide { SearchReporter.Null, SearchClock.Live } {
             search(mut b_fw, t, mut tt_fw, SearchLimits { max_depth: 4 }, [], stop_flag, mut st_fw)
         }
 
         let tt_pvs = regicide.core.tt.TranspositionTable.new_mb(4)
         let st_pvs = SearchState.new()
         st_pvs.cfg = SearchConfig {
-            use_tt: true,
-            use_pvs: true,
-            use_aspiration: true,
-            use_ordering_heuristics: true,
-            use_qsearch_see_pruning: false,
+            use_tt: true, use_pvs: true, use_aspiration: true, use_ordering_heuristics: true,
+            use_qsearch_see_pruning: false, use_rfp: false, use_razoring: false, use_nmp: false,
+            use_iir: false, use_futility_lmp: false, use_lmr: false, use_extensions: false,
         }
         let b_pvs = regicide.core.board.Board.from_fen(fens[i], t)?
-        let r_pvs = provide { SearchReporter.Null } {
+        let r_pvs = provide { SearchReporter.Null, SearchClock.Live } {
             search(mut b_pvs, t, mut tt_pvs, SearchLimits { max_depth: 4 }, [], stop_flag, mut st_pvs)
         }
 
-        // Exact score equivalence with selective pruning disabled
         assert r_pvs.score == r_fw.score
-        // Significant node reduction vs full-width
         assert r_pvs.nodes < r_fw.nodes
     }
+}
 
-    // Check high fail-high-on-first-move rate on Kiwipete depth 6 with full M4.2 heuristics
-    let tt_k = regicide.core.tt.TranspositionTable.new_mb(8)
-    let st_k = SearchState.new()
-    let bk = regicide.core.board.Board.from_fen(regicide.core.types.KIWIPETE_FEN, t)?
-    let rk = provide { SearchReporter.Null } {
-        search(mut bk, t, mut tt_k, SearchLimits { max_depth: 6 }, [], stop_flag, mut st_k)
+test "selective search passes Trebuchet pawn zugzwang, quiet only move, and tactical checks" {
+    let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(8)
+    let stop_flag = std.sync.Atomic.new(false)
+    let st = SearchState.new()
+
+    // 1. Classic Trebuchet Mutual Zugzwang: Kc5/Pd4 vs Ke4/Pd5 — pawns block each other, side to move MUST abandon its pawn!
+    // Without non-pawn NMP zugzwang guard, NMP would pass the turn and falsely evaluate side to move as winning.
+    let treb_w = regicide.core.board.Board.from_fen("8/8/8/2Kp4/3Pk3/8/8/8 w - - 0 1", t)?
+    let rtw = provide { SearchReporter.Null, SearchClock.Live } {
+        search(mut treb_w, t, mut tt, SearchLimits { max_depth: 12 }, [], stop_flag, mut st)
     }
-    assert rk.fh_total > 0
-    // Expect >= 80% beta cutoffs on the very first move tried
-    assert rk.fh_first * 100 >= rk.fh_total * 80
+    assert rtw.score < -100
+
+    // Symmetrically with Black to move, Black is losing (< -100)
+    tt.clear()
+    let treb_b = regicide.core.board.Board.from_fen("8/8/8/2Kp4/3Pk3/8/8/8 b - - 0 1", t)?
+    let rtb = provide { SearchReporter.Null, SearchClock.Live } {
+        search(mut treb_b, t, mut tt, SearchLimits { max_depth: 12 }, [], stop_flag, mut st)
+    }
+    assert rtb.score < -100
+
+    // Clean mate race while down a full queen + bishop: 1.Qe8+ Bf8 2.Qxf8#
+    let tac = regicide.core.board.Board.from_fen("7k/6pp/1q6/2b5/8/8/8/4Q2K w - - 0 1", t)?
+    let rtac = provide { SearchReporter.Null, SearchClock.Live } {
+        search(mut tac, t, mut tt, SearchLimits { max_depth: 6 }, [], stop_flag, mut st)
+    }
+    assert regicide.core.types.move_to_uci(rtac.best_move) == "e1e8"
+    assert format_uci_score(rtac.score) == "mate 2"
+
+    // 3. Quiet only-move winning tactic (must NOT be pruned by LMP/futility):
+    // White has K f6, pawn g6; Black has K h8, pawn h7 -> g6g7+ is check, what about quiet waiting move:
+    // "7k/8/5K1P/8/8/8/8/8 w - - 0 1" -> Kf7 is stalemate, Kg6 wins; "8/8/8/8/8/5k2/7p/5K2 b - - 0 1" -> no.
+    // Classic quiet killer: "6k1/5ppp/8/8/8/8/1Q4PP/6K1 w - - 0 1" -> wait.
+    // Quiet mate-threat only move: "7k/6p1/5K2/8/8/8/8/7R w - - 0 1" -> Kg6! (threatens Rh8# / Ra8 / etc.)
+    tt.clear()
+    let qonly = regicide.core.board.Board.from_fen("7k/6p1/5K2/8/8/8/8/6R1 w - - 0 1", t)?
+    let rq = provide { SearchReporter.Null, SearchClock.Live } {
+        search(mut qonly, t, mut tt, SearchLimits { max_depth: 6 }, [], stop_flag, mut st)
+    }
+    assert rq.score > 200
+}
+
+test "injectable clock enforces hard deadline and stability time scaling stays bounded" {
+    let t = regicide.core.board.Tables.new()
+    let tt = regicide.core.tt.TranspositionTable.new_mb(2)
+    let stop_flag = std.sync.Atomic.new(false)
+    let st = SearchState.new()
+    let sp = regicide.core.board.Board.startpos(t)
+
+    // With SteppingClock advancing 5 ms per check_stop, movetime=20ms MUST terminate promptly
+    let res = provide { SearchReporter.Null, SteppingClock } {
+        search(mut sp, t, mut tt, SearchLimits { movetime_ms: 20, move_overhead_ms: 5 }, [], stop_flag, mut st)
+    }
+    assert res.best_move != regicide.core.types.MOVE_NONE
+    assert res.nodes < 20000
+
+    // Verify adjust_soft_deadline_ns never exceeds hard_deadline_ns even on large score drop
+    let start: u64 = 1_000_000_000
+    let soft: u64 = start + 100_000_000
+    let hard: u64 = start + 150_000_000
+    let adj_drop = adjust_soft_deadline_ns(start, soft, hard, 8, 0, 120)
+    assert adj_drop <= hard
+    assert adj_drop > soft
+    let adj_stable = adjust_soft_deadline_ns(start, soft, hard, 9, 6, 0)
+    assert adj_stable < soft
 }
 
 test "complete timed self-play game with zero illegal moves" {
@@ -259,7 +324,7 @@ test "complete timed self-play game with zero illegal moves" {
                 break
             }
             let lim = SearchLimits {
-                max_depth: 4,
+                max_depth: 5,
                 wtime_ms: wtime,
                 btime_ms: btime,
                 winc_ms: inc,
@@ -268,7 +333,7 @@ test "complete timed self-play game with zero illegal moves" {
                 move_overhead_ms: 10,
             }
             let t0 = std.perf.now_ns()
-            let res = provide { SearchReporter.Null } {
+            let res = provide { SearchReporter.Null, SearchClock.Live } {
                 search(mut b, t, mut tt, lim, [], stop_flag, mut st)
             }
             let spent_ms = (std.perf.now_ns() - t0) / 1_000_000

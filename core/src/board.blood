@@ -171,6 +171,12 @@ pub fn Board.in_check(b: Board, t: Tables) -> bool {
     b.is_sq_attacked(t, ksq, regicide.core.types.flip_color(b.side))
 }
 
+@inline(always)
+pub fn Board.has_non_pawn_material(b: Board, side: u8) -> bool {
+    let base = side.to_u64() * 6
+    (b.pieces[base + 1] | b.pieces[base + 2] | b.pieces[base + 3] | b.pieces[base + 4]) != 0
+}
+
 /// Test whether an en passant capture by `b.side` from `from_sq` onto `b.ep_sq` is strictly legal.
 @overflow(wrap)
 pub fn is_ep_capture_legal(b: Board, t: Tables, from_sq: u8) -> bool {
