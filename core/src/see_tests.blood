@@ -1,0 +1,51 @@
+namespace regicide.core.see
+
+test "see_ge handles winning losing equal xray and promotion captures" {
+    let t = regicide.core.board.Tables.new()
+
+    // 1. Defended pawn capture: QxP defended by pawn -> losing (-800), SEE >= 0 must be false
+    let b1 = regicide.core.board.Board.from_fen("4k3/8/4p3/3p4/8/3Q4/8/4K3 w - - 0 1", t)?
+    let qxd5 = regicide.core.movegen.parse_uci_move(b1, t, "d3d5")
+    assert qxd5 is .Some(_)
+    if qxd5 is .Some(m) {
+        assert !see_ge(b1, t, m, 0)
+        assert see_ge(b1, t, m, -800)
+    }
+
+    // 2. X-ray battery: White R d1 + R d2 vs Black R d8 defending d5 pawn -> Rxd5 Rxd5 Rxd5 wins +100
+    let b2 = regicide.core.board.Board.from_fen("3rk3/8/8/3p4/8/8/3R4/3RK3 w - - 0 1", t)?
+    let rxd5 = regicide.core.movegen.parse_uci_move(b2, t, "d2d5")
+    assert rxd5 is .Some(_)
+    if rxd5 is .Some(m) {
+        assert see_ge(b2, t, m, 0)
+        assert see_ge(b2, t, m, 100)
+        assert !see_ge(b2, t, m, 101)
+    }
+
+    // 3. Equal knight trade: Nxd5 Nxd5 -> SEE == 0
+    let b3 = regicide.core.board.Board.from_fen("4k3/8/5n2/3n4/8/4N3/8/4K3 w - - 0 1", t)?
+    let nxd5 = regicide.core.movegen.parse_uci_move(b3, t, "e3d5")
+    assert nxd5 is .Some(_)
+    if nxd5 is .Some(m) {
+        assert see_ge(b3, t, m, 0)
+        assert !see_ge(b3, t, m, 1)
+    }
+
+    // 4. Undefended bishop capture: RxB -> +330
+    let b4 = regicide.core.board.Board.from_fen("4k3/8/8/3b4/8/8/3R4/4K3 w - - 0 1", t)?
+    let rxb = regicide.core.movegen.parse_uci_move(b4, t, "d2d5")
+    assert rxb is .Some(_)
+    if rxb is .Some(m) {
+        assert see_ge(b4, t, m, 330)
+        assert !see_ge(b4, t, m, 331)
+    }
+
+    // 5. Promotion capture e7xd8=Q defended by black rook on a8 -> wins knight (+320) + promo (+800) - queen (-900) = +220
+    let b5 = regicide.core.board.Board.from_fen("r2nk3/4P3/8/8/8/8/8/4K3 w - - 0 1", t)?
+    let pxd8q = regicide.core.movegen.parse_uci_move(b5, t, "e7d8q")
+    assert pxd8q is .Some(_)
+    if pxd8q is .Some(m) {
+        assert see_ge(b5, t, m, 200)
+        assert !see_ge(b5, t, m, 250)
+    }
+}

@@ -47,16 +47,17 @@ BLOOD_CPU=apple-m4 blood build harness.main -o ./regicide_match --opt 3 --lto fu
 
 ## Current Status & Measured Results
 
-- **Stage:** M4.1 (Bounded 2-way XOR-verified Transposition Table merged; M4.2 PVS/Aspiration/SEE/Ordering next).
+- **Stage:** M4.2 (PVS, Aspiration Windows, bitboard X-ray SEE, killers, countermove, butterfly & continuation history merged; M4.3 selective search NMP/LMR/RFP/extensions/time-mgmt next).
 - **Host:** Apple M4 (4P + 6E cores), 32 GiB RAM, macOS 27.3.1 (arm64).
 - **Toolchain:** `blood 0.0.24 (store vintage #e480e909)` pinned in `workspace.blood`.
 - **Perft Throughput (1T, M4, `BLOOD_CPU=apple-m4 --opt 3 --lto full`):**
   - Startpos d6 (`119,060,324` nodes): `312 ms` (`380.7 MNPS`)
   - Kiwipete d5 (`193,690,690` nodes): `352 ms` (`548.7 MNPS`, ARM64 `rbit`/`rev` Hyperbola Quintessence; beats 841 KiB Plain Magic at `533.7 MNPS` with `0.15 ms` vs `121.2 ms` init)
-- **Search Benchmarks (1T, M4, `Hash=16`, M4.1 TT):**
-  - Startpos depth 6: `276,874` nodes in `32 ms` (`4.97x` fewer nodes than M2); depth 8: `4,470,742` nodes in `394 ms` (`11.35 MNPS`)
-  - Kiwipete depth 6: `585,558` nodes in `47 ms` (`12.46 MNPS`); depth 7: `2,837,164` nodes in `262 ms` (`10.83 MNPS`)
+- **Search Benchmarks (1T, M4, `Hash=16`, M4.2 PVS+SEE+Ordering):**
+  - Startpos depth 6: `47,493` nodes in `5 ms` (`29.0x` fewer nodes than M2); depth 8: `674,897` nodes in `101 ms` (`6.68 MNPS`, `6.62x` fewer nodes than M4.1)
+  - Kiwipete depth 7: `1,363,625` nodes in `199 ms` (`6.85 MNPS`); depth 8: `4,661,230` nodes in `688 ms` (`6.78 MNPS`)
 - **Measured Strength Ladder (1T, paired color-reversed openings, `0` incidents):**
+  - `Regicide-M4.2-PVS-SEE` vs `Regicide-M4.1-TT` (`1+0.03`, 10 pairs / 20 games): `9/8/3` (`65.00%`, `penta=[0,0,5,4,1]`, **`+107.54 Elo` `[95% CI: +17.35, +214.90]`**)
   - `Regicide-M4.1-TT` vs `Regicide-M2` (`1+0.03`, 10 pairs / 20 games): `13/4/3` (`75.00%`, `penta=[0,1,2,3,4]`, **`+190.85 Elo` `[95% CI: +42.94, +473.47]`**)
   - `Regicide-M2` vs `Stockfish 19` (`5+0.1`, 2 pairs / 4 games, 1T, 256 MiB SF hash): `0/0/4` (`0.00%`, `0` incidents)
 - **Stockfish 19 Baseline:** `sf_19` (`stockfish-macos-universal`, SHA-256 `8eed6112...`, `nn-1a298aa575a0.nnue`, bench 16 MiB / 1T / d13: `1,245,220 nps`).

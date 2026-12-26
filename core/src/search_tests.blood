@@ -160,14 +160,14 @@ test "tt reduces nodes substantially on startpos and kiwipete and respects rule5
 
     let b_no = regicide.core.board.Board.startpos(t)
     let r_no = provide { SearchReporter.Null } {
-        search(mut b_no, t, mut tt, SearchLimits { max_depth: 5 }, [], stop_flag, mut st_nott)
+        search(mut b_no, t, mut tt, SearchLimits { max_depth: 6 }, [], stop_flag, mut st_nott)
     }
     let b_yes = regicide.core.board.Board.startpos(t)
     let r_yes = provide { SearchReporter.Null } {
-        search(mut b_yes, t, mut tt, SearchLimits { max_depth: 5 }, [], stop_flag, mut st_tt)
+        search(mut b_yes, t, mut tt, SearchLimits { max_depth: 6 }, [], stop_flag, mut st_tt)
     }
-    // TT must produce a major node reduction over no-TT at depth 5
-    assert r_yes.nodes < r_no.nodes / 2
+    // TT must produce a major node reduction even on top of PVS + killer/history ordering (>35% at depth 6)
+    assert r_yes.nodes * 100 < r_no.nodes * 65
     assert tt.hashfull_permille() > 0
 
     // Near 50-move boundary (halfmove=99), TT must NOT store unconditional exact cutoff
@@ -177,6 +177,62 @@ test "tt reduces nodes substantially on startpos and kiwipete and respects rule5
         search(mut b50, t, mut tt, SearchLimits { max_depth: 3 }, [], stop_flag, mut st_tt)
     }
     assert !tt.probe(b50.hash, 0).found
+}
+
+test "pvs and ordering match full-width alpha-beta score identically and achieve high fail-high rate" {
+    let t = regicide.core.board.Tables.new()
+    let stop_flag = std.sync.Atomic.new(false)
+    let fens: [str; 3] = [
+        regicide.core.types.STARTPOS_FEN,
+        regicide.core.types.KIWIPETE_FEN,
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10"
+    ]
+
+    for i in 0..3 {
+        let tt_fw = regicide.core.tt.TranspositionTable.new_mb(4)
+        let st_fw = SearchState.new()
+        st_fw.cfg = SearchConfig {
+            use_tt: false,
+            use_pvs: false,
+            use_aspiration: false,
+            use_ordering_heuristics: false,
+            use_qsearch_see_pruning: false,
+        }
+        let b_fw = regicide.core.board.Board.from_fen(fens[i], t)?
+        let r_fw = provide { SearchReporter.Null } {
+            search(mut b_fw, t, mut tt_fw, SearchLimits { max_depth: 4 }, [], stop_flag, mut st_fw)
+        }
+
+        let tt_pvs = regicide.core.tt.TranspositionTable.new_mb(4)
+        let st_pvs = SearchState.new()
+        st_pvs.cfg = SearchConfig {
+            use_tt: true,
+            use_pvs: true,
+            use_aspiration: true,
+            use_ordering_heuristics: true,
+            use_qsearch_see_pruning: false,
+        }
+        let b_pvs = regicide.core.board.Board.from_fen(fens[i], t)?
+        let r_pvs = provide { SearchReporter.Null } {
+            search(mut b_pvs, t, mut tt_pvs, SearchLimits { max_depth: 4 }, [], stop_flag, mut st_pvs)
+        }
+
+        // Exact score equivalence with selective pruning disabled
+        assert r_pvs.score == r_fw.score
+        // Significant node reduction vs full-width
+        assert r_pvs.nodes < r_fw.nodes
+    }
+
+    // Check high fail-high-on-first-move rate on Kiwipete depth 6 with full M4.2 heuristics
+    let tt_k = regicide.core.tt.TranspositionTable.new_mb(8)
+    let st_k = SearchState.new()
+    let bk = regicide.core.board.Board.from_fen(regicide.core.types.KIWIPETE_FEN, t)?
+    let rk = provide { SearchReporter.Null } {
+        search(mut bk, t, mut tt_k, SearchLimits { max_depth: 6 }, [], stop_flag, mut st_k)
+    }
+    assert rk.fh_total > 0
+    // Expect >= 80% beta cutoffs on the very first move tried
+    assert rk.fh_first * 100 >= rk.fh_total * 80
 }
 
 test "complete timed self-play game with zero illegal moves" {
