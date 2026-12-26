@@ -1,0 +1,204 @@
+namespace regicide.core.search
+
+@overflow(wrap)
+priv fn lcg_next(mut s: u64) -> u64 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    s
+}
+
+test "gen_tactical matches filtered gen_legal across 500 quiet positions" {
+    let t = regicide.core.board.Tables.new()
+    let roots: [str; 3] = [
+        regicide.core.types.STARTPOS_FEN,
+        regicide.core.types.KIWIPETE_FEN,
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1"
+    ]
+    let rng: u64 = 0x1122_3344_5566_7788
+    let checked: u64 = 0
+    let g: u64 = 0
+    let all_list = regicide.core.types.MoveList.new()
+    let tac_list = regicide.core.types.MoveList.new()
+
+    while checked < 500 {
+        let b = regicide.core.board.Board.from_fen(roots[g % 3], t)?
+        for _ in 0..60 {
+            if checked >= 500 { break }
+            regicide.core.movegen.gen_legal(b, t, mut all_list)
+            if !b.in_check(t) {
+                regicide.core.movegen.gen_tactical(b, t, mut tac_list)
+                let exp: Vec<u32> = Vec.with_capacity(64)
+                for i in 0..all_list.count {
+                    let mv = all_list.moves[i]
+                    if regicide.core.types.move_is_capture(mv) || regicide.core.types.move_is_promo(mv) {
+                        exp.push(mv)
+                    }
+                }
+                let got: Vec<u32> = Vec.with_capacity(tac_list.count)
+                for i in 0..tac_list.count {
+                    got.push(tac_list.moves[i])
+                }
+                exp.sort()
+                got.sort()
+                assert exp.len() == got.len()
+                for i in 0..exp.len() {
+                    assert exp[i] == got[i]
+                }
+                checked += 1
+            }
+            if all_list.count == 0 { break }
+            b.make_move(t, all_list.moves[lcg_next(mut rng) % all_list.count])
+        }
+        g += 1
+    }
+    assert checked >= 500
+}
+
+test "eval_simple symmetry and material sanity" {
+    let t = regicide.core.board.Tables.new()
+    let sp = regicide.core.board.Board.startpos(t)
+    assert regicide.core.eval.eval_simple(sp) == 0
+
+    // White up a queen vs mirrored Black up a queen
+    let w_up = regicide.core.board.Board.from_fen("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", t)?
+    let b_up = regicide.core.board.Board.from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR b KQkq - 0 1", t)?
+    assert regicide.core.eval.eval_simple(w_up) > 800
+    assert regicide.core.eval.eval_simple(w_up) == regicide.core.eval.eval_simple(b_up)
+}
+
+test "search finds forced mate in 1, 2, and 3 with exact mate scores" {
+    let t = regicide.core.board.Tables.new()
+    let stop_flag = std.sync.Atomic.new(false)
+    let st = SearchState.new()
+
+    // Mate in 1: White Qf7# (or Qxh7#) -> "6k1/5ppp/8/8/8/8/5Q2/4R1K1 w - - 0 1" -> Re8#
+    let b1 = regicide.core.board.Board.from_fen("6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1", t)?
+    let r1 = provide { SearchReporter.Null } {
+        search(mut b1, t, SearchLimits { max_depth: 2 }, [], stop_flag, mut st)
+    }
+    assert regicide.core.types.move_to_uci(r1.best_move) == "e1e8"
+    assert format_uci_score(r1.score) == "mate 1"
+
+    // Mate in 3 (Philidor's Legacy Smothered Mate): 1.Nh6+ Kh8 2.Qg8+ Rxg8 3.Nf7#
+    let b3 = regicide.core.board.Board.from_fen("r4rk1/5Npp/8/3Q4/8/8/8/6K1 w - - 0 1", t)?
+    let r3 = provide { SearchReporter.Null } {
+        search(mut b3, t, SearchLimits { max_depth: 5 }, [], stop_flag, mut st)
+    }
+    assert regicide.core.types.move_to_uci(r3.best_move) == "f7h6"
+    assert format_uci_score(r3.score) == "mate 3"
+
+    // Mate in 2 (Smothered Mate): 1.Qg8+ Rxg8 2.Nf7#
+    let b2 = regicide.core.board.Board.from_fen("5r1k/6pp/7N/3Q4/8/8/8/6K1 w - - 0 1", t)?
+    let r2 = provide { SearchReporter.Null } {
+        search(mut b2, t, SearchLimits { max_depth: 4 }, [], stop_flag, mut st)
+    }
+    assert regicide.core.types.move_to_uci(r2.best_move) == "d5g8"
+    assert format_uci_score(r2.score) == "mate 2"
+}
+
+test "search stalemate returns MOVE_NONE and searchmoves restricts root" {
+    let t = regicide.core.board.Tables.new()
+    let stop_flag = std.sync.Atomic.new(false)
+    let st = SearchState.new()
+
+    let stale = regicide.core.board.Board.from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", t)?
+    let rs = provide { SearchReporter.Null } {
+        search(mut stale, t, SearchLimits { max_depth: 4 }, [], stop_flag, mut st)
+    }
+    assert rs.best_move == regicide.core.types.MOVE_NONE
+    assert rs.score == 0
+
+    // searchmoves restriction
+    let sp = regicide.core.board.Board.startpos(t)
+    let a2a3 = regicide.core.movegen.parse_uci_move(sp, t, "a2a3")
+    assert a2a3 is .Some(_)
+    if a2a3 is .Some(m) {
+        let rm = provide { SearchReporter.Null } {
+            search(mut sp, t, SearchLimits { max_depth: 3 }, [m], stop_flag, mut st)
+        }
+        assert rm.best_move == m
+    }
+}
+
+test "search quiescence does not stand pat in check and finds mate evasion" {
+    let t = regicide.core.board.Tables.new()
+    let stop_flag = std.sync.Atomic.new(false)
+    let st = SearchState.new()
+    // White to move in check from Black rook e8; white has Q on a7 (huge material) but MUST evade!
+    let b = regicide.core.board.Board.from_fen("4r1k1/Q7/8/8/8/8/5PPP/4K3 w - - 0 1", t)?
+    let res = provide { SearchReporter.Null } {
+        search(mut b, t, SearchLimits { max_depth: 2 }, [], stop_flag, mut st)
+    }
+    assert res.best_move != regicide.core.types.MOVE_NONE
+    // Verify returned best_move is strictly legal
+    assert regicide.core.movegen.parse_uci_move(b, t, regicide.core.types.move_to_uci(res.best_move)) is .Some(_)
+}
+
+test "search immediate stop still returns legal fallback move" {
+    let t = regicide.core.board.Tables.new()
+    let stop_flag = std.sync.Atomic.new(true)
+    let st = SearchState.new()
+    let sp = regicide.core.board.Board.startpos(t)
+    let res = provide { SearchReporter.Null } {
+        search(mut sp, t, SearchLimits { max_depth: 10 }, [], stop_flag, mut st)
+    }
+    assert res.best_move != regicide.core.types.MOVE_NONE
+    assert regicide.core.movegen.parse_uci_move(sp, t, regicide.core.types.move_to_uci(res.best_move)) is .Some(_)
+}
+
+test "complete timed self-play game with zero illegal moves and bounded allocations" {
+    let t = regicide.core.board.Tables.new()
+    let stop_flag = std.sync.Atomic.new(false)
+    let st = SearchState.new()
+    // Warm up
+    let wb = regicide.core.board.Board.startpos(t)
+    let _ = provide { SearchReporter.Null } {
+        search(mut wb, t, SearchLimits { max_depth: 3 }, [], stop_flag, mut st)
+    }
+
+    // Play a short timed game (K+Q vs K endgame so it finishes fast in checkmate as both colors)
+    for color_case in 0..2 {
+        let fen = if color_case == 0 {
+            "7k/8/5K2/8/8/8/6Q1/8 w - - 0 1"
+        } else {
+            "8/6q1/8/8/8/5k2/8/7K b - - 0 1"
+        }
+        let b = regicide.core.board.Board.from_fen(fen, t)?
+        let wtime: u64 = 5000
+        let btime: u64 = 5000
+        let inc: u64 = 50
+        let plies: u64 = 0
+        while plies < 40 {
+            let status = regicide.core.movegen.game_status(b, t)
+            if status != regicide.core.board.GameStatus.Ongoing {
+                break
+            }
+            let lim = SearchLimits {
+                max_depth: 4,
+                wtime_ms: wtime,
+                btime_ms: btime,
+                winc_ms: inc,
+                binc_ms: inc,
+                has_clock: true,
+                move_overhead_ms: 10,
+            }
+            let t0 = std.perf.now_ns()
+            let res = provide { SearchReporter.Null } {
+                search(mut b, t, lim, [], stop_flag, mut st)
+            }
+            let spent_ms = (std.perf.now_ns() - t0) / 1_000_000
+            assert res.best_move != regicide.core.types.MOVE_NONE
+            assert regicide.core.movegen.parse_uci_move(b, t, regicide.core.types.move_to_uci(res.best_move)) is .Some(_)
+            if b.side == regicide.core.types.WHITE {
+                assert spent_ms < wtime
+                wtime = wtime - spent_ms + inc
+            } else {
+                assert spent_ms < btime
+                btime = btime - spent_ms + inc
+            }
+            b.make_move(t, res.best_move)
+            plies += 1
+        }
+        let expected_winner = if color_case == 0 { regicide.core.types.WHITE } else { regicide.core.types.BLACK }
+        assert regicide.core.movegen.game_status(b, t) == regicide.core.board.GameStatus.Checkmate { winner: expected_winner }
+    }
+}

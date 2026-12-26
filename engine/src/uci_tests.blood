@@ -1,0 +1,65 @@
+namespace regicide.uci
+
+test "uci handshake options crlf malformed position and stalemate 0000" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let script = "uci\r\n"
+        script.push("setoption name Move Overhead value 25\r\n")
+        script.push("setoption name UnknownOption value bogus\r\n")
+        script.push("isready\r\n")
+        script.push("position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1\r\n")
+        script.push("position fen invalid_fen_should_not_corrupt\r\n")
+        script.push("go depth 2\r\n")
+        script.push("ucinewgame\r\n")
+        script.push("position startpos moves e2e4 e7e5\r\n")
+        script.push("go depth 3\r\n")
+        // Leave EOF to wait naturally for go depth 3 completion
+        std.sys.Stdio.Capture.feed_text(script)
+
+        let code = run_uci_loop()
+        assert code == 0
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("id name Regicide ")
+        assert out.contains("option name Move Overhead type spin")
+        assert out.contains("uciok\n")
+        assert out.contains("readyok\n")
+        // Stalemate position was preserved despite malformed FEN after it
+        assert out.contains("bestmove 0000\n")
+        // Second search ran to completion and emitted info depth 3 and a bestmove
+        assert out.contains("info depth 3")
+    }
+}
+
+test "uci rapid stop restart movetime 1 nodes limit and eof termination" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let script = "uci\n"
+        script.push("position startpos\n")
+        script.push("go infinite\n")
+        script.push("isready\n")
+        script.push("stop\n")
+        script.push("go movetime 1\n")
+        script.push("stop\n")
+        script.push("go nodes 300\n")
+        script.push("ucinewgame\n")
+        script.push("position startpos moves d2d4 d7d5\n")
+        script.push("go depth 2\n")
+        // Deliberately omit `quit` to verify clean EOF termination
+        std.sys.Stdio.Capture.feed_text(script)
+
+        let code = run_uci_loop()
+        assert code == 0
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("uciok\n")
+        assert out.contains("readyok\n")
+        // Count bestmove lines: should be 4 (infinite+stop, movetime 1, nodes 300, depth 2)
+        let lines = out.lines()
+        let bm_count: u64 = 0
+        for i in 0..lines.len() {
+            if lines[i].starts_with("bestmove ") {
+                bm_count += 1
+            }
+        }
+        assert bm_count == 4
+    }
+}
