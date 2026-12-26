@@ -144,10 +144,165 @@ priv fn run_bench_sliding() -> u8 needs { std.sys.Stdio } {
     if write_stdout(out) && n_magic == 193690690 && n_hq == 193690690 { 0 } else { 1 }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+priv fn run_bench_nnue() -> u8 needs { std.sys.Stdio } {
+    let t = regicide.core.board.Tables.new()
+    let net = regicide.core.nnue.NnueNetwork.seeded_synthetic(0x5245_4749)
+    let st = regicide.core.nnue.NnueStack.new()
+    let b = try {
+        regicide.core.board.Board.from_fen(regicide.core.types.KIWIPETE_FEN, t)?
+    } catch {
+        regicide.core.board.FenError.BadFieldCount
+        | regicide.core.board.FenError.BadRankCount
+        | regicide.core.board.FenError.BadRankWidth
+        | regicide.core.board.FenError.BadPieceChar
+        | regicide.core.board.FenError.BadKingCount
+        | regicide.core.board.FenError.PawnOnBackRank
+        | regicide.core.board.FenError.BadSide
+        | regicide.core.board.FenError.BadCastling
+        | regicide.core.board.FenError.BadEnPassant
+        | regicide.core.board.FenError.BadHalfmove
+        | regicide.core.board.FenError.BadFullmove
+        | regicide.core.board.FenError.OpponentInCheck => { return 2 },
+    }
+    st.refresh_root(net, b)
+    let ref_sc = regicide.core.nnue.eval_nnue_scalar_full(net, b)
+    let simd_sc = regicide.core.nnue.eval_nnue(net, b, mut st, 0)
+    if ref_sc != simd_sc {
+        std.sys.Stdio.eprintln("error: NNUE SIMD vs scalar mismatch")
+        return 1
+    }
+
+    // 1. Cold refresh benchmark (both perspectives)
+    let n_ref: u64 = 20000
+    let t0 = std.perf.now_ns()
+    for _ in 0..n_ref {
+        st.refresh_root(net, b)
+    }
+    let dt_ref = std.perf.now_ns() - t0
+    let ns_per_refresh = dt_ref / n_ref
+
+    // 2. Incremental non-king quiet update + eval benchmark
+    let list = regicide.core.types.MoveList.new()
+    regicide.core.movegen.gen_legal(b, t, mut list)
+    let quiet_mv = list.moves[0]
+    for i in 0..list.count {
+        let m = list.moves[i]
+        let f = regicide.core.types.move_from(m)
+        if !regicide.core.types.move_is_capture(m) && regicide.core.types.piece_type(b.mailbox[f.to_u64()]) != regicide.core.types.PT_KING {
+            quiet_mv = m
+            break
+        }
+    }
+    let n_inc: u64 = 200000
+    let inc_acc: i32 = 0
+    let t1 = std.perf.now_ns()
+    for _ in 0..n_inc {
+        st.push_move(b, quiet_mv, 0)
+        b.make_move(t, quiet_mv)
+        inc_acc = inc_acc.wrapping_add(regicide.core.nnue.eval_nnue(net, b, mut st, 1))
+        b.unmake_move()
+    }
+    let dt_inc = std.perf.now_ns() - t1
+    let ns_per_inc = dt_inc / n_inc
+
+    // 3. Hot SIMD forward pass only (accumulators materialized)
+    let n_eval: u64 = 500000
+    let ev_acc: i32 = 0
+    let ob = regicide.core.nnue.output_bucket(b.occ[2])
+    let t2 = std.perf.now_ns()
+    for _ in 0..n_eval {
+        ev_acc = ev_acc.wrapping_add(regicide.core.nnue.eval_nnue_simd_from_acc(net, st.acc, 0, regicide.core.nnue.L1_SIZE, ob))
+    }
+    let dt_simd = std.perf.now_ns() - t2
+    let ns_per_simd = dt_simd / n_eval
+
+    // 4. Slow scalar full recomputation benchmark
+    let n_sc: u64 = 10000
+    let sc_acc: i32 = 0
+    let t3 = std.perf.now_ns()
+    for _ in 0..n_sc {
+        sc_acc = sc_acc.wrapping_add(regicide.core.nnue.eval_nnue_scalar_full(net, b))
+    }
+    let dt_sc = std.perf.now_ns() - t3
+    let ns_per_scalar = dt_sc / n_sc
+
+    // 5. Classical evaluator comparison on same position
+    let n_cl: u64 = 200000
+    let cl_acc: i32 = 0
+    let t4 = std.perf.now_ns()
+    for _ in 0..n_cl {
+        cl_acc = cl_acc.wrapping_add(regicide.core.eval.eval_classical(b, t))
+    }
+    let dt_cl = std.perf.now_ns() - t4
+    let ns_per_classical = dt_cl / n_cl
+
+    let _ = (inc_acc.black_box(), ev_acc.black_box(), sc_acc.black_box(), cl_acc.black_box())
+
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("=== Regicide RNUE0001 Micro-Benchmark (Kiwipete, M4 NEON) ===\n")
+    out.push_str("bit_exact_match=true score=")
+    out.push_i64(simd_sc.to_i64())
+    out.push_str("\ncold_refresh_both_ns=")
+    out.push_u64(ns_per_refresh)
+    out.push_str("\ninc_make_eval_unmake_ns=")
+    out.push_u64(ns_per_inc)
+    out.push_str("\nsimd_forward_only_ns=")
+    out.push_u64(ns_per_simd)
+    out.push_str("\nscalar_full_oracle_ns=")
+    out.push_u64(ns_per_scalar)
+    out.push_str("\nclassical_eval_ns=")
+    out.push_u64(ns_per_classical)
+    out.push_byte('\n')
+    if write_stdout(out) { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs } {
     let args = std.os.args()
     if args.len() == 0 {
-        return provide { std.tasks.PoolTasks } { regicide.uci.run_uci_loop() }
+        return try {
+            let _ = regicide.core.nnue.load_rnue_file("data/regicide.rnue")?
+            provide { std.tasks.PoolTasks } { regicide.uci.run_uci_loop_with_eval("data/regicide.rnue") }
+        } catch {
+            regicide.core.nnue.NnueError.Io => {
+                provide { std.tasks.PoolTasks } { regicide.uci.run_uci_loop() }
+            },
+            e => {
+                std.sys.Stdio.eprintln("warn: default data/regicide.rnue invalid ($e); falling back to classical")
+                provide { std.tasks.PoolTasks } { regicide.uci.run_uci_loop() }
+            },
+        }
+    }
+    if args.len() >= 2 && args[0] == "--eval-file" {
+        let path = args[1]
+        // Fail loudly BEFORE running bench or entering UCI loop if explicit weights file is missing/corrupt
+        let loaded: Option<regicide.core.nnue.NnueNetwork> = try {
+            let n = regicide.core.nnue.load_rnue_file(path)?
+            .Some(move n)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: failed to load required NNUE weights '$path': $e")
+                .None
+            },
+        }
+        let .Some(net) = loaded else {
+            return 2
+        }
+        if args.len() >= 3 && args[2] == "--bench" {
+            let depth: u32 = if args.len() >= 4 {
+                try { std.num.parse_u64(args[3])?.to_u32() } catch { std.Malformed { .. } | std.Overflow { .. } => 10 }
+            } else {
+                10
+            }
+            let samples: u64 = if args.len() >= 5 {
+                try { std.num.parse_u64(args[4])? } catch { std.Malformed { .. } | std.Overflow { .. } => 3 }
+            } else {
+                3
+            }
+            let s = regicide.core.bench.run_bench_with_nnue(depth, samples, 16, regicide.core.search.SearchConfig {}, .Some(move net))
+            let rep = regicide.core.bench.format_bench_report(s)
+            return if write_stdout(rep) && s.nodes_consistent { 0 } else { 1 }
+        }
+        return provide { std.tasks.PoolTasks } { regicide.uci.run_uci_loop_with_eval(path) }
     }
     if args[0] == "--probe" {
         let rep = provide { std.tasks.PoolTasks } { regicide.core.probe.run_probe() }
@@ -188,6 +343,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     }
     if args[0] == "--bench-sliding" {
         return run_bench_sliding()
+    }
+    if args[0] == "--bench-nnue" {
+        return run_bench_nnue()
     }
     if args[0] == "--bench" {
         let depth: u32 = if args.len() >= 2 {

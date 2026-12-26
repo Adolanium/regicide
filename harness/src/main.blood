@@ -319,6 +319,226 @@ priv fn run_match_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
     0
 }
 
+priv fn run_datagen_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let cfg = harness.train.DatagenConfig {}
+    let openings_path = ""
+    let eval_file = ""
+    let out_path = "/tmp/regicide_datagen.rdata"
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--games" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.num_games = v }
+            i += 2
+        } else if flag == "--nodes" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.nodes_per_move = v }
+            i += 2
+        } else if flag == "--random-plies" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.random_plies = v }
+            i += 2
+        } else if flag == "--threads" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.threads = v }
+            i += 2
+        } else if flag == "--seed" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.seed = v }
+            i += 2
+        } else if flag == "--hash" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.hash_mb = v }
+            i += 2
+        } else if flag == "--openings" && i + 1 < args.len() {
+            openings_path = args[i + 1].clone(); i += 2
+        } else if flag == "--eval-file" && i + 1 < args.len() {
+            eval_file = args[i + 1].clone(); i += 2
+        } else if flag == "--out" && i + 1 < args.len() {
+            out_path = args[i + 1].clone(); i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let openings: Vec<str> = if openings_path.is_empty() {
+        []
+    } else {
+        try {
+            harness.runner.load_openings(openings_path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: failed to load openings for datagen")
+                return 2
+            },
+        }
+    }
+
+    let net_opt: Option<regicide.core.nnue.NnueNetwork> = if eval_file.is_empty() {
+        .None
+    } else {
+        try {
+            let n = regicide.core.nnue.load_rnue_file(eval_file)?
+            Option<regicide.core.nnue.NnueNetwork>.Some(move n)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: failed to load datagen eval-file $eval_file ($e)")
+                return 2
+            },
+        }
+    }
+
+    let sum = try {
+        harness.train.run_datagen(cfg, openings, net_opt, out_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: datagen write failed")
+            return 1
+        },
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("=== Regicide Datagen Summary ===\n")
+    out.push_str("games=")
+    out.push_u64(sum.games_played)
+    out.push_str(" raw_pos=")
+    out.push_u64(sum.raw_positions)
+    out.push_str(" unique_pos=")
+    out.push_u64(sum.unique_positions)
+    out.push_str(" W/D/B=")
+    out.push_u64(sum.white_wins)
+    out.push_byte('/')
+    out.push_u64(sum.draws)
+    out.push_byte('/')
+    out.push_u64(sum.black_wins)
+    out.push_str(" elapsed_ms=")
+    out.push_u64(sum.elapsed_ms)
+    out.push_str(" out=")
+    out.push_str(out_path)
+    out.push_byte('\n')
+    let _ = write_out(out)
+    0
+}
+
+priv fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let cfg = harness.train.TrainConfig {}
+    let data_paths: Vec<str> = []
+    let init_path = ""
+    let out_path = "/tmp/regicide_trained.rnue"
+
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--data" && i + 1 < args.len() {
+            data_paths.push(args[i + 1].clone()); i += 2
+        } else if flag == "--init" && i + 1 < args.len() {
+            init_path = args[i + 1].clone(); i += 2
+        } else if flag == "--out" && i + 1 < args.len() {
+            out_path = args[i + 1].clone(); i += 2
+        } else if flag == "--epochs" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.epochs = v }
+            i += 2
+        } else if flag == "--batch" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.batch_size = v }
+            i += 2
+        } else if flag == "--threads" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.threads = v }
+            i += 2
+        } else if flag == "--seed" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.seed = v }
+            i += 2
+        } else if flag == "--lr" && i + 1 < args.len() {
+            if parse_f64_opt(args[i + 1]) is .Some(v) { cfg.lr_start = v.to_f32() }
+            i += 2
+        } else if flag == "--lr-end" && i + 1 < args.len() {
+            if parse_f64_opt(args[i + 1]) is .Some(v) { cfg.lr_end = v.to_f32() }
+            i += 2
+        } else if flag == "--lambda" && i + 1 < args.len() {
+            if parse_f64_opt(args[i + 1]) is .Some(v) { cfg.wdl_lambda = v.to_f32() }
+            i += 2
+        } else if flag == "--wd" && i + 1 < args.len() {
+            if parse_f64_opt(args[i + 1]) is .Some(v) { cfg.weight_decay = v.to_f32() }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    if data_paths.len() == 0 {
+        std.sys.Stdio.eprintln("error: at least one --data PATH is required")
+        return 2
+    }
+
+    let all: Vec<harness.train.TrainSample> = Vec.with_capacity(65536)
+    let game_offset: u32 = 0
+    for d in 0..data_paths.len() {
+        let loaded = try {
+            harness.train.load_rdata_file(data_paths[d])?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: failed to load training shard ${data_paths[d]}")
+                return 2
+            },
+        }
+        let max_g: u32 = 0
+        for k in 0..loaded.len() {
+            let s = loaded[k]
+            if s.game_id > max_g { max_g = s.game_id }
+            s.game_id += game_offset
+            all.push(s)
+        }
+        game_offset += max_g + 1
+    }
+
+    let unique = harness.train.deduplicate_samples(all)
+    let init_opt: Option<regicide.core.nnue.NnueNetwork> = if init_path.is_empty() {
+        .None
+    } else {
+        try {
+            let n = regicide.core.nnue.load_rnue_file(init_path)?
+            Option<regicide.core.nnue.NnueNetwork>.Some(move n)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: failed to load --init $init_path ($e)")
+                return 2
+            },
+        }
+    }
+
+    let (qnet, rep) = harness.train.train_nnue(unique, cfg, init_opt)
+    let saved = try {
+        regicide.core.nnue.save_rnue_file(out_path, qnet)?
+        true
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: failed to save trained weights ($e)")
+            false
+        },
+    }
+    if !saved {
+        return 1
+    }
+
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("=== Regicide NNUE Training Summary ===\n")
+    out.push_str("train=")
+    out.push_u64(rep.train_samples)
+    out.push_str(" val=")
+    out.push_u64(rep.val_samples)
+    out.push_str(" init_val_loss=")
+    out.push_str(fmt_f64_2(rep.init_val_loss * 1000.0))
+    out.push_str("e-3 best_val_loss=")
+    out.push_str(fmt_f64_2(rep.best_val_loss * 1000.0))
+    out.push_str("e-3 final_train_loss=")
+    out.push_str(fmt_f64_2(rep.final_train_loss * 1000.0))
+    out.push_str("e-3\nquant_mae_cp=")
+    out.push_str(fmt_f64_2(rep.quant_mae_cp))
+    out.push_str(" checksum=")
+    out.push_u64(rep.checksum)
+    out.push_str(" elapsed_ms=")
+    out.push_u64(rep.elapsed_ms)
+    out.push_str(" out=")
+    out.push_str(out_path)
+    out.push_byte('\n')
+    let _ = write_out(out)
+    0
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let args = std.os.args()
     if args.len() == 0 {
@@ -334,6 +554,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
     if args[0] == "match" {
         return provide { std.tasks.PoolTasks } { run_match_cli(args) }
     }
+    if args[0] == "datagen" {
+        return provide { std.tasks.PoolTasks } { run_datagen_cli(args) }
+    }
+    if args[0] == "train" {
+        return provide { std.tasks.PoolTasks } { run_train_cli(args) }
+    }
     if args[0] == "power" && args.len() >= 3 {
         let sv = parse_f64_opt(args[1])
         let se = parse_f64_opt(args[2])
@@ -343,6 +569,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
         return 2
     }
-    std.sys.Stdio.eprintln("usage: regicide_match [match ... | selftest | dummy MODE | power PAIR_VAR TARGET_ELO]")
+    std.sys.Stdio.eprintln("usage: regicide_match [match ... | datagen ... | train ... | selftest | dummy MODE | power PAIR_VAR TARGET_ELO]")
     2
 }

@@ -1,0 +1,1326 @@
+namespace harness.train
+
+// ============================================================================
+// 100% Blood NNUE Self-Play Data Generator (.rdata) & SIMD AdamW Trainer (.rnue)
+// ============================================================================
+
+const RDAT_HEADER_BYTES: u64 = 32
+const RDAT_RECORD_BYTES: u64 = 40
+
+/// Compact unpacked training sample (from White's perspective for score/wdl; converted to STM on training).
+@derive(Copy, Eq)
+pub struct TrainSample {
+    pub all_occ: u64
+    pub pieces: [u8; 32]   // colored piece (0..11) for each set bit in `all_occ`
+    pub piece_count: u8
+    pub side: u8           // side to move (0 = WHITE, 1 = BLACK)
+    pub wdl_white: u8      // 0 = Black win, 1 = Draw, 2 = White win
+    pub score_white: i16   // Search score from White's perspective (cp)
+    pub game_id: u32
+    pub hash: u64
+}
+
+/// Pack a live `Board` + white-perspective search score + white-perspective WDL into a `TrainSample`.
+@overflow(wrap)
+pub fn pack_board_sample(
+    b: regicide.core.board.Board,
+    score_white: i16,
+    wdl_white: u8,
+    game_id: u32
+) -> TrainSample {
+    let pieces: [u8; 32] = [0; 32]
+    let occ = b.occ[2]
+    let cur = occ
+    let idx: u64 = 0
+    while cur != 0 && idx < 32 {
+        let sq = cur.trailing_zeros()
+        pieces[idx] = b.mailbox[sq]
+        idx += 1
+        cur = cur.clear_lowest()
+    }
+    TrainSample {
+        all_occ: occ,
+        pieces,
+        piece_count: idx.to_u8(),
+        side: b.side,
+        wdl_white,
+        score_white,
+        game_id,
+        hash: b.hash,
+    }
+}
+
+/// Extract active White/Black HalfKA_hm feature indices and output bucket directly from a packed `TrainSample`.
+@overflow(wrap)
+pub fn unpack_sample_features(
+    s: TrainSample,
+    mut w_feats: [u16; 32],
+    mut b_feats: [u16; 32]
+) -> (u64, u64) {
+    let wk_sq: u8 = 4
+    let bk_sq: u8 = 60
+    let sqs: [u8; 32] = [0; 32]
+    let cur = s.all_occ
+    let n: u64 = 0
+    while cur != 0 && n < 32 {
+        let sq = cur.trailing_zeros().to_u8()
+        sqs[n] = sq
+        let p = s.pieces[n]
+        if p == regicide.core.types.WK { wk_sq = sq }
+        if p == regicide.core.types.BK { bk_sq = sq }
+        n += 1
+        cur = cur.clear_lowest()
+    }
+    for i in 0..n {
+        let p = s.pieces[i]
+        let sq = sqs[i]
+        w_feats[i] = regicide.core.nnue.feature_index(regicide.core.types.WHITE, wk_sq, p, sq).to_u16()
+        b_feats[i] = regicide.core.nnue.feature_index(regicide.core.types.BLACK, bk_sq, p, sq).to_u16()
+    }
+    let ob = regicide.core.nnue.output_bucket(s.all_occ)
+    (n, ob)
+}
+
+@inline(always)
+priv fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 24) & 0xFF).to_u8())
+}
+
+@inline(always)
+priv fn push_u64_le(mut buf: Vec<u8>, v: u64) {
+    for s in 0..8 {
+        buf.push(((v >> (s * 8)) & 0xFF).to_u8())
+    }
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+@inline(always)
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(data, off).to_u64()
+    let hi = read_u32_le(data, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+/// Save training samples to a compact `.rdata` binary shard (40 bytes / position).
+pub fn save_rdata_file(path: str, samples: [TrainSample], seed: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = Vec.with_capacity(RDAT_HEADER_BYTES + samples.len() * RDAT_RECORD_BYTES)
+    let magic: [u8; 8] = ['R', 'D', 'A', 'T', '0', '0', '0', '1']
+    for i in 0..8 { out.push(magic[i]) }
+    push_u32_le(mut out, 1u32)
+    push_u32_le(mut out, 0u32)
+    push_u64_le(mut out, samples.len())
+    push_u64_le(mut out, seed)
+
+    for i in 0..samples.len() {
+        let s = samples[i]
+        push_u64_le(mut out, s.all_occ)
+        for j in 0..16 {
+            let lo = s.pieces[j * 2] & 15
+            let hi = s.pieces[j * 2 + 1] & 15
+            out.push(lo | (hi << 4))
+        }
+        out.push(s.side)
+        out.push(s.wdl_white)
+        let sc_u = s.score_white.to_u16()
+        out.push((sc_u & 0xFF).to_u8())
+        out.push(((sc_u >> 8) & 0xFF).to_u8())
+        push_u32_le(mut out, s.game_id)
+        push_u64_le(mut out, s.hash)
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+/// Load a `.rdata` binary shard into memory.
+pub fn load_rdata_file(path: str) -> Vec<TrainSample> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let data = std.sys.Fs.read(path)?
+    if data.len() < RDAT_HEADER_BYTES {
+        fail std.Malformed { at: 0 }
+    }
+    let magic: [u8; 8] = ['R', 'D', 'A', 'T', '0', '0', '0', '1']
+    for i in 0..8 {
+        if data[i] != magic[i] {
+            fail std.Malformed { at: 0 }
+        }
+    }
+    let count = read_u64_le(data, 16)
+    let expected_len = RDAT_HEADER_BYTES + count * RDAT_RECORD_BYTES
+    if data.len() < expected_len {
+        fail std.Malformed { at: 0 }
+    }
+    let out: Vec<TrainSample> = Vec.with_capacity(count)
+    let off = RDAT_HEADER_BYTES
+    for _ in 0..count {
+        let all_occ = read_u64_le(data, off)
+        let pieces: [u8; 32] = [0; 32]
+        for j in 0..16 {
+            let b = data[off + 8 + j]
+            pieces[j * 2] = b & 15
+            pieces[j * 2 + 1] = (b >> 4) & 15
+        }
+        let side = data[off + 24]
+        let wdl_white = data[off + 25]
+        let sc_u = data[off + 26].to_u16() | (data[off + 27].to_u16() << 8)
+        let score_white = sc_u.to_i16()
+        let game_id = read_u32_le(data, off + 28)
+        let hash = read_u64_le(data, off + 32)
+        out.push(TrainSample {
+            all_occ,
+            pieces,
+            piece_count: all_occ.popcount().to_u8(),
+            side,
+            wdl_white,
+            score_white,
+            game_id,
+            hash,
+        })
+        off += RDAT_RECORD_BYTES
+    }
+    out
+}
+
+/// Deduplicate samples by 64-bit Zobrist hash using an open-addressed hash table in pure Blood.
+@overflow(wrap)
+pub fn deduplicate_samples(samples: [TrainSample]) -> Vec<TrainSample> {
+    let cap: u64 = 1024
+    let target = samples.len() * 2 + 16
+    while cap < target {
+        cap = cap << 1
+    }
+    let mask = cap - 1
+    let keys: Vec<u64> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        keys.push(0)
+    }
+    let out: Vec<TrainSample> = Vec.with_capacity(samples.len())
+    for i in 0..samples.len() {
+        let h = samples[i].hash
+        let k = if h == 0 { 1u64 } else { h }
+        let slot = k & mask
+        let dup = false
+        loop {
+            let cur = keys[slot]
+            if cur == 0 {
+                keys[slot] = k
+                break
+            }
+            if cur == k {
+                dup = true
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+        if !dup {
+            out.push(samples[i])
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 1. Multi-Threaded Self-Play Data Generator
+// ============================================================================
+
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> u64 {
+    state += 0x9E37_79B9_7F4A_7C15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// Self-play generation configuration.
+@derive(Copy, Eq)
+pub struct DatagenConfig {
+    pub num_games: u64 = 1000
+    pub nodes_per_move: u64 = 6000
+    pub random_plies: u64 = 4
+    pub threads: u64 = 4
+    pub seed: u64 = 1
+    pub hash_mb: u64 = 4
+}
+
+/// Result summary for a self-play generation batch.
+@derive(Copy, Eq)
+pub struct DatagenSummary {
+    pub games_played: u64
+    pub raw_positions: u64
+    pub unique_positions: u64
+    pub white_wins: u64
+    pub draws: u64
+    pub black_wins: u64
+    pub elapsed_ms: u64
+}
+
+priv fn clone_net_opt(net_opt: Option<regicide.core.nnue.NnueNetwork>) -> Option<regicide.core.nnue.NnueNetwork> {
+    if net_opt is .Some(n) {
+        .Some(regicide.core.nnue.NnueNetwork {
+            ft_weights: n.ft_weights.clone(),
+            ft_biases: n.ft_biases.clone(),
+            out_weights: n.out_weights.clone(),
+            out_biases: n.out_biases.clone(),
+            checksum: n.checksum,
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn play_selfplay_game(
+    t: regicide.core.board.Tables,
+    mut tt: regicide.core.tt.TranspositionTable,
+    mut st: regicide.core.search.SearchState,
+    stop_flag: std.sync.Atomic<bool>,
+    openings: [str],
+    game_id: u32,
+    cfg: DatagenConfig,
+    mut rng: u64
+) -> (u8, Vec<TrainSample>) {
+    let list = regicide.core.types.MoveList.new()
+    let b = regicide.core.board.Board.startpos(t)
+
+    // Pick opening + bounded random legal plies, rejecting unbalanced hung-piece starts (|eval| > 250 cp)
+    let start_check_lim = regicide.core.search.SearchLimits { max_depth: 4, max_nodes: 800 }
+    for attempt in 0..12 {
+        if openings.len() > 0 && (splitmix64(mut rng) & 3) != 0 {
+            let ofen = openings[splitmix64(mut rng) % openings.len()]
+            b = try {
+                regicide.core.board.Board.from_fen(ofen, t)?
+            } catch {
+                regicide.core.board.FenError.BadFieldCount
+                | regicide.core.board.FenError.BadRankCount
+                | regicide.core.board.FenError.BadRankWidth
+                | regicide.core.board.FenError.BadPieceChar
+                | regicide.core.board.FenError.BadKingCount
+                | regicide.core.board.FenError.PawnOnBackRank
+                | regicide.core.board.FenError.BadSide
+                | regicide.core.board.FenError.BadCastling
+                | regicide.core.board.FenError.BadEnPassant
+                | regicide.core.board.FenError.BadHalfmove
+                | regicide.core.board.FenError.BadFullmove
+                | regicide.core.board.FenError.OpponentInCheck => {
+                    regicide.core.board.Board.startpos(t)
+                },
+            }
+        } else {
+            b = regicide.core.board.Board.startpos(t)
+        }
+        // Mix 2-ply (crisp opening structure) and `cfg.random_plies` (rich diversity)
+        let rplies = if (game_id & 3) == 0 && cfg.random_plies > 2 { 2u64 } else { cfg.random_plies }
+        let ok = for _ in 0..rplies {
+            regicide.core.movegen.gen_legal(b, t, mut list)
+            if list.count == 0 {
+                break false
+            }
+            let mv = list.moves[splitmix64(mut rng) % list.count]
+            b.make_move(t, mv)
+        } else {
+            true
+        }
+        if ok && regicide.core.movegen.game_status(b, t) == regicide.core.board.GameStatus.Ongoing {
+            if attempt >= 10 {
+                break
+            }
+            tt.clear()
+            let check_res = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
+                regicide.core.search.search(mut b, t, mut tt, start_check_lim, [], stop_flag, mut st)
+            }
+            let abs_start = if check_res.score < 0 { -check_res.score } else { check_res.score }
+            if abs_start <= 250 {
+                break
+            }
+        }
+    }
+
+    tt.clear()
+    st.clear_heuristics()
+
+    let buf: Vec<TrainSample> = Vec.with_capacity(96)
+    let wdl_white: u8 = 1 // draw default
+    let win_streak: u32 = 0
+    let win_side: u8 = 0
+    let draw_streak: u32 = 0
+    let lim = regicide.core.search.SearchLimits { max_depth: 16, max_nodes: cfg.nodes_per_move }
+
+    let ply: u64 = 0
+    while ply < 320 {
+        let gs = regicide.core.movegen.game_status(b, t)
+        if gs != regicide.core.board.GameStatus.Ongoing {
+            match gs {
+                regicide.core.board.GameStatus.Checkmate { winner } => {
+                    wdl_white = if winner == regicide.core.types.WHITE { 2 } else { 0 }
+                },
+                _ => {
+                    wdl_white = 1
+                },
+            }
+            break
+        }
+
+        let res = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
+            regicide.core.search.search(mut b, t, mut tt, lim, [], stop_flag, mut st)
+        }
+        let mv = res.best_move
+        if mv == regicide.core.types.MOVE_NONE {
+            break
+        }
+        let sc_stm = res.score
+        let sc_white = if b.side == regicide.core.types.WHITE { sc_stm } else { -sc_stm }
+        let abs_sc = if sc_white < 0 { -sc_white } else { sc_white }
+
+        // Adjudicate clear decisive wins (4 consecutive plies >= 1200 cp) or dead draws (10 plies <= 12 cp after ply 50)
+        if abs_sc >= 1200 {
+            let cur_w = if sc_white > 0 { 2u8 } else { 0u8 }
+            if win_streak > 0 && win_side == cur_w {
+                win_streak += 1
+            } else {
+                win_side = cur_w
+                win_streak = 1
+            }
+            if win_streak >= 4 {
+                wdl_white = win_side
+                break
+            }
+            draw_streak = 0
+        } else {
+            win_streak = 0
+            if ply >= 50 && abs_sc <= 12 && b.occ[2].popcount() <= 14 {
+                draw_streak += 1
+                if draw_streak >= 10 {
+                    wdl_white = 1
+                    break
+                }
+            } else {
+                draw_streak = 0
+            }
+        }
+
+        // Filter: keep quiet, non-check, non-mate positions past initial ply 2
+        let is_tactical = regicide.core.types.move_is_capture(mv) || regicide.core.types.move_is_promo(mv)
+        if ply >= 2 && !is_tactical && !b.in_check(t) && abs_sc < 3000 {
+            let clamped = if sc_white > 10000 { 10000i16 } else if sc_white < -10000 { -10000i16 } else { sc_white.to_i16() }
+            buf.push(pack_board_sample(b, clamped, 1, game_id))
+        }
+
+        b.make_move(t, mv)
+        ply += 1
+    }
+
+    // Backfill final game WDL outcome onto every recorded position from this game
+    for i in 0..buf.len() {
+        buf[i].wdl_white = wdl_white
+    }
+    (wdl_white, buf)
+}
+
+priv struct DatagenCollector {
+    pub samples: Vec<TrainSample>
+    pub white_wins: u64
+    pub draws: u64
+    pub black_wins: u64
+}
+
+/// Generate deduplicated self-play training samples in parallel across `cfg.threads` Apple M4 cores.
+pub fn run_datagen(
+    cfg: DatagenConfig,
+    openings: [str],
+    net_opt: Option<regicide.core.nnue.NnueNetwork>,
+    out_path: str
+) -> DatagenSummary needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let tables = regicide.core.board.Tables.new()
+    let n_threads = if cfg.threads < 1 { 1 } else if cfg.threads > 8 { 8 } else { cfg.threads }
+    let n_workers = if n_threads < cfg.num_games { n_threads } else if cfg.num_games > 0 { cfg.num_games } else { 1 }
+
+    let next_game = std.sync.Atomic.new(0u64)
+    let mtx = std.sync.Mutex.new(DatagenCollector {
+        samples: Vec.with_capacity(cfg.num_games * 40),
+        white_wins: 0,
+        draws: 0,
+        black_wins: 0,
+    })
+
+    let _ = std.tasks.for_n_bounded(n_workers, n_workers, |wid| {
+        let tt = regicide.core.tt.TranspositionTable.new_mb(cfg.hash_mb)
+        let st = regicide.core.search.SearchState.new()
+        let local_net = clone_net_opt(net_opt)
+        if local_net is .Some(n) {
+            st.set_nnue(move n)
+        }
+        let stop_flag = std.sync.Atomic.new(false)
+        let local_buf: Vec<TrainSample> = Vec.with_capacity(4096)
+        let lw: u64 = 0
+        let ld: u64 = 0
+        let lb: u64 = 0
+
+        loop {
+            let gid = next_game.fetch_add(1, std.sync.Ordering.Relaxed)
+            if gid >= cfg.num_games {
+                break
+            }
+            let rng = cfg.seed ^ (gid + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ wid.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            let (wdl, g_samples) = play_selfplay_game(tables, mut tt, mut st, stop_flag, openings, gid.to_u32(), cfg, mut rng)
+            if wdl == 2 { lw += 1 } else if wdl == 1 { ld += 1 } else { lb += 1 }
+            for i in 0..g_samples.len() {
+                local_buf.push(g_samples[i])
+            }
+        }
+
+        mtx.with { mut col =>
+            col.white_wins += lw
+            col.draws += ld
+            col.black_wins += lb
+            for i in 0..local_buf.len() {
+                col.samples.push(local_buf[i])
+            }
+        }
+        0u64
+    })
+
+    let col = std.sync.Mutex.into_inner(move mtx)
+    let raw_count = col.samples.len()
+    let unique = deduplicate_samples(col.samples)
+    save_rdata_file(out_path, unique, cfg.seed)?
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+
+    DatagenSummary {
+        games_played: cfg.num_games,
+        raw_positions: raw_count,
+        unique_positions: unique.len(),
+        white_wins: col.white_wins,
+        draws: col.draws,
+        black_wins: col.black_wins,
+        elapsed_ms,
+    }
+}
+
+// ============================================================================
+// 2. Multi-Threaded f32x4 FMA AdamW Sparse NNUE Trainer
+// ============================================================================
+
+/// Training hyperparameters.
+@derive(Copy)
+pub struct TrainConfig {
+    pub epochs: u64 = 20
+    pub batch_size: u64 = 4096
+    pub lr_start: f32 = 0.0015
+    pub lr_end: f32 = 0.0001
+    pub wdl_lambda: f32 = 0.5
+    pub weight_decay: f32 = 0.0001
+    pub threads: u64 = 4
+    pub seed: u64 = 42
+}
+
+/// Result summary from training and quantization validation.
+@derive(Copy)
+pub struct TrainReport {
+    pub train_samples: u64
+    pub val_samples: u64
+    pub init_val_loss: f64
+    pub best_val_loss: f64
+    pub final_train_loss: f64
+    pub quant_mae_cp: f64
+    pub checksum: u64
+    pub elapsed_ms: u64
+}
+
+/// Floating-point mirror of `RNUE0001` weights with virtual feature factorization
+/// (`eff_ft[bucket, rel] = ft_shared[rel] + ft_w[bucket, rel]`, merged losslessly on export)
+/// plus AdamW first/second moments.
+pub struct FloatNnue {
+    pub ft_shared: Vec<f32> // [768 * 256] king-bucket-invariant base piece-square embeddings
+    pub ft_w: Vec<f32>      // [6144 * 256] king-bucket-specific residual deltas
+    pub ft_b: Vec<f32>      // [256]
+    pub out_w: Vec<f32>     // [8 * 512]
+    pub out_b: Vec<f32>     // [8]
+    // AdamW moments
+    pub ft_sm: Vec<f32>
+    pub ft_sv: Vec<f32>
+    pub ft_wm: Vec<f32>
+    pub ft_wv: Vec<f32>
+    pub ft_bm: Vec<f32>
+    pub ft_bv: Vec<f32>
+    pub out_wm: Vec<f32>
+    pub out_wv: Vec<f32>
+    pub out_bm: Vec<f32>
+    pub out_bv: Vec<f32>
+    pub step: u64
+}
+
+priv fn rand_uniform_signed(mut rng: u64) -> f32 {
+    let r = splitmix64(mut rng) & 0xFFFF
+    (r.to_f32() / 32768.0) - 1.0
+}
+
+pub fn FloatNnue.new_seeded(seed: u64) -> FloatNnue {
+    let rng = seed ^ 0x5245_4749_4E4E_5545
+    let l1 = regicide.core.nnue.L1_SIZE
+    let sh_n = regicide.core.nnue.FEATURES_PER_BUCKET * l1
+    let ft_n = regicide.core.nnue.RNUE_FT_W_COUNT
+    let out_n = regicide.core.nnue.RNUE_OUT_W_COUNT
+    let ob_n = regicide.core.nnue.NUM_OUT_BUCKETS
+
+    let ft_shared: Vec<f32> = Vec.with_capacity(sh_n)
+    let ft_sm: Vec<f32> = Vec.with_capacity(sh_n)
+    let ft_sv: Vec<f32> = Vec.with_capacity(sh_n)
+    for _ in 0..sh_n {
+        ft_shared.push(rand_uniform_signed(mut rng) * 0.04)
+        ft_sm.push(0.0)
+        ft_sv.push(0.0)
+    }
+
+    // King-bucket residual deltas start at zero and only move off zero when backed by data
+    let ft_w: Vec<f32> = Vec.with_capacity(ft_n)
+    let ft_wm: Vec<f32> = Vec.with_capacity(ft_n)
+    let ft_wv: Vec<f32> = Vec.with_capacity(ft_n)
+    for _ in 0..ft_n {
+        ft_w.push(0.0)
+        ft_wm.push(0.0)
+        ft_wv.push(0.0)
+    }
+
+    let ft_b: Vec<f32> = Vec.with_capacity(l1)
+    let ft_bm: Vec<f32> = Vec.with_capacity(l1)
+    let ft_bv: Vec<f32> = Vec.with_capacity(l1)
+    for _ in 0..l1 {
+        ft_b.push(0.05)
+        ft_bm.push(0.0)
+        ft_bv.push(0.0)
+    }
+
+    let out_w: Vec<f32> = Vec.with_capacity(out_n)
+    let out_wm: Vec<f32> = Vec.with_capacity(out_n)
+    let out_wv: Vec<f32> = Vec.with_capacity(out_n)
+    for _ in 0..out_n {
+        out_w.push(rand_uniform_signed(mut rng) * 0.08)
+        out_wm.push(0.0)
+        out_wv.push(0.0)
+    }
+
+    let out_b: Vec<f32> = Vec.with_capacity(ob_n)
+    let out_bm: Vec<f32> = Vec.with_capacity(ob_n)
+    let out_bv: Vec<f32> = Vec.with_capacity(ob_n)
+    for _ in 0..ob_n {
+        out_b.push(0.0)
+        out_bm.push(0.0)
+        out_bv.push(0.0)
+    }
+
+    FloatNnue {
+        ft_shared, ft_w, ft_b, out_w, out_b,
+        ft_sm, ft_sv, ft_wm, ft_wv, ft_bm, ft_bv,
+        out_wm, out_wv, out_bm, out_bv,
+        step: 0,
+    }
+}
+
+/// Warm-start a `FloatNnue` from an existing quantized `.rnue` network by factoring out the bucket mean.
+pub fn FloatNnue.from_quantized(q: regicide.core.nnue.NnueNetwork) -> FloatNnue {
+    let f = FloatNnue.new_seeded(1)
+    let qa_f = regicide.core.nnue.QA.to_f32()
+    let qb_f = regicide.core.nnue.QB.to_f32()
+    let kb = regicide.core.nnue.NUM_KING_BUCKETS
+    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
+    let l1 = regicide.core.nnue.L1_SIZE
+    let inv_kb = 1.0 / kb.to_f32()
+    for rel in 0..fpb {
+        for j in 0..l1 {
+            let s_idx = rel * l1 + j
+            let sum: f32 = 0.0
+            for b in 0..kb {
+                let f_idx = (b * fpb + rel) * l1 + j
+                sum += q.ft_weights[f_idx].to_f32() / qa_f
+            }
+            let mean = sum * inv_kb
+            f.ft_shared[s_idx] = mean
+            for b in 0..kb {
+                let f_idx = (b * fpb + rel) * l1 + j
+                f.ft_w[f_idx] = q.ft_weights[f_idx].to_f32() / qa_f - mean
+            }
+        }
+    }
+    for i in 0..f.ft_b.len() { f.ft_b[i] = q.ft_biases[i].to_f32() / qa_f }
+    for i in 0..f.out_w.len() { f.out_w[i] = q.out_weights[i].to_f32() / qb_f }
+    for i in 0..f.out_b.len() { f.out_b[i] = q.out_biases[i].to_f32() / (qa_f * qb_f) }
+    f
+}
+
+/// Merge virtual factorized weights (`ft_shared + ft_w`) and quantize into `RNUE0001`.
+pub fn quantize_float_nnue(f: FloatNnue) -> regicide.core.nnue.NnueNetwork {
+    let qa_f = regicide.core.nnue.QA.to_f64()
+    let qb_f = regicide.core.nnue.QB.to_f64()
+    let kb = regicide.core.nnue.NUM_KING_BUCKETS
+    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
+    let l1 = regicide.core.nnue.L1_SIZE
+
+    let ft_weights: Vec<i16> = Vec.with_capacity(f.ft_w.len())
+    for b in 0..kb {
+        for rel in 0..fpb {
+            let s_base = rel * l1
+            let f_base = (b * fpb + rel) * l1
+            for j in 0..l1 {
+                let merged = (f.ft_shared[s_base + j] + f.ft_w[f_base + j]).to_f64()
+                let v = std.f64.round(merged * qa_f)
+                let c = std.f64.clamp(v, -32767.0, 32767.0).to_i32().to_i16()
+                ft_weights.push(c)
+            }
+        }
+    }
+    let ft_biases: Vec<i16> = Vec.with_capacity(f.ft_b.len())
+    for i in 0..f.ft_b.len() {
+        let v = std.f64.round(f.ft_b[i].to_f64() * qa_f)
+        let c = std.f64.clamp(v, -32767.0, 32767.0).to_i32().to_i16()
+        ft_biases.push(c)
+    }
+    let out_weights: Vec<i16> = Vec.with_capacity(f.out_w.len())
+    for i in 0..f.out_w.len() {
+        let v = std.f64.round(f.out_w[i].to_f64() * qb_f)
+        let c = std.f64.clamp(v, -127.0, 127.0).to_i32().to_i16()
+        out_weights.push(c)
+    }
+    let out_biases: Vec<i32> = Vec.with_capacity(f.out_b.len())
+    for i in 0..f.out_b.len() {
+        let v = std.f64.round(f.out_b[i].to_f64() * (qa_f * qb_f))
+        out_biases.push(v.to_i32())
+    }
+    regicide.core.nnue.NnueNetwork {
+        ft_weights,
+        ft_biases,
+        out_weights,
+        out_biases,
+        checksum: 0,
+    }
+}
+
+@inline(always)
+priv fn sigmoid_f32(x: f32) -> f32 {
+    let cx = if x > 15.0 { 15.0f64 } else if x < -15.0 { -15.0f64 } else { x.to_f64() }
+    (1.0 / (1.0 + std.f64.exp(-cx))).to_f32()
+}
+
+/// Evaluate one sample in floating-point (`f32x4` SIMD) returning raw score in units of `SCALE` (`raw * 400 = cp`).
+pub fn eval_float_sample(f: FloatNnue, s: TrainSample) -> f32 {
+    let w_feats: [u16; 32] = [0; 32]
+    let b_feats: [u16; 32] = [0; 32]
+    let (n_f, ob) = unpack_sample_features(s, mut w_feats, mut b_feats)
+
+    let l1 = regicide.core.nnue.L1_SIZE
+    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
+    let acc_u: [f32; 256] = [0.0; 256]
+    let acc_t: [f32; 256] = [0.0; 256]
+    for i in 0..l1 {
+        acc_u[i] = f.ft_b[i]
+        acc_t[i] = f.ft_b[i]
+    }
+    let us_is_white = s.side == regicide.core.types.WHITE
+    for fi in 0..n_f {
+        let fu_id = (if us_is_white { w_feats[fi] } else { b_feats[fi] }).to_u64()
+        let ft_id = (if us_is_white { b_feats[fi] } else { w_feats[fi] }).to_u64()
+        let fu = fu_id * l1
+        let ft = ft_id * l1
+        let su = (fu_id % fpb) * l1
+        let st_off = (ft_id % fpb) * l1
+        let wru = f.ft_w[fu..(fu + l1)]
+        let wrt = f.ft_w[ft..(ft + l1)]
+        let sru = f.ft_shared[su..(su + l1)]
+        let srt = f.ft_shared[st_off..(st_off + l1)]
+        let j: u64 = 0
+        while j < l1 {
+            let wu = std.simd.f32x4.add(std.simd.f32x4.load_slice(sru, j), std.simd.f32x4.load_slice(wru, j))
+            let wt = std.simd.f32x4.add(std.simd.f32x4.load_slice(srt, j), std.simd.f32x4.load_slice(wrt, j))
+            let au = std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_u, j), wu)
+            let at = std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_t, j), wt)
+            std.simd.f32x4.store_slice(au, mut acc_u, j)
+            std.simd.f32x4.store_slice(at, mut acc_t, j)
+            j += 4
+        }
+    }
+
+    let w_us_off = ob * l1 * 2
+    let w_th_off = w_us_off + l1
+    let wu_s = f.out_w[w_us_off..(w_us_off + l1)]
+    let wt_s = f.out_w[w_th_off..(w_th_off + l1)]
+    let vsum = std.simd.f32x4.splat(0.0)
+    let j: u64 = 0
+    while j < l1 {
+        let cu = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_u, j), 0.0, 1.0)
+        let ct = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_t, j), 0.0, 1.0)
+        let squ = std.simd.f32x4.mul(cu, cu)
+        let sqt = std.simd.f32x4.mul(ct, ct)
+        vsum = std.simd.f32x4.fma(squ, std.simd.f32x4.load_slice(wu_s, j), vsum)
+        vsum = std.simd.f32x4.fma(sqt, std.simd.f32x4.load_slice(wt_s, j), vsum)
+        j += 4
+    }
+    f.out_b[ob] + std.simd.f32x4.reduce_add(vsum)
+}
+
+/// Compute target WDL in `[0, 1]` from side-to-move perspective blending search eval and game outcome.
+@inline(always)
+priv fn sample_target_wdl(s: TrainSample, wdl_lambda: f32) -> f32 {
+    let sc_stm = if s.side == regicide.core.types.WHITE { s.score_white.to_f32() } else { -s.score_white.to_f32() }
+    let eval_wdl = sigmoid_f32(sc_stm / 400.0)
+    let g_white = s.wdl_white.to_f32() * 0.5
+    let g_stm = if s.side == regicide.core.types.WHITE { g_white } else { 1.0 - g_white }
+    (1.0 - wdl_lambda) * eval_wdl + wdl_lambda * g_stm
+}
+
+/// Sparse per-batch gradient accumulator for both shared base (`768`) and bucket residual (`6144`) features.
+priv struct BatchGrad {
+    pub ft_sg: Vec<f32>         // [768 * 256]
+    pub ft_s_touched: Vec<u8>   // [768]
+    pub s_touched_list: Vec<u16>
+    pub ft_g: Vec<f32>          // [6144 * 256]
+    pub ft_touched: Vec<u8>     // [6144]
+    pub touched_list: Vec<u16>
+    pub ft_bg: Vec<f32>         // [256]
+    pub out_wg: Vec<f32>        // [8 * 512]
+    pub out_bg: Vec<f32>        // [8]
+    pub loss_sum: f64
+}
+
+priv fn BatchGrad.new() -> BatchGrad {
+    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
+    let l1 = regicide.core.nnue.L1_SIZE
+    let sh_n = fpb * l1
+    let ft_n = regicide.core.nnue.RNUE_FT_W_COUNT
+    let nf = regicide.core.nnue.NUM_FEATURES
+    let out_n = regicide.core.nnue.RNUE_OUT_W_COUNT
+    let ob_n = regicide.core.nnue.NUM_OUT_BUCKETS
+
+    let ft_sg: Vec<f32> = Vec.with_capacity(sh_n)
+    for _ in 0..sh_n { ft_sg.push(0.0) }
+    let ft_s_touched: Vec<u8> = Vec.with_capacity(fpb)
+    for _ in 0..fpb { ft_s_touched.push(0) }
+    let ft_g: Vec<f32> = Vec.with_capacity(ft_n)
+    for _ in 0..ft_n { ft_g.push(0.0) }
+    let ft_touched: Vec<u8> = Vec.with_capacity(nf)
+    for _ in 0..nf { ft_touched.push(0) }
+    let ft_bg: Vec<f32> = Vec.with_capacity(l1)
+    for _ in 0..l1 { ft_bg.push(0.0) }
+    let out_wg: Vec<f32> = Vec.with_capacity(out_n)
+    for _ in 0..out_n { out_wg.push(0.0) }
+    let out_bg: Vec<f32> = Vec.with_capacity(ob_n)
+    for _ in 0..ob_n { out_bg.push(0.0) }
+
+    BatchGrad {
+        ft_sg,
+        ft_s_touched,
+        s_touched_list: Vec.with_capacity(768),
+        ft_g,
+        ft_touched,
+        touched_list: Vec.with_capacity(2048),
+        ft_bg,
+        out_wg,
+        out_bg,
+        loss_sum: 0.0,
+    }
+}
+
+priv fn BatchGrad.reset(mut g: BatchGrad) {
+    let l1 = regicide.core.nnue.L1_SIZE
+    for k in 0..g.s_touched_list.len() {
+        let sidx = g.s_touched_list[k].to_u64()
+        g.ft_s_touched[sidx] = 0
+        let base = sidx * l1
+        for j in 0..l1 {
+            g.ft_sg[base + j] = 0.0
+        }
+    }
+    g.s_touched_list.clear()
+    for k in 0..g.touched_list.len() {
+        let fidx = g.touched_list[k].to_u64()
+        g.ft_touched[fidx] = 0
+        let base = fidx * l1
+        for j in 0..l1 {
+            g.ft_g[base + j] = 0.0
+        }
+    }
+    g.touched_list.clear()
+    for i in 0..g.ft_bg.len() { g.ft_bg[i] = 0.0 }
+    for i in 0..g.out_wg.len() { g.out_wg[i] = 0.0 }
+    for i in 0..g.out_bg.len() { g.out_bg[i] = 0.0 }
+    g.loss_sum = 0.0
+}
+
+/// Forward + backward pass for a single sample with virtual feature factorization using `f32x4` FMA.
+@overflow(wrap)
+priv fn accum_sample_grad(f: FloatNnue, s: TrainSample, wdl_lambda: f32, mut g: BatchGrad) {
+    let w_feats: [u16; 32] = [0; 32]
+    let b_feats: [u16; 32] = [0; 32]
+    let (n_f, ob) = unpack_sample_features(s, mut w_feats, mut b_feats)
+
+    let l1 = regicide.core.nnue.L1_SIZE
+    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
+    let acc_u: [f32; 256] = [0.0; 256]
+    let acc_t: [f32; 256] = [0.0; 256]
+    let j0: u64 = 0
+    while j0 < l1 {
+        let vb = std.simd.f32x4.load_slice(f.ft_b, j0)
+        std.simd.f32x4.store_slice(vb, mut acc_u, j0)
+        std.simd.f32x4.store_slice(vb, mut acc_t, j0)
+        j0 += 4
+    }
+
+    let us_is_white = s.side == regicide.core.types.WHITE
+    for fi in 0..n_f {
+        let fu_id = (if us_is_white { w_feats[fi] } else { b_feats[fi] }).to_u64()
+        let ft_id = (if us_is_white { b_feats[fi] } else { w_feats[fi] }).to_u64()
+        let fu = fu_id * l1
+        let ft = ft_id * l1
+        let su = (fu_id % fpb) * l1
+        let st_off = (ft_id % fpb) * l1
+        let wru = f.ft_w[fu..(fu + l1)]
+        let wrt = f.ft_w[ft..(ft + l1)]
+        let sru = f.ft_shared[su..(su + l1)]
+        let srt = f.ft_shared[st_off..(st_off + l1)]
+        let j: u64 = 0
+        while j < l1 {
+            let wu = std.simd.f32x4.add(std.simd.f32x4.load_slice(sru, j), std.simd.f32x4.load_slice(wru, j))
+            let wt = std.simd.f32x4.add(std.simd.f32x4.load_slice(srt, j), std.simd.f32x4.load_slice(wrt, j))
+            let au = std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_u, j), wu)
+            let at = std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_t, j), wt)
+            std.simd.f32x4.store_slice(au, mut acc_u, j)
+            std.simd.f32x4.store_slice(at, mut acc_t, j)
+            j += 4
+        }
+    }
+
+    let w_us_off = ob * l1 * 2
+    let w_th_off = w_us_off + l1
+    let wu_s = f.out_w[w_us_off..(w_us_off + l1)]
+    let wt_s = f.out_w[w_th_off..(w_th_off + l1)]
+    let vsum = std.simd.f32x4.splat(0.0)
+    let j: u64 = 0
+    while j < l1 {
+        let cu = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_u, j), 0.0, 1.0)
+        let ct = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_t, j), 0.0, 1.0)
+        vsum = std.simd.f32x4.fma(std.simd.f32x4.mul(cu, cu), std.simd.f32x4.load_slice(wu_s, j), vsum)
+        vsum = std.simd.f32x4.fma(std.simd.f32x4.mul(ct, ct), std.simd.f32x4.load_slice(wt_s, j), vsum)
+        j += 4
+    }
+    let raw = f.out_b[ob] + std.simd.f32x4.reduce_add(vsum)
+    let pred = sigmoid_f32(raw)
+    let target = sample_target_wdl(s, wdl_lambda)
+    let diff = pred - target
+    g.loss_sum += 0.5 * diff.to_f64() * diff.to_f64()
+
+    let d_raw = diff * pred * (1.0 - pred)
+    g.out_bg[ob] += d_raw
+
+    let d_acc_u: [f32; 256] = [0.0; 256]
+    let d_acc_t: [f32; 256] = [0.0; 256]
+    let v_draw = std.simd.f32x4.splat(d_raw)
+    let v_2draw = std.simd.f32x4.splat(2.0 * d_raw)
+    let v_zero = std.simd.f32x4.splat(0.0)
+    let v_one = std.simd.f32x4.splat(1.0)
+
+    j = 0
+    while j < l1 {
+        let xu = std.simd.f32x4.load_slice(acc_u, j)
+        let xt = std.simd.f32x4.load_slice(acc_t, j)
+        let cu = std.simd.f32x4.clamp(xu, 0.0, 1.0)
+        let ct = std.simd.f32x4.clamp(xt, 0.0, 1.0)
+        let squ = std.simd.f32x4.mul(cu, cu)
+        let sqt = std.simd.f32x4.mul(ct, ct)
+
+        let gwu = std.simd.f32x4.fma(v_draw, squ, std.simd.f32x4.load_slice(g.out_wg, w_us_off + j))
+        let gwt = std.simd.f32x4.fma(v_draw, sqt, std.simd.f32x4.load_slice(g.out_wg, w_th_off + j))
+        std.simd.f32x4.store_slice(gwu, mut g.out_wg, w_us_off + j)
+        std.simd.f32x4.store_slice(gwt, mut g.out_wg, w_th_off + j)
+
+        let wu = std.simd.f32x4.load_slice(wu_s, j)
+        let wt = std.simd.f32x4.load_slice(wt_s, j)
+        let raw_du = std.simd.f32x4.mul(std.simd.f32x4.mul(v_2draw, wu), cu)
+        let raw_dt = std.simd.f32x4.mul(std.simd.f32x4.mul(v_2draw, wt), ct)
+        let du = std.simd.f32x4.select(xu < v_one, raw_du, v_zero)
+        let dt = std.simd.f32x4.select(xt < v_one, raw_dt, v_zero)
+        std.simd.f32x4.store_slice(du, mut d_acc_u, j)
+        std.simd.f32x4.store_slice(dt, mut d_acc_t, j)
+
+        let bg = std.simd.f32x4.add(std.simd.f32x4.load_slice(g.ft_bg, j), std.simd.f32x4.add(du, dt))
+        std.simd.f32x4.store_slice(bg, mut g.ft_bg, j)
+        j += 4
+    }
+
+    // Scatter gradients into BOTH bucket-specific (`ft_g`) AND king-invariant shared (`ft_sg`) rows
+    for fi in 0..n_f {
+        let fu_id = if us_is_white { w_feats[fi] } else { b_feats[fi] }
+        let ft_id = if us_is_white { b_feats[fi] } else { w_feats[fi] }
+        let fu_u64 = fu_id.to_u64()
+        let ft_u64 = ft_id.to_u64()
+        let su_u64 = fu_u64 % fpb
+        let st_u64 = ft_u64 % fpb
+
+        if g.ft_touched[fu_u64] == 0 { g.ft_touched[fu_u64] = 1; g.touched_list.push(fu_id) }
+        if g.ft_touched[ft_u64] == 0 { g.ft_touched[ft_u64] = 1; g.touched_list.push(ft_id) }
+        if g.ft_s_touched[su_u64] == 0 { g.ft_s_touched[su_u64] = 1; g.s_touched_list.push(su_u64.to_u16()) }
+        if g.ft_s_touched[st_u64] == 0 { g.ft_s_touched[st_u64] = 1; g.s_touched_list.push(st_u64.to_u16()) }
+
+        let fu_off = fu_u64 * l1
+        let ft_off = ft_u64 * l1
+        let su_off = su_u64 * l1
+        let st_off = st_u64 * l1
+        let k: u64 = 0
+        while k < l1 {
+            let vdu = std.simd.f32x4.load_slice(d_acc_u, k)
+            let vdt = std.simd.f32x4.load_slice(d_acc_t, k)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(g.ft_g, fu_off + k), vdu), mut g.ft_g, fu_off + k)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(g.ft_g, ft_off + k), vdt), mut g.ft_g, ft_off + k)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(g.ft_sg, su_off + k), vdu), mut g.ft_sg, su_off + k)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(g.ft_sg, st_off + k), vdt), mut g.ft_sg, st_off + k)
+            k += 4
+        }
+    }
+}
+
+/// Apply one AdamW optimizer step over shared base features, bucket residuals (stronger decay), and dense layers.
+priv fn adamw_step(mut f: FloatNnue, g: BatchGrad, batch_count: u64, lr: f32, wd: f32) {
+    if batch_count == 0 {
+        return
+    }
+    f.step += 1
+    let inv_b = 1.0 / batch_count.to_f32()
+    let b1: f32 = 0.9
+    let b2: f32 = 0.999
+    let eps: f32 = 1e-8
+    let step_f = f.step.to_f64()
+    let bc1 = (1.0 - std.f64.pow(0.9, step_f)).to_f32()
+    let bc2 = (1.0 - std.f64.pow(0.999, step_f)).to_f32()
+    let lr_eff = lr * std.f64.sqrt(bc2.to_f64()).to_f32() / bc1
+    let l1 = regicide.core.nnue.L1_SIZE
+
+    let v_inv_b = std.simd.f32x4.splat(inv_b)
+    let v_b1 = std.simd.f32x4.splat(b1)
+    let v_1mb1 = std.simd.f32x4.splat(1.0 - b1)
+    let v_b2 = std.simd.f32x4.splat(b2)
+    let v_1mb2 = std.simd.f32x4.splat(1.0 - b2)
+    let v_eps = std.simd.f32x4.splat(1e-7)
+    // Damped epsilon & lower LR on sparse king-bucket deltas prevents Adam from memorizing rare features
+    let v_eps_bk = std.simd.f32x4.splat(1e-5)
+    let v_lr = std.simd.f32x4.splat(lr_eff)
+    let v_lr_bk = std.simd.f32x4.splat(lr_eff * 0.25)
+    let v_wd_sh = std.simd.f32x4.splat(1.0 - lr * wd)
+    let v_wd_bk = std.simd.f32x4.splat(1.0 - lr * wd * 8.0)
+
+    // 1. King-invariant shared base features (768)
+    for si in 0..g.s_touched_list.len() {
+        let base = g.s_touched_list[si].to_u64() * l1
+        let j: u64 = 0
+        while j < l1 {
+            let idx = base + j
+            let gv = std.simd.f32x4.mul(std.simd.f32x4.load_slice(g.ft_sg, idx), v_inv_b)
+            let m = std.simd.f32x4.fma(v_1mb1, gv, std.simd.f32x4.mul(v_b1, std.simd.f32x4.load_slice(f.ft_sm, idx)))
+            let v = std.simd.f32x4.fma(v_1mb2, std.simd.f32x4.mul(gv, gv), std.simd.f32x4.mul(v_b2, std.simd.f32x4.load_slice(f.ft_sv, idx)))
+            std.simd.f32x4.store_slice(m, mut f.ft_sm, idx)
+            std.simd.f32x4.store_slice(v, mut f.ft_sv, idx)
+            let w_dec = std.simd.f32x4.mul(std.simd.f32x4.load_slice(f.ft_shared, idx), v_wd_sh)
+            let step_v = std.simd.f32x4.div(std.simd.f32x4.mul(v_lr, m), std.simd.f32x4.add(std.simd.f32x4.sqrt(v), v_eps))
+            let wn = std.simd.f32x4.clamp(std.simd.f32x4.sub(w_dec, step_v), -1.98, 1.98)
+            std.simd.f32x4.store_slice(wn, mut f.ft_shared, idx)
+            j += 4
+        }
+    }
+
+    // 2. King-bucket residual deltas (6144, damped Adam step + strong decay prevents memorizing rare buckets)
+    for ti in 0..g.touched_list.len() {
+        let base = g.touched_list[ti].to_u64() * l1
+        let j: u64 = 0
+        while j < l1 {
+            let idx = base + j
+            let gv = std.simd.f32x4.mul(std.simd.f32x4.load_slice(g.ft_g, idx), v_inv_b)
+            let m = std.simd.f32x4.fma(v_1mb1, gv, std.simd.f32x4.mul(v_b1, std.simd.f32x4.load_slice(f.ft_wm, idx)))
+            let v = std.simd.f32x4.fma(v_1mb2, std.simd.f32x4.mul(gv, gv), std.simd.f32x4.mul(v_b2, std.simd.f32x4.load_slice(f.ft_wv, idx)))
+            std.simd.f32x4.store_slice(m, mut f.ft_wm, idx)
+            std.simd.f32x4.store_slice(v, mut f.ft_wv, idx)
+            let w_dec = std.simd.f32x4.mul(std.simd.f32x4.load_slice(f.ft_w, idx), v_wd_bk)
+            let step_v = std.simd.f32x4.div(std.simd.f32x4.mul(v_lr_bk, m), std.simd.f32x4.add(std.simd.f32x4.sqrt(v), v_eps_bk))
+            let wn = std.simd.f32x4.clamp(std.simd.f32x4.sub(w_dec, step_v), -0.90, 0.90)
+            std.simd.f32x4.store_slice(wn, mut f.ft_w, idx)
+            j += 4
+        }
+    }
+
+    // Feature biases
+    for i in 0..f.ft_b.len() {
+        let gv = g.ft_bg[i] * inv_b
+        let m = b1 * f.ft_bm[i] + (1.0 - b1) * gv
+        let v = b2 * f.ft_bv[i] + (1.0 - b2) * gv * gv
+        f.ft_bm[i] = m
+        f.ft_bv[i] = v
+        let wn = f.ft_b[i] - (lr_eff * m) / (std.f64.sqrt(v.to_f64()).to_f32() + eps)
+        f.ft_b[i] = if wn > 1.98 { 1.98 } else if wn < -1.98 { -1.98 } else { wn }
+    }
+
+    // Output weights (strictly clamped to [-1.98, 1.98] for lossless i16 quantization in [-127, 127])
+    for i in 0..f.out_w.len() {
+        let gv = g.out_wg[i] * inv_b
+        let m = b1 * f.out_wm[i] + (1.0 - b1) * gv
+        let v = b2 * f.out_wv[i] + (1.0 - b2) * gv * gv
+        f.out_wm[i] = m
+        f.out_wv[i] = v
+        let w_dec = f.out_w[i] * (1.0 - lr * wd)
+        let wn = w_dec - (lr_eff * m) / (std.f64.sqrt(v.to_f64()).to_f32() + eps)
+        f.out_w[i] = if wn > 1.98 { 1.98 } else if wn < -1.98 { -1.98 } else { wn }
+    }
+
+    // Output biases
+    for i in 0..f.out_b.len() {
+        let gv = g.out_bg[i] * inv_b
+        let m = b1 * f.out_bm[i] + (1.0 - b1) * gv
+        let v = b2 * f.out_bv[i] + (1.0 - b2) * gv * gv
+        f.out_bm[i] = m
+        f.out_bv[i] = v
+        f.out_b[i] -= (lr_eff * m) / (std.f64.sqrt(v.to_f64()).to_f32() + eps)
+    }
+}
+
+/// Evaluate mean WDL sigmoid MSE loss over a dataset slice.
+pub fn eval_dataset_loss(f: FloatNnue, samples: [TrainSample], wdl_lambda: f32) -> f64 {
+    if samples.len() == 0 {
+        return 0.0
+    }
+    let total: f64 = 0.0
+    for i in 0..samples.len() {
+        let raw = eval_float_sample(f, samples[i])
+        let pred = sigmoid_f32(raw)
+        let target = sample_target_wdl(samples[i], wdl_lambda)
+        let diff = (pred - target).to_f64()
+        total += 0.5 * diff * diff
+    }
+    total / samples.len().to_f64()
+}
+
+/// Measure quantization MAE (centipawns) between floating-point `FloatNnue` and quantized integer `RNUE0001`.
+pub fn measure_quant_mae_cp(f: FloatNnue, q: regicide.core.nnue.NnueNetwork, samples: [TrainSample]) -> f64 {
+    let n = if samples.len() > 512 { 512 } else { samples.len() }
+    if n == 0 {
+        return 0.0
+    }
+    let l1 = regicide.core.nnue.L1_SIZE
+    let err_sum: f64 = 0.0
+    for i in 0..n {
+        let s = samples[i]
+        let f_cp = eval_float_sample(f, s).to_f64() * regicide.core.nnue.SCALE.to_f64()
+
+        // Evaluate quantized network directly on packed features
+        let w_feats: [u16; 32] = [0; 32]
+        let b_feats: [u16; 32] = [0; 32]
+        let (nf, ob) = unpack_sample_features(s, mut w_feats, mut b_feats)
+        let w_acc: [i16; 256] = [0; 256]
+        let b_acc: [i16; 256] = [0; 256]
+        for k in 0..l1 {
+            w_acc[k] = q.ft_biases[k]
+            b_acc[k] = q.ft_biases[k]
+        }
+        for fi in 0..nf {
+            let fw = w_feats[fi].to_u64() * l1
+            let fb = b_feats[fi].to_u64() * l1
+            for k in 0..l1 {
+                w_acc[k] = w_acc[k].wrapping_add(q.ft_weights[fw + k])
+                b_acc[k] = b_acc[k].wrapping_add(q.ft_weights[fb + k])
+            }
+        }
+        let us_is_white = s.side == regicide.core.types.WHITE
+        let w_base = ob * l1 * 2
+        let sum: i64 = 0
+        for k in 0..l1 {
+            let ru = if us_is_white { w_acc[k] } else { b_acc[k] }
+            let rt = if us_is_white { b_acc[k] } else { w_acc[k] }
+            let vu: i64 = if ru < 0 { 0 } else if ru > 255 { 255 } else { ru.to_i64() }
+            let vt: i64 = if rt < 0 { 0 } else if rt > 255 { 255 } else { rt.to_i64() }
+            sum += (vu * vu) * q.out_weights[w_base + k].to_i64()
+            sum += (vt * vt) * q.out_weights[w_base + l1 + k].to_i64()
+        }
+        let q_cp = (((sum / regicide.core.nnue.QA.to_i64() + q.out_biases[ob].to_i64()) * regicide.core.nnue.SCALE.to_i64())
+            / (regicide.core.nnue.QA.to_i64() * regicide.core.nnue.QB.to_i64())).to_f64()
+        let d = f_cp - q_cp
+        err_sum += if d < 0.0 { -d } else { d }
+    }
+    err_sum / n.to_f64()
+}
+
+/// Train a `FloatNnue` on `all_samples` using strict game-ID train/val split, multi-threaded mini-batches,
+/// cosine LR schedule, best-validation checkpointing, and quantization audit.
+pub fn train_nnue(
+    all_samples: [TrainSample],
+    cfg: TrainConfig,
+    init_net: Option<regicide.core.nnue.NnueNetwork>
+) -> (regicide.core.nnue.NnueNetwork, TrainReport) needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+
+    // Strict game-level split: game_id % 20 == 0 -> held-out validation (~5%), rest -> train (~95%)
+    let train_set: Vec<TrainSample> = Vec.with_capacity(all_samples.len())
+    let val_set: Vec<TrainSample> = Vec.with_capacity(all_samples.len() / 16 + 16)
+    for i in 0..all_samples.len() {
+        let s = all_samples[i]
+        if (s.game_id % 20) == 0 && all_samples.len() >= 100 {
+            val_set.push(s)
+        } else {
+            train_set.push(s)
+        }
+    }
+    if val_set.len() == 0 && train_set.len() > 0 {
+        for i in 0..train_set.len() {
+            val_set.push(train_set[i])
+        }
+    }
+
+    let f = if init_net is .Some(q) {
+        FloatNnue.from_quantized(q)
+    } else {
+        FloatNnue.new_seeded(cfg.seed)
+    }
+
+    let init_val_loss = eval_dataset_loss(f, val_set, cfg.wdl_lambda)
+    let best_val_loss = init_val_loss
+    let best_q = quantize_float_nnue(f)
+    let best_quant_mae_cp = measure_quant_mae_cp(f, best_q, val_set)
+    let final_train_loss: f64 = init_val_loss
+
+    let n_train = train_set.len()
+    let order: Vec<u64> = Vec.with_capacity(n_train)
+    for i in 0..n_train { order.push(i) }
+    let rng = cfg.seed ^ 0xA5A5_5A5A_1234_5678
+    let bsize = if cfg.batch_size < 1 { 1 } else { cfg.batch_size }
+    let n_threads = if cfg.threads < 1 { 1 } else if cfg.threads > 8 { 8 } else { cfg.threads }
+
+    let master_grad = BatchGrad.new()
+    let l1 = regicide.core.nnue.L1_SIZE
+
+    for epoch in 0..cfg.epochs {
+        // Fisher-Yates shuffle of training indices per epoch
+        if n_train > 1 {
+            let idx = n_train - 1
+            while idx > 0 {
+                let j = splitmix64(mut rng) % (idx + 1)
+                let tmp = order[idx]
+                order[idx] = order[j]
+                order[j] = tmp
+                idx -= 1
+            }
+        }
+
+        // Cosine annealing learning rate
+        let progress = if cfg.epochs > 1 { epoch.to_f64() / (cfg.epochs - 1).to_f64() } else { 1.0 }
+        let cos_w = 0.5 * (1.0 + std.f64.cos(3.141592653589793 * progress))
+        let lr = (cfg.lr_end.to_f64() + (cfg.lr_start.to_f64() - cfg.lr_end.to_f64()) * cos_w).to_f32()
+
+        let epoch_loss_sum: f64 = 0.0
+        let pos: u64 = 0
+        while pos < n_train {
+            let end = if pos + bsize < n_train { pos + bsize } else { n_train }
+            let count = end - pos
+
+            master_grad.reset()
+            if n_threads <= 1 || count < 128 {
+                for k in pos..end {
+                    accum_sample_grad(f, train_set[order[k]], cfg.wdl_lambda, mut master_grad)
+                }
+            } else {
+                // Parallel mini-batch gradient accumulation across Apple M4 cores
+                let workers = if n_threads < count / 32 { n_threads } else { count / 32 }
+                let chunk = (count + workers - 1) / workers
+                let mtx = std.sync.Mutex.new(master_grad)
+                let _ = std.tasks.for_n_bounded(workers, workers, |wid| {
+                    let s0 = pos + wid * chunk
+                    let s1 = if s0 + chunk < end { s0 + chunk } else { end }
+                    if s0 < s1 {
+                        let lg = BatchGrad.new()
+                        for k in s0..s1 {
+                            accum_sample_grad(f, train_set[order[k]], cfg.wdl_lambda, mut lg)
+                        }
+                        mtx.with { mut mg =>
+                            mg.loss_sum += lg.loss_sum
+                            for si in 0..lg.s_touched_list.len() {
+                                let sid = lg.s_touched_list[si]
+                                let su = sid.to_u64()
+                                if mg.ft_s_touched[su] == 0 {
+                                    mg.ft_s_touched[su] = 1
+                                    mg.s_touched_list.push(sid)
+                                }
+                                let off = su * l1
+                                let j: u64 = 0
+                                while j < l1 {
+                                    let v = std.simd.f32x4.add(std.simd.f32x4.load_slice(mg.ft_sg, off + j), std.simd.f32x4.load_slice(lg.ft_sg, off + j))
+                                    std.simd.f32x4.store_slice(v, mut mg.ft_sg, off + j)
+                                    j += 4
+                                }
+                            }
+                            for ti in 0..lg.touched_list.len() {
+                                let fid = lg.touched_list[ti]
+                                let fu = fid.to_u64()
+                                if mg.ft_touched[fu] == 0 {
+                                    mg.ft_touched[fu] = 1
+                                    mg.touched_list.push(fid)
+                                }
+                                let off = fu * l1
+                                let j: u64 = 0
+                                while j < l1 {
+                                    let v = std.simd.f32x4.add(std.simd.f32x4.load_slice(mg.ft_g, off + j), std.simd.f32x4.load_slice(lg.ft_g, off + j))
+                                    std.simd.f32x4.store_slice(v, mut mg.ft_g, off + j)
+                                    j += 4
+                                }
+                            }
+                            for i in 0..mg.ft_bg.len() { mg.ft_bg[i] += lg.ft_bg[i] }
+                            for i in 0..mg.out_wg.len() { mg.out_wg[i] += lg.out_wg[i] }
+                            for i in 0..mg.out_bg.len() { mg.out_bg[i] += lg.out_bg[i] }
+                        }
+                    }
+                    0u64
+                })
+                master_grad = std.sync.Mutex.into_inner(move mtx)
+            }
+
+            epoch_loss_sum += master_grad.loss_sum
+            adamw_step(mut f, master_grad, count, lr, cfg.weight_decay)
+            pos = end
+        }
+
+        final_train_loss = if n_train > 0 { epoch_loss_sum / n_train.to_f64() } else { 0.0 }
+        let vloss = eval_dataset_loss(f, val_set, cfg.wdl_lambda)
+        if vloss <= best_val_loss {
+            best_val_loss = vloss
+            best_q = quantize_float_nnue(f)
+            best_quant_mae_cp = measure_quant_mae_cp(f, best_q, val_set)
+        }
+    }
+
+    let quant_mae_cp = best_quant_mae_cp
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+    let csum = try {
+        let bytes = regicide.core.nnue.serialize_rnue(best_q)?
+        regicide.core.nnue.fnv1a_64(bytes, regicide.core.nnue.RNUE_HEADER_BYTES, bytes.len())
+    } catch {
+        regicide.core.nnue.NnueError.Io
+        | regicide.core.nnue.NnueError.BadMagic
+        | regicide.core.nnue.NnueError.UnsupportedVersion
+        | regicide.core.nnue.NnueError.BadDimensions
+        | regicide.core.nnue.NnueError.BadQuantization
+        | regicide.core.nnue.NnueError.Truncated
+        | regicide.core.nnue.NnueError.ChecksumMismatch
+        | regicide.core.nnue.NnueError.WeightOutOfRange => 0u64,
+    }
+    best_q.checksum = csum
+
+    let rep = TrainReport {
+        train_samples: train_set.len(),
+        val_samples: val_set.len(),
+        init_val_loss,
+        best_val_loss,
+        final_train_loss,
+        quant_mae_cp,
+        checksum: csum,
+        elapsed_ms,
+    }
+    (best_q, rep)
+}

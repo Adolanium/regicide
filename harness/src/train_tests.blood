@@ -1,0 +1,85 @@
+namespace harness.train
+
+test "rdata binary round trip deduplication and tiny 32-position overfit test with quantization audit" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let t = regicide.core.board.Tables.new()
+        let fens: [str; 8] = [
+            regicide.core.types.STARTPOS_FEN,
+            regicide.core.types.KIWIPETE_FEN,
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+            "2r2rk1/pp2bppp/2n1pn2/q2p4/3P4/P1N1PN2/1P2BPPP/R1BQ1RK1 b - - 2 11",
+            "6k1/5p1p/3p2p1/p2P4/1p2P3/1P3N2/P4PPP/6K1 w - - 0 32",
+            "4k3/6p1/8/3b4/8/2B5/5PP1/4K3 w - - 0 40"
+        ]
+
+        // Build 32 distinct positions from 8 roots x 4 legal moves with classical eval targets
+        let samples: Vec<TrainSample> = Vec.with_capacity(40)
+        let list = regicide.core.types.MoveList.new()
+        for r in 0..8 {
+            let b = regicide.core.board.Board.from_fen(fens[r], t)?
+            regicide.core.movegen.gen_legal(b, t, mut list)
+            let take = if list.count < 4 { list.count } else { 4 }
+            for m in 0..take {
+                b.make_move(t, list.moves[m])
+                let sc_stm = regicide.core.eval.eval_classical(b, t)
+                let sc_w = if b.side == regicide.core.types.WHITE { sc_stm } else { -sc_stm }
+                let wdl_w: u8 = if sc_w > 120 { 2 } else if sc_w < -120 { 0 } else { 1 }
+                samples.push(pack_board_sample(b, sc_w.to_i16(), wdl_w, (r * 4 + m + 1).to_u32()))
+                b.unmake_move()
+            }
+        }
+        // Add an intentional duplicate to verify deduplication
+        samples.push(samples[0])
+        let unique = deduplicate_samples(samples)
+        assert unique.len() == samples.len() - 1
+
+        // Binary .rdata save/load round-trip in temp dir
+        let tmp = std.r#test.TempDir.with_prefix("regicide_train_")?
+        let rpath = std.path.join(tmp.path(), "tiny.rdata")
+        let npath = std.path.join(tmp.path(), "tiny.rnue")
+        let ok_io = try {
+            save_rdata_file(rpath, unique, 99)?
+            let loaded = load_rdata_file(rpath)?
+            loaded.len() == unique.len() && loaded[0].hash == unique[0].hash && loaded[0].score_white == unique[0].score_white
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+
+        // Tiny overfit test: 32 positions, 45 epochs -> loss must drop dramatically (>90%) & quant MAE < 5 cp
+        let cfg = TrainConfig {
+            epochs: 45,
+            batch_size: 16,
+            lr_start: 0.006,
+            lr_end: 0.001,
+            wdl_lambda: 0.25,
+            weight_decay: 0.001,
+            threads: 1,
+            seed: 7,
+        }
+        let (qnet, rep) = train_nnue(unique, cfg, .None)
+
+        let ok_rnue = try {
+            regicide.core.nnue.save_rnue_file(npath, qnet)?
+            let re = regicide.core.nnue.load_rnue_file(npath)?
+            re.checksum == qnet.checksum && re.checksum != 0
+        } catch {
+            regicide.core.nnue.NnueError.Io
+            | regicide.core.nnue.NnueError.BadMagic
+            | regicide.core.nnue.NnueError.UnsupportedVersion
+            | regicide.core.nnue.NnueError.BadDimensions
+            | regicide.core.nnue.NnueError.BadQuantization
+            | regicide.core.nnue.NnueError.Truncated
+            | regicide.core.nnue.NnueError.ChecksumMismatch
+            | regicide.core.nnue.NnueError.WeightOutOfRange => false,
+        }
+
+        let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false }
+
+        assert ok_io
+        assert ok_rnue
+        assert rep.best_val_loss < rep.init_val_loss * 0.1
+        assert rep.quant_mae_cp < 5.0
+    } }
+}
