@@ -648,7 +648,29 @@ pub struct BatchSummary {
     pub incidents: u64
 }
 
-/// Run a resumable paired color-reversed match batch (never duplicating completed games).
+priv struct GameJob {
+    pub pair_idx: u64
+    pub game_in_pair: u64
+    pub a_is_white: bool
+    pub fen: str
+}
+
+priv struct ConcurrentAcc {
+    pub counts: harness.stats.PentaCounts
+    pub has_g0: Vec<bool>
+    pub has_g1: Vec<bool>
+    pub out_g0: Vec<harness.stats.GameOutcome>
+    pub out_g1: Vec<harness.stats.GameOutcome>
+    pub pair_counted: Vec<bool>
+    pub newly_played: u64
+    pub tl_a: u64
+    pub tl_b: u64
+    pub incidents: u64
+    pub last_sprt: Option<harness.stats.SprtResult>
+    pub io_err: Option<std.sys.IoError>
+}
+
+/// Run a resumable paired color-reversed match batch sequentially (`concurrency == 1`).
 pub fn run_match_batch(
     spec_a: EngineSpec,
     spec_b: EngineSpec,
@@ -660,7 +682,27 @@ pub fn run_match_batch(
     use_sprt: bool,
     elo0: f64,
     elo1: f64
-) -> BatchSummary needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+) -> BatchSummary needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    run_match_batch_concurrent(spec_a, spec_b, openings, pairs_target, tc, seed, out_dir, use_sprt, elo0, elo1, 1)?
+}
+
+/// Run a resumable paired color-reversed match batch with `concurrency` parallel games (`1..8`).
+/// Confirmation runs MUST pass `concurrency == 1`.
+pub fn run_match_batch_concurrent(
+    spec_a: EngineSpec,
+    spec_b: EngineSpec,
+    openings: [str],
+    pairs_target: u64,
+    tc: TimeControl,
+    seed: u64,
+    out_dir: str,
+    use_sprt: bool,
+    elo0: f64,
+    elo1: f64,
+    concurrency_in: u64
+) -> BatchSummary needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let concurrency = if concurrency_in < 1 { 1 } else if concurrency_in > 8 { 8 } else { concurrency_in }
+
     std.sys.Fs.make_dir_all(out_dir)?
     let tsv_path = std.path.join(out_dir, "results.tsv")
     let pgn_path = std.path.join(out_dir, "games.pgn")
@@ -683,70 +725,212 @@ pub fn run_match_batch(
     let incidents: u64 = 0
     let last_sprt: Option<harness.stats.SprtResult> = .None
 
-    for pair_idx in 0..pairs_target {
-        let fen = if order.len() > 0 {
-            openings[order[pair_idx % order.len()]]
-        } else {
-            regicide.core.types.STARTPOS_FEN
-        }
-        // Alternate which color Engine A plays first across pairs
-        let g0_a_white = (pair_idx & 1) == 0
+    if concurrency <= 1 {
+        for pair_idx in 0..pairs_target {
+            let fen = if order.len() > 0 {
+                openings[order[pair_idx % order.len()]]
+            } else {
+                regicide.core.types.STARTPOS_FEN
+            }
+            let g0_a_white = (pair_idx & 1) == 0
 
-        let o0 = if find_saved_outcome(saved, pair_idx, 0) is .Some(prev0) {
-            prev0
-        } else {
-            let rec = if g0_a_white {
-                play_game(spec_a, spec_b, true, pair_idx, 0, fen, tc, tables)
+            let o0 = if find_saved_outcome(saved, pair_idx, 0) is .Some(prev0) {
+                prev0
             } else {
-                play_game(spec_b, spec_a, false, pair_idx, 0, fen, tc, tables)
+                let rec = if g0_a_white {
+                    play_game(spec_a, spec_b, true, pair_idx, 0, fen, tc, tables)
+                } else {
+                    play_game(spec_b, spec_a, false, pair_idx, 0, fen, tc, tables)
+                }
+                if g0_a_white {
+                    if rec.white_time_loss { tl_a += 1 }
+                    if rec.black_time_loss { tl_b += 1 }
+                } else {
+                    if rec.black_time_loss { tl_a += 1 }
+                    if rec.white_time_loss { tl_b += 1 }
+                }
+                if rec.term is Termination.IllegalMove | Termination.Crash | Termination.Timeout | Termination.ProtocolError {
+                    incidents += 1
+                }
+                append_text_file(tsv_path, format_tsv_row(rec))?
+                append_text_file(pgn_path, format_pgn(rec))?
+                newly_played += 1
+                rec.outcome_a
             }
-            if g0_a_white {
-                if rec.white_time_loss { tl_a += 1 }
-                if rec.black_time_loss { tl_b += 1 }
+
+            let o1 = if find_saved_outcome(saved, pair_idx, 1) is .Some(prev1) {
+                prev1
             } else {
-                if rec.black_time_loss { tl_a += 1 }
-                if rec.white_time_loss { tl_b += 1 }
+                let rec = if g0_a_white {
+                    play_game(spec_b, spec_a, false, pair_idx, 1, fen, tc, tables)
+                } else {
+                    play_game(spec_a, spec_b, true, pair_idx, 1, fen, tc, tables)
+                }
+                if g0_a_white {
+                    if rec.black_time_loss { tl_a += 1 }
+                    if rec.white_time_loss { tl_b += 1 }
+                } else {
+                    if rec.white_time_loss { tl_a += 1 }
+                    if rec.black_time_loss { tl_b += 1 }
+                }
+                if rec.term is Termination.IllegalMove | Termination.Crash | Termination.Timeout | Termination.ProtocolError {
+                    incidents += 1
+                }
+                append_text_file(tsv_path, format_tsv_row(rec))?
+                append_text_file(pgn_path, format_pgn(rec))?
+                newly_played += 1
+                rec.outcome_a
             }
-            if rec.term is Termination.IllegalMove | Termination.Crash | Termination.Timeout | Termination.ProtocolError {
-                incidents += 1
+
+            counts.add_pair(o0, o1)
+            if use_sprt {
+                let sp = harness.stats.pentanomial_sprt(counts, elo0, elo1, 0.05, 0.05)
+                let done_sprt = sp.verdict != harness.stats.SprtVerdict.Continue
+                last_sprt = .Some(sp)
+                if done_sprt {
+                    break
+                }
             }
-            append_text_file(tsv_path, format_tsv_row(rec))?
-            append_text_file(pgn_path, format_pgn(rec))?
-            newly_played += 1
-            rec.outcome_a
+        }
+    } else {
+        // Pre-populate per-pair slots from saved resume rows and collect pending jobs
+        let has_g0: Vec<bool> = Vec.with_capacity(pairs_target)
+        let has_g1: Vec<bool> = Vec.with_capacity(pairs_target)
+        let out_g0: Vec<harness.stats.GameOutcome> = Vec.with_capacity(pairs_target)
+        let out_g1: Vec<harness.stats.GameOutcome> = Vec.with_capacity(pairs_target)
+        let pair_counted: Vec<bool> = Vec.with_capacity(pairs_target)
+        let jobs: Vec<GameJob> = Vec.with_capacity(pairs_target * 2)
+
+        for pair_idx in 0..pairs_target {
+            let fen = if order.len() > 0 {
+                openings[order[pair_idx % order.len()]]
+            } else {
+                regicide.core.types.STARTPOS_FEN
+            }
+            let g0_a_white = (pair_idx & 1) == 0
+
+            let s0 = find_saved_outcome(saved, pair_idx, 0)
+            let s1 = find_saved_outcome(saved, pair_idx, 1)
+            if s0 is .Some(v0) {
+                has_g0.push(true)
+                out_g0.push(v0)
+            } else {
+                has_g0.push(false)
+                out_g0.push(harness.stats.GameOutcome.Draw)
+                jobs.push(GameJob { pair_idx, game_in_pair: 0, a_is_white: g0_a_white, fen: fen.clone() })
+            }
+            if s1 is .Some(v1) {
+                has_g1.push(true)
+                out_g1.push(v1)
+            } else {
+                has_g1.push(false)
+                out_g1.push(harness.stats.GameOutcome.Draw)
+                jobs.push(GameJob { pair_idx, game_in_pair: 1, a_is_white: !g0_a_white, fen: fen.clone() })
+            }
+            if has_g0[pair_idx] && has_g1[pair_idx] {
+                counts.add_pair(out_g0[pair_idx], out_g1[pair_idx])
+                pair_counted.push(true)
+            } else {
+                pair_counted.push(false)
+            }
         }
 
-        let o1 = if find_saved_outcome(saved, pair_idx, 1) is .Some(prev1) {
-            prev1
-        } else {
-            let rec = if g0_a_white {
-                play_game(spec_b, spec_a, false, pair_idx, 1, fen, tc, tables)
-            } else {
-                play_game(spec_a, spec_b, true, pair_idx, 1, fen, tc, tables)
-            }
-            if g0_a_white {
-                if rec.black_time_loss { tl_a += 1 }
-                if rec.white_time_loss { tl_b += 1 }
-            } else {
-                if rec.white_time_loss { tl_a += 1 }
-                if rec.black_time_loss { tl_b += 1 }
-            }
-            if rec.term is Termination.IllegalMove | Termination.Crash | Termination.Timeout | Termination.ProtocolError {
-                incidents += 1
-            }
-            append_text_file(tsv_path, format_tsv_row(rec))?
-            append_text_file(pgn_path, format_pgn(rec))?
-            newly_played += 1
-            rec.outcome_a
-        }
-
-        counts.add_pair(o0, o1)
-        if use_sprt {
+        let already_stopped = false
+        if use_sprt && counts.pairs() > 0 {
             let sp = harness.stats.pentanomial_sprt(counts, elo0, elo1, 0.05, 0.05)
-            let done_sprt = sp.verdict != harness.stats.SprtVerdict.Continue
+            already_stopped = sp.verdict != harness.stats.SprtVerdict.Continue
             last_sprt = .Some(sp)
-            if done_sprt {
-                break
+        }
+
+        if !already_stopped && jobs.len() > 0 {
+            let n_workers = if concurrency < jobs.len() { concurrency } else { jobs.len() }
+            let stop_flag = std.sync.Atomic.new(false)
+            let mtx = std.sync.Mutex.new(ConcurrentAcc {
+                counts,
+                has_g0,
+                has_g1,
+                out_g0,
+                out_g1,
+                pair_counted,
+                newly_played,
+                tl_a,
+                tl_b,
+                incidents,
+                last_sprt,
+                io_err: .None,
+            })
+
+            let _ = std.tasks.for_n_bounded(jobs.len(), n_workers, |idx| {
+                if stop_flag.load(std.sync.Ordering.Acquire) {
+                    return 0u64
+                }
+                let job = jobs[idx]
+                let rec = if job.a_is_white {
+                    play_game(spec_a, spec_b, true, job.pair_idx, job.game_in_pair, job.fen, tc, tables)
+                } else {
+                    play_game(spec_b, spec_a, false, job.pair_idx, job.game_in_pair, job.fen, tc, tables)
+                }
+                mtx.with { mut acc =>
+                    if job.a_is_white {
+                        if rec.white_time_loss { acc.tl_a += 1 }
+                        if rec.black_time_loss { acc.tl_b += 1 }
+                    } else {
+                        if rec.black_time_loss { acc.tl_a += 1 }
+                        if rec.white_time_loss { acc.tl_b += 1 }
+                    }
+                    if rec.term is Termination.IllegalMove | Termination.Crash | Termination.Timeout | Termination.ProtocolError {
+                        acc.incidents += 1
+                    }
+                    let p_idx = rec.pair_idx
+                    let g_idx = rec.game_in_pair
+                    let oa = rec.outcome_a
+                    let write_err: Option<std.sys.IoError> = try {
+                        append_text_file(tsv_path, format_tsv_row(rec))?
+                        append_text_file(pgn_path, format_pgn(rec))?
+                        Option<std.sys.IoError>.None
+                    } catch {
+                        e => Option<std.sys.IoError>.Some(e),
+                    }
+                    if write_err is .Some(e) {
+                        acc.io_err = .Some(e)
+                        stop_flag.store(true, std.sync.Ordering.Release)
+                    } else {
+                        acc.newly_played += 1
+                        if p_idx < pairs_target {
+                            if g_idx == 0 {
+                                acc.has_g0[p_idx] = true
+                                acc.out_g0[p_idx] = oa
+                            } else {
+                                acc.has_g1[p_idx] = true
+                                acc.out_g1[p_idx] = oa
+                            }
+                            if !acc.pair_counted[p_idx] && acc.has_g0[p_idx] && acc.has_g1[p_idx] {
+                                acc.pair_counted[p_idx] = true
+                                acc.counts.add_pair(acc.out_g0[p_idx], acc.out_g1[p_idx])
+                                if use_sprt {
+                                    let sp = harness.stats.pentanomial_sprt(acc.counts, elo0, elo1, 0.05, 0.05)
+                                    let done_sprt = sp.verdict != harness.stats.SprtVerdict.Continue
+                                    acc.last_sprt = .Some(sp)
+                                    if done_sprt {
+                                        stop_flag.store(true, std.sync.Ordering.Release)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                1u64
+            })
+
+            let final_acc = std.sync.Mutex.into_inner(move mtx)
+            counts = final_acc.counts
+            newly_played = final_acc.newly_played
+            tl_a = final_acc.tl_a
+            tl_b = final_acc.tl_b
+            incidents = final_acc.incidents
+            last_sprt = final_acc.last_sprt
+            if final_acc.io_err is .Some(e) {
+                fail e
             }
         }
     }

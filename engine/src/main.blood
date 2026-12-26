@@ -189,10 +189,25 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     if args[0] == "--bench-sliding" {
         return run_bench_sliding()
     }
+    if args[0] == "--bench" {
+        let depth: u32 = if args.len() >= 2 {
+            try { std.num.parse_u64(args[1])?.to_u32() } catch { std.Malformed { .. } | std.Overflow { .. } => 10 }
+        } else {
+            10
+        }
+        let samples: u64 = if args.len() >= 3 {
+            try { std.num.parse_u64(args[2])? } catch { std.Malformed { .. } | std.Overflow { .. } => 3 }
+        } else {
+            3
+        }
+        let s = regicide.core.bench.run_bench(depth, samples, 16)
+        let rep = regicide.core.bench.format_bench_report(s)
+        return if write_stdout(rep) && s.nodes_consistent { 0 } else { 1 }
+    }
     if args[0] == "--version" {
         let v = regicide.core.version()
         return if write_stdout("regicide $v\n") { 0 } else { 1 }
     }
-    std.sys.Stdio.eprintln("usage: regicide [--probe | --perft FEN DEPTH | --divide FEN DEPTH | --bench-sliding | --version]")
+    std.sys.Stdio.eprintln("usage: regicide [--probe | --bench [DEPTH] [SAMPLES] | --perft FEN DEPTH | --divide FEN DEPTH | --bench-sliding | --version]")
     2
 }

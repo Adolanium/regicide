@@ -31,18 +31,19 @@ blood test --release
 BLOOD_CPU=apple-m4 blood build regicide.main -o ./regicide --opt 3 --lto full
 BLOOD_CPU=apple-m4 blood build harness.main -o ./regicide_match --opt 3 --lto full
 
-# Run M4 hardware primitive probe, sliding-attack benchmark, and perft
+# Run M4 hardware primitive probe, multi-phase search bench, sliding-attack bench, and perft
 ./regicide --probe
+./regicide --bench 10 3
 ./regicide --bench-sliding
 ./regicide --perft startpos 6
 ./regicide --perft kiwipete 5
 ./regicide --divide startpos 3
 
-# Run fault-injection & resumability selftest for the Blood match runner
+# Run fault-injection & sequential/concurrent resumability selftest for the Blood match runner
 ./regicide_match selftest
 
-# Run a paired color-reversed timed match (resumes automatically if re-run on same --out dir)
-./regicide_match match --a ./regicide --b ./regicide --openings data/openings_dev.epd --pairs 4 --tc 2000+50 --seed 1 --out /tmp/regicide_match
+# Run a paired color-reversed timed match (use --concurrency 4 for fast dev SPRT; --confirm forces concurrency=1)
+./regicide_match match --a ./regicide --b ./regicide --openings data/openings_dev.epd --pairs 8 --tc 500+15 --seed 19 --concurrency 4 --out /tmp/regicide_match
 ```
 
 ## Current Status & Measured Results
