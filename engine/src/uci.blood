@@ -23,6 +23,8 @@ priv enum WorkerMsg {
     }
     ResizeHash { mb: u64 }
     ClearHash
+    LoadEvalFile { path: str }
+    SetUseNnue { enabled: bool }
 }
 
 priv fn write_out_line(s: str) -> bool needs { std.sys.Stdio } {
@@ -34,15 +36,26 @@ priv fn write_out_line(s: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-/// Persistent search worker owning the Transposition Table. Emits exactly one `bestmove` per Search job.
+/// Persistent search worker owning the Transposition Table and NNUE network. Emits exactly one `bestmove` per Search job.
 priv fn search_worker_loop(
     tables: regicide.core.board.Tables,
     jobs: std.sync.Channel<WorkerMsg>,
     done_sink: std.sync.Sink<u64>,
-    stop_flag: std.sync.Atomic<bool>
-) needs { std.sys.Stdio, std.sys.Clock } {
+    stop_flag: std.sync.Atomic<bool>,
+    init_eval_file: str
+) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     let st = regicide.core.search.SearchState.new()
     let tt = regicide.core.tt.TranspositionTable.new_mb(16)
+    if !init_eval_file.is_empty() {
+        try {
+            let net = regicide.core.nnue.load_rnue_file(init_eval_file)?
+            st.set_nnue(move net)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: failed to load EvalFile $init_eval_file ($e)")
+            },
+        }
+    }
     loop {
         let msg = try {
             jobs.recv()?
@@ -57,6 +70,46 @@ priv fn search_worker_loop(
             WorkerMsg.ClearHash => {
                 tt.clear()
                 st.clear_heuristics()
+                let _ = done_sink.send(0)
+            },
+            WorkerMsg.LoadEvalFile { path } => {
+                if path.is_empty() || path == "<empty>" {
+                    st.disable_nnue()
+                    st.nnue_net = .None
+                    tt.clear()
+                    let _ = write_out_line("info string NNUE disabled (classical evaluator active)\n")
+                } else {
+                    try {
+                        let net = regicide.core.nnue.load_rnue_file(path)?
+                        let csum = net.checksum
+                        st.set_nnue(move net)
+                        tt.clear()
+                        st.clear_heuristics()
+                        let _ = write_out_line("info string loaded RNUE weights from $path checksum=$csum\n")
+                    } catch {
+                        e => {
+                            st.disable_nnue()
+                            st.nnue_net = .None
+                            std.sys.Stdio.eprintln("error: failed to load EvalFile $path ($e)")
+                            let _ = write_out_line("info string error: failed to load EvalFile $path ($e)\n")
+                        },
+                    }
+                }
+                let _ = done_sink.send(0)
+            },
+            WorkerMsg.SetUseNnue { enabled } => {
+                if enabled {
+                    if st.nnue_net is .Some(_) {
+                        st.cfg.use_nnue = true
+                        tt.clear()
+                    } else {
+                        std.sys.Stdio.eprintln("error: UseNNUE requested without valid EvalFile loaded")
+                        let _ = write_out_line("info string error: UseNNUE requires a valid EvalFile\n")
+                    }
+                } else {
+                    st.disable_nnue()
+                    tt.clear()
+                }
                 let _ = done_sink.send(0)
             },
             WorkerMsg.Search { board, limits, search_moves } => {
@@ -329,6 +382,17 @@ priv fn apply_setoption(
             worker_busy = true
             wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
         }
+    } else if name == "EvalFile" || name == "evalfile" {
+        if job_sink.send(WorkerMsg.LoadEvalFile { path: val }) is .Ok(_) {
+            worker_busy = true
+            wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
+        }
+    } else if name == "UseNNUE" || name == "usennue" {
+        let enabled = val == "true" || val == "1" || val == "on"
+        if job_sink.send(WorkerMsg.SetUseNnue { enabled }) is .Ok(_) {
+            worker_busy = true
+            wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
+        }
     }
 }
 
@@ -357,6 +421,8 @@ priv fn dispatch_line(
         out.push_str("option name Hash type spin default 16 min 1 max 2048\n")
         out.push_str("option name Clear Hash type button\n")
         out.push_str("option name Move Overhead type spin default 15 min 0 max 5000\n")
+        out.push_str("option name EvalFile type string default <empty>\n")
+        out.push_str("option name UseNNUE type check default false\n")
         out.push_str("uciok\n")
         let _ = write_out_line(std.bytes.Bytes.into_str(move out) ?? "uciok\n")
         return false
@@ -420,7 +486,12 @@ priv fn dispatch_line(
 }
 
 /// Main concurrent UCI protocol loop over `std.sys.Stdio`.
-pub fn run_uci_loop() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+pub fn run_uci_loop() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    run_uci_loop_with_eval("")
+}
+
+/// Main concurrent UCI protocol loop with an optional pre-validated `.rnue` weights path.
+pub fn run_uci_loop_with_eval(init_eval_file: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let tables = regicide.core.board.Tables.new()
     let board = regicide.core.board.Board.startpos(tables)
     let move_overhead_ms: u64 = 15
@@ -433,7 +504,7 @@ pub fn run_uci_loop() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Task
     let stop_flag = std.sync.Atomic.new(false)
 
     scope {
-        let worker = fork { search_worker_loop(tables, job_ch, done_sink, stop_flag) }
+        let worker = fork { search_worker_loop(tables, job_ch, done_sink, stop_flag, init_eval_file) }
 
         let buf = std.bytes.Bytes.with_capacity(4096)
         let quit_now = false

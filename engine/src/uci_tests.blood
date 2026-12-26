@@ -1,7 +1,7 @@
 namespace regicide.uci
 
 test "uci handshake options crlf malformed position and stalemate 0000" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let script = "uci\r\n"
         script.push("setoption name Hash value 4\r\n")
         script.push("setoption name Clear Hash\r\n")
@@ -32,11 +32,11 @@ test "uci handshake options crlf malformed position and stalemate 0000" {
         assert out.contains("bestmove 0000\n")
         // Second search ran to completion and emitted info depth 3 and a bestmove
         assert out.contains("info depth 3")
-    }
+    } }
 }
 
 test "uci rapid stop restart movetime 1 nodes limit and eof termination" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         let script = "uci\n"
         script.push("position startpos\n")
         script.push("go infinite\n")
@@ -66,5 +66,48 @@ test "uci rapid stop restart movetime 1 nodes limit and eof termination" {
             }
         }
         assert bm_count == 4
-    }
+    } }
+}
+
+test "uci EvalFile loads valid rnue weights and fails loudly on missing file" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("regicide_nnue_uci_")?
+        let wpath = std.path.join(tmp.path(), "test.rnue")
+        let net = regicide.core.nnue.NnueNetwork.seeded_synthetic(0x7777)
+        let saved = try {
+            regicide.core.nnue.save_rnue_file(wpath, net)?
+            true
+        } catch {
+            regicide.core.nnue.NnueError.Io
+            | regicide.core.nnue.NnueError.BadMagic
+            | regicide.core.nnue.NnueError.UnsupportedVersion
+            | regicide.core.nnue.NnueError.BadDimensions
+            | regicide.core.nnue.NnueError.BadQuantization
+            | regicide.core.nnue.NnueError.Truncated
+            | regicide.core.nnue.NnueError.ChecksumMismatch
+            | regicide.core.nnue.NnueError.WeightOutOfRange => false,
+        }
+
+        let script = "uci\n"
+        script.push("setoption name EvalFile value /nonexistent/path/missing.rnue\n")
+        script.push("setoption name UseNNUE value true\n")
+        script.push("setoption name EvalFile value $wpath\n")
+        script.push("position startpos\n")
+        script.push("go depth 5\n")
+        std.sys.Stdio.Capture.feed_text(script)
+
+        let code = run_uci_loop()
+        let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+
+        assert saved
+        assert code == 0
+        assert out.contains("option name EvalFile type string")
+        assert out.contains("option name UseNNUE type check")
+        assert out.contains("info string error: failed to load EvalFile")
+        assert out.contains("info string error: UseNNUE requires a valid EvalFile")
+        assert out.contains("info string loaded RNUE weights from")
+        assert out.contains("info depth 5")
+        assert out.contains("bestmove ")
+    } }
 }

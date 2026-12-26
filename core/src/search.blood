@@ -33,6 +33,7 @@ pub struct SearchConfig {
     pub use_cap_cont_hist: bool = true
     pub use_staged_tt: bool = true
     pub use_cut_node_lmr: bool = true
+    pub use_nnue: bool = false
 }
 
 /// Search limits derived from UCI `go` parameters.
@@ -172,6 +173,9 @@ pub struct SearchState {
     pub prev_piece: [u8; 128]        // colored piece (0..11) moved to reach ply
     pub eval_stack: [i32; 128]       // static eval per ply for `improving` detection
     pub lmr_table: Vec<u8>           // [64 * 64] Blood-derived logarithmic LMR base reductions
+    // Neural evaluation state (pre-allocated accumulator stack + optional loaded RNUE network)
+    pub nnue_stack: regicide.core.nnue.NnueStack
+    pub nnue_net: Option<regicide.core.nnue.NnueNetwork>
     // Search diagnostics
     pub fh_first: u64
     pub fh_total: u64
@@ -243,10 +247,23 @@ pub fn SearchState.new() -> SearchState {
         prev_piece: [regicide.core.types.EMPTY; 128],
         eval_stack: [regicide.core.types.SCORE_NONE; 128],
         lmr_table,
+        nnue_stack: regicide.core.nnue.NnueStack.new(),
+        nnue_net: .None,
         fh_first: 0,
         fh_total: 0,
         aspiration_researches: 0,
     }
+}
+
+/// Install a validated `.rnue` network into `SearchState` and enable NNUE evaluation.
+pub fn SearchState.set_nnue(mut st: SearchState, move net: regicide.core.nnue.NnueNetwork) {
+    st.nnue_net = .Some(move net)
+    st.cfg.use_nnue = true
+}
+
+/// Disable NNUE evaluation and revert to the classical evaluator.
+pub fn SearchState.disable_nnue(mut st: SearchState) {
+    st.cfg.use_nnue = false
 }
 
 /// Clear all move ordering & evaluation correction heuristics (on `ucinewgame`).
@@ -632,8 +649,18 @@ priv fn pick_best_move(mut moves: [u32; 256], mut scores: [i32; 256], idx: u64, 
 }
 
 @inline(always)
-priv fn eval_pos(b: regicide.core.board.Board, t: regicide.core.board.Tables, cfg: SearchConfig) -> i32 {
-    if cfg.use_classical_eval {
+priv fn eval_pos(b: regicide.core.board.Board, t: regicide.core.board.Tables, mut st: SearchState, ply: u64) -> i32 {
+    if st.cfg.use_nnue {
+        if st.nnue_net is .Some(net) {
+            let raw = regicide.core.nnue.eval_nnue(net, b, mut st.nnue_stack, ply)
+            if b.halfmove > 40 {
+                let rem = if b.halfmove >= 100 { 10 } else { 110 - b.halfmove.to_i32() }
+                return (raw * rem) / 110
+            }
+            return raw
+        }
+    }
+    if st.cfg.use_classical_eval {
         regicide.core.eval.eval_classical(b, t)
     } else {
         regicide.core.eval.eval_simple(b)
@@ -663,7 +690,7 @@ priv fn qsearch(
         return 0
     }
     if ply >= regicide.core.types.MAX_PLY - 1 {
-        return eval_pos(b, t, st.cfg)
+        return eval_pos(b, t, mut st, ply)
     }
 
     let orig_alpha = alpha_in
@@ -699,7 +726,7 @@ priv fn qsearch(
         let raw_stand = if tt_eval != regicide.core.types.SCORE_NONE {
             tt_eval
         } else {
-            eval_pos(b, t, st.cfg)
+            eval_pos(b, t, mut st, ply)
         }
         static_eval = raw_stand
         let stand_pat = apply_corrhist(b, st, raw_stand)
@@ -738,6 +765,7 @@ priv fn qsearch(
                 continue
             }
         }
+        if st.cfg.use_nnue { st.nnue_stack.push_move(b, mv, ply) }
         b.make_move(t, mv)
         let sc = -qsearch(mut b, t, mut tt, mut st, stop_flag, ply + 1, -beta, -alpha)
         b.unmake_move()
@@ -811,6 +839,7 @@ priv fn try_probcut(
             st.prev_move[ply + 1] = pmv
             st.prev_piece[ply + 1] = pm_piece
         }
+        if st.cfg.use_nnue { st.nnue_stack.push_move(b, pmv, ply) }
         b.make_move(t, pmv)
         let qv = -qsearch(mut b, t, mut tt, mut st, stop_flag, ply + 1, -pc_beta, -pc_beta + 1)
         let pv_sc = if !st.stopped && qv >= pc_beta {
@@ -915,7 +944,8 @@ priv fn pvs(
         return 0
     }
     if ply >= regicide.core.types.MAX_PLY - 1 {
-        return apply_corrhist(b, st, eval_pos(b, t, st.cfg))
+        let re = eval_pos(b, t, mut st, ply)
+        return apply_corrhist(b, st, re)
     }
 
     let depth = depth_in
@@ -975,7 +1005,7 @@ priv fn pvs(
         raw_eval = if tt_eval != regicide.core.types.SCORE_NONE {
             tt_eval
         } else {
-            eval_pos(b, t, st.cfg)
+            eval_pos(b, t, mut st, ply)
         }
         corrected = apply_corrhist(b, st, raw_eval)
         eval = corrected
@@ -1030,6 +1060,7 @@ priv fn pvs(
                 st.prev_move[ply + 1] = regicide.core.types.MOVE_NONE
                 st.prev_piece[ply + 1] = regicide.core.types.EMPTY
             }
+            if st.cfg.use_nnue { st.nnue_stack.push_null(b, ply) }
             b.make_null_move(t)
             let nsc = -pvs(mut b, t, mut tt, mut st, stop_flag, next_d, ply + 1, -beta, -beta + 1, false, false, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
             b.unmake_null_move()
@@ -1113,6 +1144,7 @@ priv fn pvs(
             st.prev_piece[ply + 1] = moving_piece
         }
 
+        if st.cfg.use_nnue { st.nnue_stack.push_move(b, tt_move, ply) }
         b.make_move(t, tt_move)
         let sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, ply + 1, -beta, -alpha, false, true, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
         b.unmake_move()
@@ -1234,6 +1266,7 @@ priv fn pvs(
             0
         }
 
+        if st.cfg.use_nnue { st.nnue_stack.push_move(b, mv, ply) }
         b.make_move(t, mv)
         let gives_check = b.in_check(t)
 
@@ -1460,6 +1493,7 @@ priv fn search_root_window(
         st.prev_move[1] = mv
         st.prev_piece[1] = moving_piece
 
+        if st.cfg.use_nnue { st.nnue_stack.push_move(b, mv, 0) }
         b.make_move(t, mv)
         let sc: i32 = 0
         if i == 0 || !st.cfg.use_pvs {
@@ -1522,7 +1556,12 @@ pub fn search(
     st.aspiration_researches = 0
     st.prev_move[0] = regicide.core.types.MOVE_NONE
     st.prev_piece[0] = regicide.core.types.EMPTY
-    st.eval_stack[0] = if b.in_check(t) { regicide.core.types.SCORE_NONE } else { eval_pos(b, t, st.cfg) }
+    if st.cfg.use_nnue {
+        if st.nnue_net is .Some(net) {
+            st.nnue_stack.refresh_root(net, b)
+        }
+    }
+    st.eval_stack[0] = if b.in_check(t) { regicide.core.types.SCORE_NONE } else { eval_pos(b, t, mut st, 0) }
 
     decay_heuristics(mut st)
     if st.cfg.use_tt {

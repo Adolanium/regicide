@@ -1,0 +1,194 @@
+namespace regicide.core.nnue
+
+@overflow(wrap)
+priv fn lcg_next(mut rng: u64) -> u64 {
+    rng = rng * 6364136223846793005u64 + 1442695040888963407u64
+    rng >> 16
+}
+
+priv fn mirror_color_board_nnue(b: regicide.core.board.Board, t: regicide.core.board.Tables) -> regicide.core.board.Board {
+    let m = regicide.core.board.Board.empty()
+    for sq in 0..64 {
+        let p = b.mailbox[sq]
+        if p < 12 {
+            let flipped_p: u8 = if p < 6 { p + 6 } else { p - 6 }
+            let msq = (sq ^ 56).to_u8()
+            let bit = regicide.core.types.sq_bb(msq)
+            let c = regicide.core.types.piece_color(flipped_p).to_u64()
+            m.pieces[flipped_p.to_u64()] |= bit
+            m.occ[c] |= bit
+            m.occ[2] |= bit
+            m.mailbox[msq.to_u64()] = flipped_p
+            if flipped_p == regicide.core.types.WK { m.king_sq[0] = msq }
+            if flipped_p == regicide.core.types.BK { m.king_sq[1] = msq }
+        }
+    }
+    m.side = regicide.core.types.flip_color(b.side)
+    m.halfmove = b.halfmove
+    m.fullmove = b.fullmove
+    let (h, ph) = m.compute_hashes(t)
+    m.hash = h
+    m.pawn_hash = ph
+    m
+}
+
+test "rnue binary serialization round trip and strict corruption rejection" {
+    let net = NnueNetwork.seeded_synthetic(0x1337_CAFE)
+    let bytes = serialize_rnue(net)?
+    assert bytes.len() == RNUE_TOTAL_BYTES
+
+    let loaded = deserialize_rnue(bytes)?
+    assert loaded.ft_weights.len() == RNUE_FT_W_COUNT
+    assert loaded.out_weights.len() == RNUE_OUT_W_COUNT
+    assert loaded.checksum != 0
+    assert loaded.ft_weights[12345] == net.ft_weights[12345]
+    assert loaded.out_biases[3] == net.out_biases[3]
+
+    // 1. Reject bad magic
+    let bad_magic = bytes.clone()
+    bad_magic[0] = 'X'
+    let e1: NnueError = try { let _ = deserialize_rnue(bad_magic)?; NnueError.Io } catch { e => e }
+    assert e1 == NnueError.BadMagic
+
+    // 2. Reject unsupported version
+    let bad_ver = bytes.clone()
+    bad_ver[8] = 99
+    let e2: NnueError = try { let _ = deserialize_rnue(bad_ver)?; NnueError.Io } catch { e => e }
+    assert e2 == NnueError.UnsupportedVersion
+
+    // 3. Reject truncated buffer
+    let trunc: Vec<u8> = Vec.with_capacity(128)
+    for i in 0..128 { trunc.push(bytes[i]) }
+    let e3: NnueError = try { let _ = deserialize_rnue(trunc)?; NnueError.Io } catch { e => e }
+    assert e3 == NnueError.Truncated
+
+    // 4. Reject single-bit payload corruption via checksum
+    let corrupt = bytes.clone()
+    corrupt[1000] = corrupt[1000] ^ 1
+    let e4: NnueError = try { let _ = deserialize_rnue(corrupt)?; NnueError.Io } catch { e => e }
+    assert e4 == NnueError.ChecksumMismatch
+
+    // 5. Reject out-of-range output weight (> 127)
+    let bad_net = NnueNetwork.seeded_synthetic(0x42)
+    bad_net.out_weights[0] = 200
+    let e5: NnueError = try { let _ = serialize_rnue(bad_net)?; NnueError.Io } catch { e => e }
+    assert e5 == NnueError.WeightOutOfRange
+}
+
+test "nnue exact color-mirror symmetry and zero per-eval heap allocations" {
+    let t = regicide.core.board.Tables.new()
+    let net = NnueNetwork.seeded_synthetic(0xDEAD_BEEF)
+    let st = NnueStack.new()
+    let fens: [str; 5] = [
+        regicide.core.types.STARTPOS_FEN,
+        regicide.core.types.KIWIPETE_FEN,
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10"
+    ]
+    for i in 0..5 {
+        let b = regicide.core.board.Board.from_fen(fens[i], t)?
+        let mb = mirror_color_board_nnue(b, t)
+        st.refresh_root(net, b)
+        let s1 = eval_nnue(net, b, mut st, 0)
+        let ref1 = eval_nnue_scalar_full(net, b)
+        assert s1 == ref1
+        st.refresh_root(net, mb)
+        let s2 = eval_nnue(net, mb, mut st, 0)
+        assert s1 == s2
+    }
+
+    // Zero heap allocations on hot SIMD eval & incremental updates
+    let b0 = regicide.core.board.Board.from_fen(regicide.core.types.KIWIPETE_FEN, t)?
+    st.refresh_root(net, b0)
+    let _ = eval_nnue(net, b0, mut st, 0).black_box()
+    let a0 = std.perf.heap_allocs()
+    let acc: i32 = 0
+    for _ in 0..200 {
+        acc = acc.wrapping_add(eval_nnue(net, b0, mut st, 0))
+    }
+    let a1 = std.perf.heap_allocs()
+    assert a1 == a0
+    assert acc.black_box() != -999999999
+}
+
+test "nnue incremental lazy SIMD matches full scalar oracle bit-for-bit across special moves king buckets null moves and undo" {
+    let t = regicide.core.board.Tables.new()
+    let net = NnueNetwork.seeded_synthetic(0x5245_4749)
+    let st = NnueStack.new()
+    let list = regicide.core.types.MoveList.new()
+    let rng: u64 = 0xCAFE_BABE_1234_5678
+
+    // 1. Targeted special moves: castling (king+rook + horizontal mirror flip!), EP capture, promotions (quiet & capture), null move
+    let special_fens: [str; 4] = [
+        "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1",          // O-O & O-O-O (king flips e1->g1 / e1->c1)
+        "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3", // EP capture e5d6
+        "3n4/4P3/8/8/8/8/8/4K2k w - - 0 1",                            // Quiet & capture promotions Q/R/B/N
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1" // Kiwipete all specials
+    ]
+
+    for si in 0..4 {
+        let b = regicide.core.board.Board.from_fen(special_fens[si], t)?
+        st.refresh_root(net, b)
+        assert eval_nnue(net, b, mut st, 0) == eval_nnue_scalar_full(net, b)
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        for i in 0..list.count {
+            let mv = list.moves[i]
+            st.push_move(b, mv, 0)
+            b.make_move(t, mv)
+            let simd_sc = eval_nnue(net, b, mut st, 1)
+            let ref_sc = eval_nnue_scalar_full(net, b)
+            assert simd_sc == ref_sc
+
+            // Also test null move from ply 1 -> ply 2
+            if !b.in_check(t) {
+                st.push_null(b, 1)
+                b.make_null_move(t)
+                assert eval_nnue(net, b, mut st, 2) == eval_nnue_scalar_full(net, b)
+                b.unmake_null_move()
+            }
+            b.unmake_move()
+            // After unmake, ply 0 must still match exactly without recomputation
+            assert eval_nnue(net, b, mut st, 0) == eval_nnue_scalar_full(net, b)
+        }
+    }
+
+    // 2. Seeded deep random games (~2,400 plies) with lazy skipped-ply evaluation and full undo
+    let roots: [str; 4] = [
+        regicide.core.types.STARTPOS_FEN,
+        regicide.core.types.KIWIPETE_FEN,
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"
+    ]
+    let total_verified: u64 = 0
+    for game in 0..48 {
+        let b = regicide.core.board.Board.from_fen(roots[game % 4], t)?
+        st.refresh_root(net, b)
+        let depth_played: u64 = 0
+        while depth_played < 50 {
+            regicide.core.movegen.gen_legal(b, t, mut list)
+            if list.count == 0 { break }
+            let mv = list.moves[lcg_next(mut rng) % list.count]
+            st.push_move(b, mv, depth_played)
+            b.make_move(t, mv)
+            depth_played += 1
+            // Deliberately skip evaluating some plies (test multi-ply lazy materialization!)
+            if (depth_played & 1) == 0 || (depth_played % 7) == 0 {
+                let s_inc = eval_nnue(net, b, mut st, depth_played)
+                let s_ref = eval_nnue_scalar_full(net, b)
+                assert s_inc == s_ref
+                total_verified += 1
+            }
+        }
+        // Unwind entire game, verifying parent plies match scalar oracle bit-for-bit
+        while depth_played > 0 {
+            b.unmake_move()
+            depth_played -= 1
+            let s_inc = eval_nnue(net, b, mut st, depth_played)
+            let s_ref = eval_nnue_scalar_full(net, b)
+            assert s_inc == s_ref
+            total_verified += 1
+        }
+    }
+    assert total_verified >= 2000
+}

@@ -1,0 +1,820 @@
+namespace regicide.core.nnue
+
+// ============================================================================
+// Regicide Original Neural Evaluation (RNUE0001)
+// Architecture: (HalfKA_hm 8x768=6144 -> 256)x2 SCReLU -> 8 Output Buckets
+// ============================================================================
+
+pub const RNUE_VERSION: u32 = 1
+pub const NUM_KING_BUCKETS: u64 = 8
+pub const FEATURES_PER_BUCKET: u64 = 768
+pub const NUM_FEATURES: u64 = 6144
+pub const L1_SIZE: u64 = 256
+pub const NUM_OUT_BUCKETS: u64 = 8
+pub const QA: i32 = 255
+pub const QB: i32 = 64
+pub const SCALE: i32 = 400
+pub const MAX_OUT_WEIGHT: i16 = 127
+pub const RNUE_HEADER_BYTES: u64 = 64
+pub const RNUE_FT_W_COUNT: u64 = NUM_FEATURES * L1_SIZE       // 1,572,864
+pub const RNUE_OUT_W_COUNT: u64 = NUM_OUT_BUCKETS * L1_SIZE * 2 // 4,096
+pub const RNUE_PAYLOAD_BYTES: u64 = RNUE_FT_W_COUNT * 2 + L1_SIZE * 2 + RNUE_OUT_W_COUNT * 2 + NUM_OUT_BUCKETS * 4
+pub const RNUE_TOTAL_BYTES: u64 = RNUE_HEADER_BYTES + RNUE_PAYLOAD_BYTES // 3,154,528
+
+/// King bucket lookup table indexed by perspective-oriented square (0..63), symmetric across a-d / e-h.
+const KING_BUCKET_LUT: [u8; 64] = [
+    0, 0, 1, 1, 1, 1, 0, 0,
+    2, 2, 3, 3, 3, 3, 2, 2,
+    4, 4, 5, 5, 5, 5, 4, 4,
+    4, 4, 5, 5, 5, 5, 4, 4,
+    6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6,
+    7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7
+]
+
+/// Typed errors for strict `.rnue` binary validation.
+@derive(Copy, Eq, Show)
+pub enum NnueError {
+    Io
+    BadMagic
+    UnsupportedVersion
+    BadDimensions
+    BadQuantization
+    Truncated
+    ChecksumMismatch
+    WeightOutOfRange
+}
+
+/// Quantized RNUE0001 network parameters (3.01 MiB total; fits Apple M4 L2 cache).
+pub struct NnueNetwork {
+    pub ft_weights: Vec<i16>    // [6144 * 256]
+    pub ft_biases: Vec<i16>     // [256]
+    pub out_weights: Vec<i16>   // [8 * 512] (first 256 = us, next 256 = them), each in [-127, 127]
+    pub out_biases: Vec<i32>    // [8]
+    pub checksum: u64
+}
+
+/// Compact 12-byte feature delta recorded on each move for lazy incremental accumulator updates.
+@derive(Copy, Eq)
+pub struct NnueDelta {
+    pub n_sub: u8
+    pub n_add: u8
+    pub sub_p0: u8
+    pub sub_sq0: u8
+    pub sub_p1: u8
+    pub sub_sq1: u8
+    pub add_p0: u8
+    pub add_sq0: u8
+    pub add_p1: u8
+    pub add_sq1: u8
+    pub w_ksq: u8
+    pub b_ksq: u8
+}
+
+/// Pre-allocated per-search accumulator stack (zero per-node heap allocations).
+pub struct NnueStack {
+    pub acc: Vec<i16>           // [128 * 2 * 256] = 65,536 i16 (128 KiB)
+    pub computed: [bool; 256]   // [ply * 2 + persp]
+    pub king_meta: [u8; 256]    // [ply * 2 + persp] = bucket * 2 + hm
+    pub deltas: [NnueDelta; 128]
+}
+
+@inline(always)
+pub fn empty_delta(w_ksq: u8, b_ksq: u8) -> NnueDelta {
+    NnueDelta {
+        n_sub: 0, n_add: 0,
+        sub_p0: 12, sub_sq0: 0, sub_p1: 12, sub_sq1: 0,
+        add_p0: 12, add_sq0: 0, add_p1: 12, add_sq1: 0,
+        w_ksq, b_ksq,
+    }
+}
+
+pub fn NnueStack.new() -> NnueStack {
+    let total = regicide.core.types.MAX_PLY * 2 * L1_SIZE
+    let acc: Vec<i16> = Vec.with_capacity(total)
+    for _ in 0..total {
+        acc.push(0)
+    }
+    NnueStack {
+        acc,
+        computed: [false; 256],
+        king_meta: [0; 256],
+        deltas: [empty_delta(4, 60); 128],
+    }
+}
+
+/// Perspective king bucket metadata: `(bucket << 1) | (hm ? 1 : 0)`.
+@inline(always)
+pub fn king_persp_meta(persp: u8, ksq: u8) -> u8 {
+    let v_ksq = if persp == regicide.core.types.WHITE { ksq } else { ksq ^ 56 }
+    let hm: u8 = if (v_ksq & 7) >= 4 { 1 } else { 0 }
+    let bucket = KING_BUCKET_LUT[v_ksq.to_u64()]
+    (bucket << 1) | hm
+}
+
+/// Map `(persp, ksq, piece, sq)` to feature index in `0..6143`.
+@inline(always)
+@overflow(wrap)
+pub fn feature_index(persp: u8, ksq: u8, piece: u8, sq: u8) -> u64 {
+    let v_ksq = if persp == regicide.core.types.WHITE { ksq } else { ksq ^ 56 }
+    let bucket = KING_BUCKET_LUT[v_ksq.to_u64()].to_u64()
+    let hm_mask: u8 = if (v_ksq & 7) >= 4 { 7 } else { 0 }
+    let rel_p: u64 = if persp == regicide.core.types.WHITE {
+        piece.to_u64()
+    } else if piece < 6 {
+        (piece + 6).to_u64()
+    } else {
+        (piece - 6).to_u64()
+    }
+    let v_sq = if persp == regicide.core.types.WHITE { sq } else { sq ^ 56 }
+    let osq = (v_sq ^ hm_mask).to_u64()
+    bucket * FEATURES_PER_BUCKET + rel_p * 64 + osq
+}
+
+/// Map total piece count on board (`2..32`) to phase output bucket (`0..7`).
+@inline(always)
+pub fn output_bucket(all_occ: u64) -> u64 {
+    let pc = all_occ.popcount()
+    if pc <= 2 {
+        0
+    } else {
+        let b = (pc - 2) / 4
+        if b >= NUM_OUT_BUCKETS { NUM_OUT_BUCKETS - 1 } else { b }
+    }
+}
+
+/// Compute move feature delta BEFORE calling `b.make_move(t, mv)`.
+@inline(always)
+@overflow(wrap)
+pub fn build_move_delta(b: regicide.core.board.Board, mv: u32) -> NnueDelta {
+    let from = regicide.core.types.move_from(mv)
+    let to = regicide.core.types.move_to(mv)
+    let flags = regicide.core.types.move_flags(mv)
+    let us = b.side
+    let them = regicide.core.types.flip_color(us)
+    let moving = b.mailbox[from.to_u64()]
+    let moving_pt = regicide.core.types.piece_type(moving)
+
+    let new_w_ksq = b.king_sq[0]
+    let new_b_ksq = b.king_sq[1]
+    if moving_pt == regicide.core.types.PT_KING {
+        if us == regicide.core.types.WHITE { new_w_ksq = to } else { new_b_ksq = to }
+    }
+
+    let d = empty_delta(new_w_ksq, new_b_ksq)
+    d.sub_p0 = moving
+    d.sub_sq0 = from
+    d.n_sub = 1
+
+    if flags == regicide.core.types.FLAG_EP_CAPTURE {
+        let cap_sq: u8 = if us == regicide.core.types.WHITE { to - 8 } else { to + 8 }
+        d.sub_p1 = regicide.core.types.make_piece(them, regicide.core.types.PT_PAWN)
+        d.sub_sq1 = cap_sq
+        d.n_sub = 2
+        d.add_p0 = moving
+        d.add_sq0 = to
+        d.n_add = 1
+    } else if (flags & 8) != 0 {
+        // Promotion (quiet or capture)
+        let cap = b.mailbox[to.to_u64()]
+        if cap < 12 {
+            d.sub_p1 = cap
+            d.sub_sq1 = to
+            d.n_sub = 2
+        }
+        let promo_pt = regicide.core.types.move_promo_pt(mv)
+        d.add_p0 = regicide.core.types.make_piece(us, promo_pt)
+        d.add_sq0 = to
+        d.n_add = 1
+    } else if flags == regicide.core.types.FLAG_KING_CASTLE {
+        let rook = regicide.core.types.make_piece(us, regicide.core.types.PT_ROOK)
+        let r_from: u8 = if us == regicide.core.types.WHITE { 7 } else { 63 }
+        let r_to: u8 = if us == regicide.core.types.WHITE { 5 } else { 61 }
+        d.sub_p1 = rook
+        d.sub_sq1 = r_from
+        d.n_sub = 2
+        d.add_p0 = moving
+        d.add_sq0 = to
+        d.add_p1 = rook
+        d.add_sq1 = r_to
+        d.n_add = 2
+    } else if flags == regicide.core.types.FLAG_QUEEN_CASTLE {
+        let rook = regicide.core.types.make_piece(us, regicide.core.types.PT_ROOK)
+        let r_from: u8 = if us == regicide.core.types.WHITE { 0 } else { 56 }
+        let r_to: u8 = if us == regicide.core.types.WHITE { 3 } else { 59 }
+        d.sub_p1 = rook
+        d.sub_sq1 = r_from
+        d.n_sub = 2
+        d.add_p0 = moving
+        d.add_sq0 = to
+        d.add_p1 = rook
+        d.add_sq1 = r_to
+        d.n_add = 2
+    } else {
+        let cap = b.mailbox[to.to_u64()]
+        if cap < 12 {
+            d.sub_p1 = cap
+            d.sub_sq1 = to
+            d.n_sub = 2
+        }
+        d.add_p0 = moving
+        d.add_sq0 = to
+        d.n_add = 1
+    }
+    d
+}
+
+/// Record a move transition into `stack[ply + 1]` lazily (O(1), zero accumulator work).
+@inline(always)
+pub fn NnueStack.push_move(mut st: NnueStack, b: regicide.core.board.Board, mv: u32, ply: u64) {
+    let next = ply + 1
+    if next < regicide.core.types.MAX_PLY {
+        let d = build_move_delta(b, mv)
+        st.deltas[next] = d
+        st.king_meta[next * 2] = king_persp_meta(regicide.core.types.WHITE, d.w_ksq)
+        st.king_meta[next * 2 + 1] = king_persp_meta(regicide.core.types.BLACK, d.b_ksq)
+        st.computed[next * 2] = false
+        st.computed[next * 2 + 1] = false
+    }
+}
+
+/// Record a null-move transition lazily (king squares and pieces unchanged).
+@inline(always)
+pub fn NnueStack.push_null(mut st: NnueStack, b: regicide.core.board.Board, ply: u64) {
+    let next = ply + 1
+    if next < regicide.core.types.MAX_PLY {
+        st.deltas[next] = empty_delta(b.king_sq[0], b.king_sq[1])
+        st.king_meta[next * 2] = st.king_meta[ply * 2]
+        st.king_meta[next * 2 + 1] = st.king_meta[ply * 2 + 1]
+        st.computed[next * 2] = false
+        st.computed[next * 2 + 1] = false
+    }
+}
+
+// ============================================================================
+// 1. Slow Scalar Reference Oracle (bit-exact specification)
+// ============================================================================
+
+/// Full-recomputation scalar oracle for a single perspective (used for differential verification).
+@overflow(wrap)
+pub fn refresh_perspective_scalar(
+    net: NnueNetwork,
+    b: regicide.core.board.Board,
+    persp: u8,
+    mut out_acc: [i16; 256]
+) {
+    for i in 0..L1_SIZE {
+        out_acc[i] = net.ft_biases[i]
+    }
+    let ksq = b.king_sq[persp.to_u64()]
+    for piece in 0..12 {
+        let bb = b.pieces[piece]
+        while bb != 0 {
+            let sq = bb.trailing_zeros().to_u8()
+            let fidx = feature_index(persp, ksq, piece.to_u8(), sq)
+            let wbase = fidx * L1_SIZE
+            for i in 0..L1_SIZE {
+                out_acc[i] = out_acc[i].wrapping_add(net.ft_weights[wbase + i])
+            }
+            bb = bb.clear_lowest()
+        }
+    }
+}
+
+/// Slow scalar full-recomputation evaluator (authoritative bit-exact reference oracle).
+@overflow(wrap)
+pub fn eval_nnue_scalar_full(net: NnueNetwork, b: regicide.core.board.Board) -> i32 {
+    let w_acc: [i16; 256] = [0; 256]
+    let b_acc: [i16; 256] = [0; 256]
+    refresh_perspective_scalar(net, b, regicide.core.types.WHITE, mut w_acc)
+    refresh_perspective_scalar(net, b, regicide.core.types.BLACK, mut b_acc)
+
+    let ob = output_bucket(b.occ[2])
+    let w_base = ob * L1_SIZE * 2
+    let us_is_white = b.side == regicide.core.types.WHITE
+
+    let sum: i64 = 0
+    for i in 0..L1_SIZE {
+        let raw_u = if us_is_white { w_acc[i] } else { b_acc[i] }
+        let raw_t = if us_is_white { b_acc[i] } else { w_acc[i] }
+        let vu: i64 = if raw_u < 0 { 0 } else if raw_u > 255 { 255 } else { raw_u.to_i64() }
+        let vt: i64 = if raw_t < 0 { 0 } else if raw_t > 255 { 255 } else { raw_t.to_i64() }
+        sum += (vu * vu) * net.out_weights[w_base + i].to_i64()
+        sum += (vt * vt) * net.out_weights[w_base + L1_SIZE + i].to_i64()
+    }
+    let out_i64 = ((sum / QA.to_i64() + net.out_biases[ob].to_i64()) * SCALE.to_i64()) / (QA.to_i64() * QB.to_i64())
+    out_i64.to_i32()
+}
+
+// ============================================================================
+// 2. Apple M4 NEON SIMD Incremental Accumulator & SCReLU Forward Pass
+// ============================================================================
+
+/// Register-tiled SIMD full perspective refresh directly into `stack.acc[dst_off .. dst_off + 256]`.
+/// Keeps 8 NEON `i16x8` vectors (64 neurons) live in registers across all active pieces (1 store per neuron instead of ~32).
+@overflow(wrap)
+pub fn refresh_perspective_simd(
+    net: NnueNetwork,
+    b: regicide.core.board.Board,
+    mut st: NnueStack,
+    ply: u64,
+    persp: u8
+) {
+    let dst_off = (ply * 2 + persp.to_u64()) * L1_SIZE
+    let ksq = b.king_sq[persp.to_u64()]
+    let f_bases: [u64; 32] = [0; 32]
+    let n_feat: u64 = 0
+    for piece in 0..12 {
+        let bb = b.pieces[piece]
+        while bb != 0 {
+            let sq = bb.trailing_zeros().to_u8()
+            if n_feat < 32 {
+                f_bases[n_feat] = feature_index(persp, ksq, piece.to_u8(), sq) * L1_SIZE
+                n_feat += 1
+            }
+            bb = bb.clear_lowest()
+        }
+    }
+
+    let biases = net.ft_biases[0..L1_SIZE]
+    let weights = net.ft_weights
+
+    // Process 4 tiles x 64 neurons (8 x i16x8 registers live in Apple M4 NEON register file)
+    let tile: u64 = 0
+    while tile < L1_SIZE {
+        let r0 = std.simd.i16x8.load_slice(biases, tile)
+        let r1 = std.simd.i16x8.load_slice(biases, tile + 8)
+        let r2 = std.simd.i16x8.load_slice(biases, tile + 16)
+        let r3 = std.simd.i16x8.load_slice(biases, tile + 24)
+        let r4 = std.simd.i16x8.load_slice(biases, tile + 32)
+        let r5 = std.simd.i16x8.load_slice(biases, tile + 40)
+        let r6 = std.simd.i16x8.load_slice(biases, tile + 48)
+        let r7 = std.simd.i16x8.load_slice(biases, tile + 56)
+
+        for fi in 0..n_feat {
+            let wb = f_bases[fi] + tile
+            let wrow = weights[wb..(wb + 64)]
+            r0 = std.simd.i16x8.wrapping_add(r0, std.simd.i16x8.load_slice(wrow, 0))
+            r1 = std.simd.i16x8.wrapping_add(r1, std.simd.i16x8.load_slice(wrow, 8))
+            r2 = std.simd.i16x8.wrapping_add(r2, std.simd.i16x8.load_slice(wrow, 16))
+            r3 = std.simd.i16x8.wrapping_add(r3, std.simd.i16x8.load_slice(wrow, 24))
+            r4 = std.simd.i16x8.wrapping_add(r4, std.simd.i16x8.load_slice(wrow, 32))
+            r5 = std.simd.i16x8.wrapping_add(r5, std.simd.i16x8.load_slice(wrow, 40))
+            r6 = std.simd.i16x8.wrapping_add(r6, std.simd.i16x8.load_slice(wrow, 48))
+            r7 = std.simd.i16x8.wrapping_add(r7, std.simd.i16x8.load_slice(wrow, 56))
+        }
+
+        let doff = dst_off + tile
+        std.simd.i16x8.store_slice(r0, mut st.acc, doff)
+        std.simd.i16x8.store_slice(r1, mut st.acc, doff + 8)
+        std.simd.i16x8.store_slice(r2, mut st.acc, doff + 16)
+        std.simd.i16x8.store_slice(r3, mut st.acc, doff + 24)
+        std.simd.i16x8.store_slice(r4, mut st.acc, doff + 32)
+        std.simd.i16x8.store_slice(r5, mut st.acc, doff + 40)
+        std.simd.i16x8.store_slice(r6, mut st.acc, doff + 48)
+        std.simd.i16x8.store_slice(r7, mut st.acc, doff + 56)
+        tile += 64
+    }
+
+    st.king_meta[ply * 2 + persp.to_u64()] = king_persp_meta(persp, ksq)
+    st.computed[ply * 2 + persp.to_u64()] = true
+}
+
+/// Initialize root ply (ply 0) of `NnueStack` for both perspectives.
+pub fn NnueStack.refresh_root(mut st: NnueStack, net: NnueNetwork, b: regicide.core.board.Board) {
+    refresh_perspective_simd(net, b, mut st, 0, regicide.core.types.WHITE)
+    refresh_perspective_simd(net, b, mut st, 0, regicide.core.types.BLACK)
+}
+
+/// Fused pre-sliced SIMD incremental step from `src_ply` -> `dst_ply` for one perspective.
+@overflow(wrap)
+priv fn apply_delta_simd(
+    net: NnueNetwork,
+    mut st: NnueStack,
+    src_ply: u64,
+    dst_ply: u64,
+    persp: u8
+) {
+    let p_u64 = persp.to_u64()
+    let src_off = (src_ply * 2 + p_u64) * L1_SIZE
+    let dst_off = (dst_ply * 2 + p_u64) * L1_SIZE
+    if src_off + L1_SIZE > st.acc.len() || dst_off + L1_SIZE > st.acc.len() {
+        return
+    }
+    let d = st.deltas[dst_ply]
+    let ksq = if persp == regicide.core.types.WHITE { d.w_ksq } else { d.b_ksq }
+
+    if d.n_sub == 1 && d.n_add == 1 {
+        let s0 = feature_index(persp, ksq, d.sub_p0, d.sub_sq0) * L1_SIZE
+        let a0 = feature_index(persp, ksq, d.add_p0, d.add_sq0) * L1_SIZE
+        let ws0 = net.ft_weights[s0..(s0 + L1_SIZE)]
+        let wa0 = net.ft_weights[a0..(a0 + L1_SIZE)]
+        let j: u64 = 0
+        while j < L1_SIZE {
+            let v0 = std.simd.i16x8.load_slice(st.acc, src_off + j)
+            let v1 = std.simd.i16x8.load_slice(st.acc, src_off + j + 8)
+            let r0 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(v0, std.simd.i16x8.load_slice(ws0, j)), std.simd.i16x8.load_slice(wa0, j))
+            let r1 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(v1, std.simd.i16x8.load_slice(ws0, j + 8)), std.simd.i16x8.load_slice(wa0, j + 8))
+            std.simd.i16x8.store_slice(r0, mut st.acc, dst_off + j)
+            std.simd.i16x8.store_slice(r1, mut st.acc, dst_off + j + 8)
+            j += 16
+        }
+    } else if d.n_sub == 2 && d.n_add == 1 {
+        let s0 = feature_index(persp, ksq, d.sub_p0, d.sub_sq0) * L1_SIZE
+        let s1 = feature_index(persp, ksq, d.sub_p1, d.sub_sq1) * L1_SIZE
+        let a0 = feature_index(persp, ksq, d.add_p0, d.add_sq0) * L1_SIZE
+        let ws0 = net.ft_weights[s0..(s0 + L1_SIZE)]
+        let ws1 = net.ft_weights[s1..(s1 + L1_SIZE)]
+        let wa0 = net.ft_weights[a0..(a0 + L1_SIZE)]
+        let j: u64 = 0
+        while j < L1_SIZE {
+            let v0 = std.simd.i16x8.load_slice(st.acc, src_off + j)
+            let v1 = std.simd.i16x8.load_slice(st.acc, src_off + j + 8)
+            let t0 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(v0, std.simd.i16x8.load_slice(ws0, j)), std.simd.i16x8.load_slice(ws1, j))
+            let t1 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(v1, std.simd.i16x8.load_slice(ws0, j + 8)), std.simd.i16x8.load_slice(ws1, j + 8))
+            std.simd.i16x8.store_slice(std.simd.i16x8.wrapping_add(t0, std.simd.i16x8.load_slice(wa0, j)), mut st.acc, dst_off + j)
+            std.simd.i16x8.store_slice(std.simd.i16x8.wrapping_add(t1, std.simd.i16x8.load_slice(wa0, j + 8)), mut st.acc, dst_off + j + 8)
+            j += 16
+        }
+    } else if d.n_sub == 2 && d.n_add == 2 {
+        let s0 = feature_index(persp, ksq, d.sub_p0, d.sub_sq0) * L1_SIZE
+        let s1 = feature_index(persp, ksq, d.sub_p1, d.sub_sq1) * L1_SIZE
+        let a0 = feature_index(persp, ksq, d.add_p0, d.add_sq0) * L1_SIZE
+        let a1 = feature_index(persp, ksq, d.add_p1, d.add_sq1) * L1_SIZE
+        let ws0 = net.ft_weights[s0..(s0 + L1_SIZE)]
+        let ws1 = net.ft_weights[s1..(s1 + L1_SIZE)]
+        let wa0 = net.ft_weights[a0..(a0 + L1_SIZE)]
+        let wa1 = net.ft_weights[a1..(a1 + L1_SIZE)]
+        let j: u64 = 0
+        while j < L1_SIZE {
+            let v0 = std.simd.i16x8.load_slice(st.acc, src_off + j)
+            let t0 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(v0, std.simd.i16x8.load_slice(ws0, j)), std.simd.i16x8.load_slice(ws1, j))
+            let r0 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_add(t0, std.simd.i16x8.load_slice(wa0, j)), std.simd.i16x8.load_slice(wa1, j))
+            std.simd.i16x8.store_slice(r0, mut st.acc, dst_off + j)
+            j += 8
+        }
+    } else {
+        let j: u64 = 0
+        while j < L1_SIZE {
+            let v0 = std.simd.i16x8.load_slice(st.acc, src_off + j)
+            let v1 = std.simd.i16x8.load_slice(st.acc, src_off + j + 8)
+            std.simd.i16x8.store_slice(v0, mut st.acc, dst_off + j)
+            std.simd.i16x8.store_slice(v1, mut st.acc, dst_off + j + 8)
+            j += 16
+        }
+    }
+    st.computed[dst_ply * 2 + p_u64] = true
+}
+
+/// Lazily materialize `st.acc` for perspective `persp` at `ply` via incremental delta or refresh.
+@inline(always)
+priv fn ensure_perspective(
+    net: NnueNetwork,
+    b: regicide.core.board.Board,
+    mut st: NnueStack,
+    ply: u64,
+    persp: u8
+) {
+    let p_u64 = persp.to_u64()
+    if st.computed[ply * 2 + p_u64] {
+        return
+    }
+    let target_meta = king_persp_meta(persp, b.king_sq[p_u64])
+    // Walk back to the nearest computed ancestor; if king bucket/mirror changed anywhere, refresh!
+    let k = ply
+    let need_refresh = false
+    while k > 0 && !st.computed[k * 2 + p_u64] {
+        if st.king_meta[k * 2 + p_u64] != target_meta || st.king_meta[(k - 1) * 2 + p_u64] != target_meta {
+            need_refresh = true
+            break
+        }
+        k -= 1
+    }
+    if need_refresh || !st.computed[k * 2 + p_u64] || st.king_meta[k * 2 + p_u64] != target_meta {
+        refresh_perspective_simd(net, b, mut st, ply, persp)
+        return
+    }
+    // If more than 6 dirty plies accumulated, full refresh (~20 features) is faster than chaining
+    if ply - k > 6 {
+        refresh_perspective_simd(net, b, mut st, ply, persp)
+        return
+    }
+    let cur = k
+    while cur < ply {
+        apply_delta_simd(net, mut st, cur, cur + 1, persp)
+        cur += 1
+    }
+}
+
+/// Evaluate exact quantized SCReLU output from materialized accumulators using Apple M4 NEON `i16x8` + `madd`.
+/// Bit-for-bit identical to `eval_nnue_scalar_full`.
+@inline(never)
+@overflow(wrap)
+pub fn eval_nnue_simd_from_acc(
+    net: NnueNetwork,
+    acc: [i16],
+    us_off: u64,
+    them_off: u64,
+    ob: u64
+) -> i32 {
+    let zero = std.simd.i16x8.splat(0)
+    let qa_v = std.simd.i16x8.splat(255)
+    let w_us_base = ob * L1_SIZE * 2
+    let w_th_base = w_us_base + L1_SIZE
+
+    // Pre-slice once outside the loop so LLVM eliminates all inner-loop bounds checks!
+    let au = acc[us_off..(us_off + L1_SIZE)]
+    let at = acc[them_off..(them_off + L1_SIZE)]
+    let wu_s = net.out_weights[w_us_base..(w_us_base + L1_SIZE)]
+    let wt_s = net.out_weights[w_th_base..(w_th_base + L1_SIZE)]
+
+    let acc_u0 = std.simd.i32x4.splat(0)
+    let acc_u1 = std.simd.i32x4.splat(0)
+    let acc_t0 = std.simd.i32x4.splat(0)
+    let acc_t1 = std.simd.i32x4.splat(0)
+
+    let i: u64 = 0
+    while i < L1_SIZE {
+        // First 8 neurons (us & them)
+        let vu0 = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(au, i), zero), qa_v)
+        let wu0 = std.simd.i16x8.load_slice(wu_s, i)
+        let vwu0 = vu0 * wu0
+        acc_u0 = std.simd.i32x4.wrapping_add(acc_u0, std.simd.i16x8.madd(vwu0, vu0))
+
+        let vt0 = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(at, i), zero), qa_v)
+        let wt0 = std.simd.i16x8.load_slice(wt_s, i)
+        let vwt0 = vt0 * wt0
+        acc_t0 = std.simd.i32x4.wrapping_add(acc_t0, std.simd.i16x8.madd(vwt0, vt0))
+
+        // Second 8 neurons (2x unrolled for dual NEON execution pipelines on Apple M4)
+        let vu1 = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(au, i + 8), zero), qa_v)
+        let wu1 = std.simd.i16x8.load_slice(wu_s, i + 8)
+        let vwu1 = vu1 * wu1
+        acc_u1 = std.simd.i32x4.wrapping_add(acc_u1, std.simd.i16x8.madd(vwu1, vu1))
+
+        let vt1 = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(at, i + 8), zero), qa_v)
+        let wt1 = std.simd.i16x8.load_slice(wt_s, i + 8)
+        let vwt1 = vt1 * wt1
+        acc_t1 = std.simd.i32x4.wrapping_add(acc_t1, std.simd.i16x8.madd(vwt1, vt1))
+
+        i += 16
+    }
+
+    // Sum per-perspective separately in i32 (proven overflow-free) then widen to i64
+    let sum_u = std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(acc_u0, acc_u1)).to_i64()
+    let sum_t = std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(acc_t0, acc_t1)).to_i64()
+    let sum = sum_u + sum_t
+    let out_i64 = ((sum / QA.to_i64() + net.out_biases[ob].to_i64()) * SCALE.to_i64()) / (QA.to_i64() * QB.to_i64())
+    out_i64.to_i32()
+}
+
+/// Evaluate position at `ply` using lazy incremental accumulators + Apple M4 NEON SIMD.
+@inline(always)
+pub fn eval_nnue(
+    net: NnueNetwork,
+    b: regicide.core.board.Board,
+    mut st: NnueStack,
+    ply: u64
+) -> i32 {
+    ensure_perspective(net, b, mut st, ply, regicide.core.types.WHITE)
+    ensure_perspective(net, b, mut st, ply, regicide.core.types.BLACK)
+    let w_off = (ply * 2) * L1_SIZE
+    let b_off = (ply * 2 + 1) * L1_SIZE
+    let ob = output_bucket(b.occ[2])
+    if b.side == regicide.core.types.WHITE {
+        eval_nnue_simd_from_acc(net, st.acc, w_off, b_off, ob)
+    } else {
+        eval_nnue_simd_from_acc(net, st.acc, b_off, w_off, ob)
+    }
+}
+
+// ============================================================================
+// 3. Deterministic Checksum, Serialization, and Strict Binary Loader (.rnue)
+// ============================================================================
+
+@overflow(wrap)
+pub fn fnv1a_64(data: [u8], start: u64, end: u64) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    let i = start
+    while i < end {
+        h ^= data[i].to_u64()
+        h *= 0x0000_0100_0000_01B3
+        i += 1
+    }
+    h
+}
+
+@inline(always)
+priv fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+    buf.push(((v >> 16) & 0xFF).to_u8())
+    buf.push(((v >> 24) & 0xFF).to_u8())
+}
+
+@inline(always)
+priv fn push_u64_le(mut buf: Vec<u8>, v: u64) {
+    for s in 0..8 {
+        buf.push(((v >> (s * 8)) & 0xFF).to_u8())
+    }
+}
+
+@inline(always)
+priv fn push_i16_le(mut buf: Vec<u8>, v: i16) {
+    let u = v.to_u16()
+    buf.push((u & 0xFF).to_u8())
+    buf.push(((u >> 8) & 0xFF).to_u8())
+}
+
+@inline(always)
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+@inline(always)
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(data, off).to_u64()
+    let hi = read_u32_le(data, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+@inline(always)
+priv fn read_i16_le(data: [u8], off: u64) -> i16 {
+    let u = data[off].to_u16() | (data[off + 1].to_u16() << 8)
+    u.to_i16()
+}
+
+/// Serialize `NnueNetwork` into a checksummed `RNUE0001` byte buffer.
+pub fn serialize_rnue(net: NnueNetwork) -> Vec<u8> fails { NnueError } {
+    if net.ft_weights.len() != RNUE_FT_W_COUNT
+        || net.ft_biases.len() != L1_SIZE
+        || net.out_weights.len() != RNUE_OUT_W_COUNT
+        || net.out_biases.len() != NUM_OUT_BUCKETS {
+        fail NnueError.BadDimensions
+    }
+    for i in 0..RNUE_OUT_W_COUNT {
+        let w = net.out_weights[i]
+        if w < -MAX_OUT_WEIGHT || w > MAX_OUT_WEIGHT {
+            fail NnueError.WeightOutOfRange
+        }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(RNUE_TOTAL_BYTES)
+    // Header placeholder (64 bytes)
+    let magic: [u8; 8] = ['R', 'N', 'U', 'E', '0', '0', '0', '1']
+    for i in 0..8 { out.push(magic[i]) }
+    push_u32_le(mut out, RNUE_VERSION)
+    push_u32_le(mut out, NUM_KING_BUCKETS.to_u32())
+    push_u32_le(mut out, L1_SIZE.to_u32())
+    push_u32_le(mut out, NUM_OUT_BUCKETS.to_u32())
+    push_u32_le(mut out, QA.to_u32())
+    push_u32_le(mut out, QB.to_u32())
+    push_u32_le(mut out, SCALE.to_u32())
+    push_u32_le(mut out, 0u32) // flags
+    push_u64_le(mut out, 0u64) // checksum placeholder at offset 40
+    for _ in 0..16 { out.push(0u8) }
+
+    // Payload
+    for i in 0..RNUE_FT_W_COUNT { push_i16_le(mut out, net.ft_weights[i]) }
+    for i in 0..L1_SIZE { push_i16_le(mut out, net.ft_biases[i]) }
+    for i in 0..RNUE_OUT_W_COUNT { push_i16_le(mut out, net.out_weights[i]) }
+    for i in 0..NUM_OUT_BUCKETS { push_u32_le(mut out, net.out_biases[i].to_u32()) }
+
+    let csum = fnv1a_64(out, RNUE_HEADER_BYTES, out.len())
+    for s in 0..8 {
+        out[40 + s] = ((csum >> (s * 8)) & 0xFF).to_u8()
+    }
+    out
+}
+
+/// Strictly parse and validate a `RNUE0001` byte buffer (rejecting corrupt/truncated/incompatible data).
+pub fn deserialize_rnue(data: [u8]) -> NnueNetwork fails { NnueError } {
+    if data.len() < RNUE_HEADER_BYTES {
+        fail NnueError.Truncated
+    }
+    let magic: [u8; 8] = ['R', 'N', 'U', 'E', '0', '0', '0', '1']
+    for i in 0..8 {
+        if data[i] != magic[i] {
+            fail NnueError.BadMagic
+        }
+    }
+    let ver = read_u32_le(data, 8)
+    if ver != RNUE_VERSION {
+        fail NnueError.UnsupportedVersion
+    }
+    let kb = read_u32_le(data, 12).to_u64()
+    let l1 = read_u32_le(data, 16).to_u64()
+    let ob = read_u32_le(data, 20).to_u64()
+    if kb != NUM_KING_BUCKETS || l1 != L1_SIZE || ob != NUM_OUT_BUCKETS {
+        fail NnueError.BadDimensions
+    }
+    let qa = read_u32_le(data, 24).to_i32()
+    let qb = read_u32_le(data, 28).to_i32()
+    let sc = read_u32_le(data, 32).to_i32()
+    if qa != QA || qb != QB || sc != SCALE {
+        fail NnueError.BadQuantization
+    }
+    if data.len() != RNUE_TOTAL_BYTES {
+        fail NnueError.Truncated
+    }
+    let expected_csum = read_u64_le(data, 40)
+    let actual_csum = fnv1a_64(data, RNUE_HEADER_BYTES, data.len())
+    if actual_csum != expected_csum {
+        fail NnueError.ChecksumMismatch
+    }
+
+    let off = RNUE_HEADER_BYTES
+    let ft_weights: Vec<i16> = Vec.with_capacity(RNUE_FT_W_COUNT)
+    for _ in 0..RNUE_FT_W_COUNT {
+        ft_weights.push(read_i16_le(data, off))
+        off += 2
+    }
+    let ft_biases: Vec<i16> = Vec.with_capacity(L1_SIZE)
+    for _ in 0..L1_SIZE {
+        ft_biases.push(read_i16_le(data, off))
+        off += 2
+    }
+    let out_weights: Vec<i16> = Vec.with_capacity(RNUE_OUT_W_COUNT)
+    for _ in 0..RNUE_OUT_W_COUNT {
+        let w = read_i16_le(data, off)
+        if w < -MAX_OUT_WEIGHT || w > MAX_OUT_WEIGHT {
+            fail NnueError.WeightOutOfRange
+        }
+        out_weights.push(w)
+        off += 2
+    }
+    let out_biases: Vec<i32> = Vec.with_capacity(NUM_OUT_BUCKETS)
+    for _ in 0..NUM_OUT_BUCKETS {
+        out_biases.push(read_u32_le(data, off).to_i32())
+        off += 4
+    }
+
+    NnueNetwork {
+        ft_weights,
+        ft_biases,
+        out_weights,
+        out_biases,
+        checksum: actual_csum,
+    }
+}
+
+/// Save a `NnueNetwork` to disk in `.rnue` format.
+pub fn save_rnue_file(path: str, net: NnueNetwork) needs { std.sys.Fs } fails { NnueError } {
+    let bytes = serialize_rnue(net)?
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => { fail NnueError.Io },
+    }
+}
+
+/// Load and strictly validate a `.rnue` file from disk.
+pub fn load_rnue_file(path: str) -> NnueNetwork needs { std.sys.Fs } fails { NnueError } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => { fail NnueError.Io },
+    }
+    deserialize_rnue(bytes)?
+}
+
+/// Deterministic PRNG network constructor for exact differential verification & micro-benchmarks.
+@overflow(wrap)
+pub fn NnueNetwork.seeded_synthetic(seed: u64) -> NnueNetwork {
+    let state = seed ^ 0x9E37_79B9_7F4A_7C15
+    let ft_weights: Vec<i16> = Vec.with_capacity(RNUE_FT_W_COUNT)
+    for _ in 0..RNUE_FT_W_COUNT {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let v = (((state >> 48) & 255).to_i32() - 128).to_i16()
+        ft_weights.push(v)
+    }
+    let ft_biases: Vec<i16> = Vec.with_capacity(L1_SIZE)
+    for _ in 0..L1_SIZE {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let v = (((state >> 48) & 127).to_i32() - 32).to_i16()
+        ft_biases.push(v)
+    }
+    let out_weights: Vec<i16> = Vec.with_capacity(RNUE_OUT_W_COUNT)
+    for _ in 0..RNUE_OUT_W_COUNT {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let v = (((state >> 48) % 251).to_i32() - 125).to_i16()
+        out_weights.push(v)
+    }
+    let out_biases: Vec<i32> = Vec.with_capacity(NUM_OUT_BUCKETS)
+    for _ in 0..NUM_OUT_BUCKETS {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let v = ((state >> 48) & 1023).to_i32() - 512
+        out_biases.push(v)
+    }
+    NnueNetwork {
+        ft_weights,
+        ft_biases,
+        out_weights,
+        out_biases,
+        checksum: 0,
+    }
+}
