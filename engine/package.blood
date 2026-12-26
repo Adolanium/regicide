@@ -1,0 +1,8 @@
+Package {
+    name: "regicide"
+    entry: "regicide.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "core", caps: [.Fs, .Clock, .Scheduler] }
+    ]
+}

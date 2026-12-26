@@ -1,0 +1,59 @@
+namespace regicide.core.probe
+
+test "bitops wrapping and bit manipulation" {
+    let x: u64 = 0x8000_0000_0000_0001
+    assert x.popcount() == 2
+    assert x.trailing_zeros() == 0
+    assert x.leading_zeros() == 0
+    assert x.clear_lowest() == 0x8000_0000_0000_0000
+    assert x.clear_lowest().trailing_zeros() == 63
+    let r = probe_bitops_kernel(0x1234_5678_9ABC_DEF0, 256)
+    assert r == probe_bitops_kernel(0x1234_5678_9ABC_DEF0, 256)
+}
+
+test "fixed buffer zero heap allocation" {
+    let _ = probe_fixed_buf_kernel(1)
+    let before = std.perf.heap_allocs()
+    let got = probe_fixed_buf_kernel(42)
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert got == probe_fixed_buf_kernel(42)
+}
+
+test "simd i16 madd and i8 sdot match scalar oracle" {
+    let acc16: [i16; 256] = [0; 256]
+    let w16: [i16; 256] = [0; 256]
+    let in8: [i8; 256] = [0; 256]
+    let w8: [i8; 256] = [0; 256]
+    for i in 0..256 {
+        let si = i.to_i64()
+        acc16[i] = ((si * 23 - 100) % 350 - 50).to_i16()
+        w16[i] = ((si * 19 - 50) % 120 - 60).to_i16()
+        in8[i] = ((si * 5) % 125).to_i8()
+        w8[i] = ((si * 13) % 125 - 62).to_i8()
+    }
+    assert probe_nnue_i16_simd(acc16, w16, 256) == probe_nnue_i16_scalar(acc16, w16, 256)
+    assert probe_nnue_i8_sdot(in8, w8, 256) == probe_nnue_i8_scalar(in8, w8, 256)
+    // Non-multiple tail check
+    assert probe_nnue_i16_simd(acc16, w16, 253) == probe_nnue_i16_scalar(acc16, w16, 253)
+    assert probe_nnue_i8_sdot(in8, w8, 251) == probe_nnue_i8_scalar(in8, w8, 251)
+}
+
+test "full release probe with pool tasks atomics and cancellation" {
+    provide { std.tasks.PoolTasks } {
+        let rep = run_probe()
+        assert rep.alloc_delta == 0
+        assert rep.atomic_sum == 10000
+        assert rep.cancel_observed
+        assert rep.simd_i16_match
+        assert rep.simd_sdot_match
+    }
+}
+
+test "stdio flush capture" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.write_out("readyok\n")?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "readyok\n"
+    }
+}

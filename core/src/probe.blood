@@ -1,0 +1,211 @@
+namespace regicide.core.probe
+
+/// Report summarizing all release-mode M4 primitive probe results.
+@derive(Copy, Eq, Show)
+pub struct ProbeReport {
+    pub bitops_checksum: u64
+    pub fixed_buf_checksum: u64
+    pub alloc_delta: u64
+    pub monotonic_delta_ns: u64
+    pub atomic_sum: u64
+    pub cancel_observed: bool
+    pub simd_i16_match: bool
+    pub simd_sdot_match: bool
+    pub simd_checksum: i32
+}
+
+/// Hot 64-bit bitboard operation kernel inspected via ARM64 disassembly.
+@inline(never)
+@overflow(wrap)
+pub fn probe_bitops_kernel(seed: u64, iters: u64) -> u64 {
+    let acc: u64 = seed
+    let bb: u64 = seed ^ 0x9E37_79B9_7F4A_7C15
+    for i in 0..iters {
+        bb = (bb * 6364136223846793005) + 1442695040888963407
+        let pc = bb.popcount()
+        let tz = if bb != 0 { bb.trailing_zeros() } else { 64 }
+        let lz = if bb != 0 { bb.leading_zeros() } else { 64 }
+        let cleared = bb.clear_lowest()
+        let sh = (i & 63)
+        let rot = (cleared << sh) ^ (cleared >> (63 - sh))
+        acc = acc ^ (pc + tz + lz) ^ rot
+    }
+    acc
+}
+
+/// Fixed-array bitboard loop verified for zero heap allocations.
+@inline(never)
+@overflow(wrap)
+pub fn probe_fixed_buf_kernel(seed: u64) -> u64 {
+    let table: [u64; 64] = [0; 64]
+    let x: u64 = seed ^ 0xA076_1D64_78BD_642F
+    for sq in 0..64 {
+        x = (x * 0x2545_F491_4F6C_DD1D) ^ (x >> 32)
+        table[sq] = x | (1u64 << sq)
+    }
+    let acc: u64 = 0
+    for sq in 0..64 {
+        let mask = table[sq]
+        let cur = mask
+        while cur != 0 {
+            let lsb = cur.trailing_zeros()
+            acc += table[lsb] ^ sq
+            cur = cur.clear_lowest()
+        }
+    }
+    acc
+}
+
+/// Scalar reference for clamped i16 affine dot (CReLU-like NNUE primitive).
+@inline(never)
+@overflow(wrap)
+pub fn probe_nnue_i16_scalar(acc: [i16], weights: [i16], len: u64) -> i32 {
+    let sum: i32 = 0
+    for i in 0..len {
+        let a = acc[i]
+        let clamped: i16 = if a < 0 { 0 } else if a > 255 { 255 } else { a }
+        sum += clamped.to_i32() * weights[i].to_i32()
+    }
+    sum
+}
+
+/// SIMD i16x8 madd kernel inspected via ARM64 disassembly.
+@inline(never)
+@overflow(wrap)
+pub fn probe_nnue_i16_simd(acc: [i16], weights: [i16], len: u64) -> i32 {
+    let zero = std.simd.i16x8.splat(0)
+    let hi = std.simd.i16x8.splat(255)
+    let vsum = std.simd.i32x4.splat(0)
+    let i: u64 = 0
+    while i + 8 <= len {
+        let va = std.simd.i16x8.load_slice(acc, i)
+        let clamped = std.simd.i16x8.min(std.simd.i16x8.max(va, zero), hi)
+        let vw = std.simd.i16x8.load_slice(weights, i)
+        let prod = std.simd.i16x8.madd(clamped, vw)
+        vsum = std.simd.i32x4.wrapping_add(vsum, prod)
+        i += 8
+    }
+    let total = std.simd.i32x4.reduce_add(vsum)
+    while i < len {
+        let a = acc[i]
+        let c: i16 = if a < 0 { 0 } else if a > 255 { 255 } else { a }
+        total += c.to_i32() * weights[i].to_i32()
+        i += 1
+    }
+    total
+}
+
+/// Scalar reference for int8 dot product (second-layer NNUE primitive).
+@inline(never)
+@overflow(wrap)
+pub fn probe_nnue_i8_scalar(inp: [i8], weights: [i8], len: u64) -> i32 {
+    let sum: i32 = 0
+    for i in 0..len {
+        sum += inp[i].to_i32() * weights[i].to_i32()
+    }
+    sum
+}
+
+/// SIMD i8x16 sdot kernel inspected via ARM64 NEON SDOT disassembly.
+@inline(never)
+@overflow(wrap)
+pub fn probe_nnue_i8_sdot(inp: [i8], weights: [i8], len: u64) -> i32 {
+    let vacc = std.simd.i32x4.splat(0)
+    let i: u64 = 0
+    while i + 16 <= len {
+        let va = std.simd.i8x16.load_slice(inp, i)
+        let vw = std.simd.i8x16.load_slice(weights, i)
+        vacc = std.simd.i8x16.sdot(vacc, va, vw)
+        i += 16
+    }
+    let total = std.simd.i32x4.reduce_add(vacc)
+    while i < len {
+        total += inp[i].to_i32() * weights[i].to_i32()
+        i += 1
+    }
+    total
+}
+
+/// Worker helper for atomic increment + cancellation probe.
+priv fn atomic_cancel_worker(
+    counter: std.sync.Atomic<u64>,
+    cancel: std.tasks.CancelSource,
+    worker_id: u64,
+    steps: u64
+) -> bool {
+    let saw_cancel = false
+    for i in 0..steps {
+        let _ = counter.fetch_add(1, std.sync.Ordering.Relaxed)
+        if worker_id == 0 && i == steps / 2 {
+            cancel.cancel()
+        }
+        if cancel.is_cancelled() {
+            saw_cancel = true
+        }
+    }
+    saw_cancel
+}
+
+/// Run the full M4 primitive probe suite.
+pub fn run_probe() -> ProbeReport needs { std.tasks.Tasks } {
+    // 1. Hot bitboard ops + monotonic clock timing
+    let t0 = std.perf.now_ns()
+    let bitops_checksum = probe_bitops_kernel(0x1234_5678_9ABC_DEF0, 2048).black_box()
+    let t1 = std.perf.now_ns()
+    let monotonic_delta_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+
+    // 2. Fixed-buffer zero-allocation check (warm once, then measure delta)
+    let _ = probe_fixed_buf_kernel(0xDEAD_BEEF_CAFE_BABE).black_box()
+    let alloc_before = std.perf.heap_allocs()
+    let fixed_buf_checksum = probe_fixed_buf_kernel(0xCAFE_BABE_1337_4242).black_box()
+    let alloc_after = std.perf.heap_allocs()
+    let alloc_delta = alloc_after - alloc_before
+
+    // 3. Atomic operations + scoped worker cancellation
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let cancel: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let c0 = cancel.share()
+    let c1 = cancel.share()
+    let saw_a = false
+    let saw_b = false
+    scope {
+        let t_a = fork { atomic_cancel_worker(counter, c0, 0, 5000) }
+        let t_b = fork { atomic_cancel_worker(counter, c1, 1, 5000) }
+        saw_a = std.tasks.Task.join_ok(move t_a)
+        saw_b = std.tasks.Task.join_ok(move t_b)
+    }
+    let atomic_sum = counter.load(std.sync.Ordering.Acquire)
+    let cancel_observed = cancel.is_cancelled() && (saw_a || saw_b)
+    std.tasks.CancelSource.close(move c0)
+    std.tasks.CancelSource.close(move c1)
+    std.tasks.CancelSource.close(move cancel)
+
+    // 4. SIMD probes vs scalar oracles
+    let acc16: [i16; 256] = [0; 256]
+    let w16: [i16; 256] = [0; 256]
+    let in8: [i8; 256] = [0; 256]
+    let w8: [i8; 256] = [0; 256]
+    for i in 0..256 {
+        let si = i.to_i64()
+        acc16[i] = ((si * 17 - 90) % 340 - 40).to_i16()
+        w16[i] = ((si * 13 - 64) % 127 - 63).to_i16()
+        in8[i] = ((si * 7) % 120).to_i8()
+        w8[i] = ((si * 11) % 127 - 63).to_i8()
+    }
+    let ref16 = probe_nnue_i16_scalar(acc16, w16, 256)
+    let simd16 = probe_nnue_i16_simd(acc16, w16, 256)
+    let ref8 = probe_nnue_i8_scalar(in8, w8, 256)
+    let simd8 = probe_nnue_i8_sdot(in8, w8, 256)
+
+    ProbeReport {
+        bitops_checksum,
+        fixed_buf_checksum,
+        alloc_delta,
+        monotonic_delta_ns,
+        atomic_sum,
+        cancel_observed,
+        simd_i16_match: ref16 == simd16,
+        simd_sdot_match: ref8 == simd8,
+        simd_checksum: simd16.wrapping_add(simd8),
+    }
+}
