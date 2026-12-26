@@ -1,0 +1,228 @@
+namespace regicide.core.types
+
+// Square mapping: Little-Endian Rank-File (LERF)
+// sq = rank * 8 + file, where file 0..7 = a..h and rank 0..7 = 1..8.
+// a1 = 0, h1 = 7, a8 = 56, h8 = 63, NO_SQ = 64.
+
+pub const NUM_SQUARES: u64 = 64
+pub const NO_SQ: u8 = 64
+
+pub const WHITE: u8 = 0
+pub const BLACK: u8 = 1
+
+pub const PT_PAWN: u8 = 0
+pub const PT_KNIGHT: u8 = 1
+pub const PT_BISHOP: u8 = 2
+pub const PT_ROOK: u8 = 3
+pub const PT_QUEEN: u8 = 4
+pub const PT_KING: u8 = 5
+pub const PT_NONE: u8 = 6
+
+// Colored piece indices (0..11), EMPTY = 12.
+pub const WP: u8 = 0
+pub const WN: u8 = 1
+pub const WB: u8 = 2
+pub const WR: u8 = 3
+pub const WQ: u8 = 4
+pub const WK: u8 = 5
+pub const BP: u8 = 6
+pub const BN: u8 = 7
+pub const BB: u8 = 8
+pub const BR: u8 = 9
+pub const BQ: u8 = 10
+pub const BK: u8 = 11
+pub const EMPTY: u8 = 12
+
+// Castling rights bitmask.
+pub const CASTLE_WK: u8 = 1
+pub const CASTLE_WQ: u8 = 2
+pub const CASTLE_BK: u8 = 4
+pub const CASTLE_BQ: u8 = 8
+pub const CASTLE_ALL: u8 = 15
+
+// Explicit search/move/score bounds.
+pub const MAX_PLY: u64 = 128
+pub const MAX_MOVES: u64 = 256
+pub const SCORE_INF: i32 = 32000
+pub const SCORE_MATE: i32 = 31000
+pub const SCORE_MATE_BOUND: i32 = 30000
+pub const SCORE_NONE: i32 = 32001
+
+// Packed Move encoding (u32):
+// bits 0..5:   from square (0..63)
+// bits 6..11:  to square (0..63)
+// bits 12..15: move flags
+pub const MOVE_NONE: u32 = 0
+
+pub const FLAG_QUIET: u32 = 0
+pub const FLAG_DOUBLE_PAWN: u32 = 1
+pub const FLAG_KING_CASTLE: u32 = 2
+pub const FLAG_QUEEN_CASTLE: u32 = 3
+pub const FLAG_CAPTURE: u32 = 4
+pub const FLAG_EP_CAPTURE: u32 = 5
+pub const FLAG_PROMO_N: u32 = 8
+pub const FLAG_PROMO_B: u32 = 9
+pub const FLAG_PROMO_R: u32 = 10
+pub const FLAG_PROMO_Q: u32 = 11
+pub const FLAG_PROMO_CAP_N: u32 = 12
+pub const FLAG_PROMO_CAP_B: u32 = 13
+pub const FLAG_PROMO_CAP_R: u32 = 14
+pub const FLAG_PROMO_CAP_Q: u32 = 15
+
+pub const FILE_A: u64 = 0x0101_0101_0101_0101
+pub const FILE_H: u64 = 0x8080_8080_8080_8080
+pub const RANK_1: u64 = 0x0000_0000_0000_00FF
+pub const RANK_2: u64 = 0x0000_0000_0000_FF00
+pub const RANK_4: u64 = 0x0000_0000_FF00_0000
+pub const RANK_5: u64 = 0x0000_00FF_0000_0000
+pub const RANK_7: u64 = 0x00FF_0000_0000_0000
+pub const RANK_8: u64 = 0xFF00_0000_0000_0000
+
+pub const LIGHT_SQUARES: u64 = 0x55AA_55AA_55AA_55AA
+pub const DARK_SQUARES: u64 = 0xAA55_AA55_AA55_AA55
+
+pub const STARTPOS_FEN: str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+pub const KIWIPETE_FEN: str = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
+
+@inline(always)
+pub fn flip_color(c: u8) -> u8 {
+    c ^ 1
+}
+
+@inline(always)
+pub fn make_piece(color: u8, pt: u8) -> u8 {
+    color * 6 + pt
+}
+
+@inline(always)
+pub fn piece_color(p: u8) -> u8 {
+    if p < 6 { WHITE } else { BLACK }
+}
+
+@inline(always)
+pub fn piece_type(p: u8) -> u8 {
+    if p < 6 { p } else if p < 12 { p - 6 } else { PT_NONE }
+}
+
+@inline(always)
+pub fn sq_file(sq: u8) -> u8 {
+    sq & 7
+}
+
+@inline(always)
+pub fn sq_rank(sq: u8) -> u8 {
+    sq >> 3
+}
+
+@inline(always)
+pub fn make_sq(file: u8, rank: u8) -> u8 {
+    (rank << 3) | file
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn sq_bb(sq: u8) -> u64 {
+    1u64 << sq
+}
+
+@inline(always)
+pub fn make_move(from: u8, to: u8, flags: u32) -> u32 {
+    from.to_u32() | (to.to_u32() << 6) | (flags << 12)
+}
+
+@inline(always)
+pub fn move_from(m: u32) -> u8 {
+    (m & 63).to_u8()
+}
+
+@inline(always)
+pub fn move_to(m: u32) -> u8 {
+    ((m >> 6) & 63).to_u8()
+}
+
+@inline(always)
+pub fn move_flags(m: u32) -> u32 {
+    (m >> 12) & 15
+}
+
+@inline(always)
+pub fn move_is_capture(m: u32) -> bool {
+    (move_flags(m) & 4) != 0
+}
+
+@inline(always)
+pub fn move_is_promo(m: u32) -> bool {
+    (move_flags(m) & 8) != 0
+}
+
+@inline(always)
+pub fn move_promo_pt(m: u32) -> u8 {
+    let f = move_flags(m) & 3
+    f.to_u8() + 1
+}
+
+/// Format a move in canonical UCI coordinate notation (e.g. "e2e4", "e7e8q").
+pub fn move_to_uci(m: u32) -> str {
+    if m == MOVE_NONE {
+        return "0000"
+    }
+    let from = move_from(m)
+    let to = move_to(m)
+    let b = std.bytes.Bytes.with_capacity(5)
+    b.push_byte('a' + sq_file(from))
+    b.push_byte('1' + sq_rank(from))
+    b.push_byte('a' + sq_file(to))
+    b.push_byte('1' + sq_rank(to))
+    if move_is_promo(m) {
+        let pt = move_promo_pt(m)
+        let ch: u8 = if pt == PT_KNIGHT {
+            'n'
+        } else if pt == PT_BISHOP {
+            'b'
+        } else if pt == PT_ROOK {
+            'r'
+        } else {
+            'q'
+        }
+        b.push_byte(ch)
+    }
+    std.bytes.Bytes.into_str(move b) ?? "0000"
+}
+
+/// Format a square as algebraic coordinates ("a1".."h8", or "-").
+pub fn sq_to_str(sq: u8) -> str {
+    if sq >= 64 {
+        return "-"
+    }
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_byte('a' + sq_file(sq))
+    b.push_byte('1' + sq_rank(sq))
+    std.bytes.Bytes.into_str(move b) ?? "-"
+}
+
+/// Fixed-capacity stack move list (zero heap allocations).
+pub struct MoveList {
+    pub moves: [u32; 256]
+    pub count: u64
+}
+
+pub fn MoveList.new() -> MoveList {
+    MoveList {
+        moves: [0; 256],
+        count: 0,
+    }
+}
+
+@inline(always)
+pub fn MoveList.push(mut list: MoveList, m: u32) {
+    let idx = list.count
+    if idx < MAX_MOVES {
+        list.moves[idx] = m
+        list.count = idx + 1
+    }
+}
+
+@inline(always)
+pub fn MoveList.clear(mut list: MoveList) {
+    list.count = 0
+}

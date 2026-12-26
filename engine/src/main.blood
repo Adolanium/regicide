@@ -1,5 +1,150 @@
 namespace regicide
 
+priv fn write_stdout(s: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn resolve_fen_arg(arg: str) -> str {
+    if arg == "startpos" {
+        regicide.core.types.STARTPOS_FEN
+    } else if arg == "kiwipete" {
+        regicide.core.types.KIWIPETE_FEN
+    } else {
+        arg.clone()
+    }
+}
+
+priv fn run_perft_cli(fen_arg: str, depth_arg: str, use_divide: bool) -> u8 needs { std.sys.Stdio } {
+    let depth = try {
+        std.num.parse_u64(depth_arg)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            std.sys.Stdio.eprintln("error: invalid depth")
+            return 2
+        },
+    }
+    let fen = resolve_fen_arg(fen_arg)
+    let t = regicide.core.board.Tables.new()
+    let b = try {
+        regicide.core.board.Board.from_fen(fen, t)?
+    } catch {
+        regicide.core.board.FenError.BadFieldCount
+        | regicide.core.board.FenError.BadRankCount
+        | regicide.core.board.FenError.BadRankWidth
+        | regicide.core.board.FenError.BadPieceChar
+        | regicide.core.board.FenError.BadKingCount
+        | regicide.core.board.FenError.PawnOnBackRank
+        | regicide.core.board.FenError.BadSide
+        | regicide.core.board.FenError.BadCastling
+        | regicide.core.board.FenError.BadEnPassant
+        | regicide.core.board.FenError.BadHalfmove
+        | regicide.core.board.FenError.BadFullmove
+        | regicide.core.board.FenError.OpponentInCheck => {
+            std.sys.Stdio.eprintln("error: invalid FEN")
+            return 2
+        },
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    let t0 = std.perf.now_ns()
+    let total: u64 = 0
+    if use_divide {
+        let rows = regicide.core.movegen.divide(mut b, t, depth.to_u32())
+        for i in 0..rows.len() {
+            let (mv, cnt) = rows[i]
+            out.push_str(regicide.core.types.move_to_uci(mv))
+            out.push_str(": ")
+            out.push_u64(cnt)
+            out.push_byte('\n')
+            total += cnt
+        }
+    } else {
+        total = regicide.core.movegen.perft(mut b, t, depth.to_u32())
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let ms = if elapsed_ns / 1_000_000 > 0 { elapsed_ns / 1_000_000 } else { 1 }
+    let nps = if elapsed_ns > 0 { (total * 1_000_000_000) / elapsed_ns } else { 0 }
+    out.push_str("nodes=")
+    out.push_u64(total)
+    out.push_str(" time_ms=")
+    out.push_u64(ms)
+    out.push_str(" nps=")
+    out.push_u64(nps)
+    out.push_byte('\n')
+    if write_stdout(out) { 0 } else { 1 }
+}
+
+priv fn run_bench_sliding() -> u8 needs { std.sys.Stdio } {
+    let t0_hq = std.perf.now_ns()
+    let t = regicide.core.board.Tables.new()
+    let hq_init_us = (std.perf.now_ns() - t0_hq) / 1000
+    let t0_mag = std.perf.now_ns()
+    let m = regicide.core.attacks.MagicTables.new()
+    let mag_init_us = (std.perf.now_ns() - t0_mag) / 1000
+    let b = try {
+        regicide.core.board.Board.from_fen(regicide.core.types.KIWIPETE_FEN, t)?
+    } catch {
+        regicide.core.board.FenError.BadFieldCount
+        | regicide.core.board.FenError.BadRankCount
+        | regicide.core.board.FenError.BadRankWidth
+        | regicide.core.board.FenError.BadPieceChar
+        | regicide.core.board.FenError.BadKingCount
+        | regicide.core.board.FenError.PawnOnBackRank
+        | regicide.core.board.FenError.BadSide
+        | regicide.core.board.FenError.BadCastling
+        | regicide.core.board.FenError.BadEnPassant
+        | regicide.core.board.FenError.BadHalfmove
+        | regicide.core.board.FenError.BadFullmove
+        | regicide.core.board.FenError.OpponentInCheck => { return 2 },
+    }
+    // Warmup
+    let _ = regicide.core.movegen.perft(mut b, t, 4)
+    let _ = regicide.core.movegen.perft_magic(mut b, t, m, 4)
+
+    let best_hq_ns: u64 = std.u64.MAX
+    let best_magic_ns: u64 = std.u64.MAX
+    let n_hq: u64 = 0
+    let n_magic: u64 = 0
+    for _ in 0..3 {
+        let t1 = std.perf.now_ns()
+        n_hq = regicide.core.movegen.perft(mut b, t, 5)
+        let d1 = std.perf.now_ns() - t1
+        if d1 < best_hq_ns { best_hq_ns = d1 }
+
+        let t2 = std.perf.now_ns()
+        n_magic = regicide.core.movegen.perft_magic(mut b, t, m, 5)
+        let d2 = std.perf.now_ns() - t2
+        if d2 < best_magic_ns { best_magic_ns = d2 }
+    }
+
+    let nps_hq = if best_hq_ns > 0 { (n_hq * 1_000_000_000) / best_hq_ns } else { 0 }
+    let nps_magic = if best_magic_ns > 0 { (n_magic * 1_000_000_000) / best_magic_ns } else { 0 }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("hq_init_us=")
+    out.push_u64(hq_init_us)
+    out.push_str(" magic_init_us=")
+    out.push_u64(mag_init_us)
+    out.push_str("\nkiwipete_d5_hq    nodes=")
+    out.push_u64(n_hq)
+    out.push_str(" time_ms=")
+    out.push_u64(best_hq_ns / 1_000_000)
+    out.push_str(" nps=")
+    out.push_u64(nps_hq)
+    out.push_str("\nkiwipete_d5_magic nodes=")
+    out.push_u64(n_magic)
+    out.push_str(" time_ms=")
+    out.push_u64(best_magic_ns / 1_000_000)
+    out.push_str(" nps=")
+    out.push_u64(nps_magic)
+    out.push_byte('\n')
+    if write_stdout(out) && n_magic == 193690690 && n_hq == 193690690 { 0 } else { 1 }
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
     if args.len() > 0 && args[0] == "--probe" {
@@ -25,21 +170,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         out.push_str("\nsimd_checksum=")
         out.push_i64(rep.simd_checksum.to_i64())
         out.push_str("\n")
-        try {
-            std.sys.Stdio.write_out(out)?
-        } catch {
-            std.sys.IoError { .. } => { return 1 }
+        if !write_stdout(out) {
+            return 1
         }
         if rep.alloc_delta == 0 && rep.atomic_sum == 10000 && rep.cancel_observed && rep.simd_i16_match && rep.simd_sdot_match {
             return 0
         }
         return 1
     }
-    let v = regicide.core.version()
-    try {
-        std.sys.Stdio.write_out("regicide $v\n")?
-    } catch {
-        std.sys.IoError { .. } => { return 1 }
+    if args.len() >= 3 && args[0] == "--perft" {
+        return run_perft_cli(args[1], args[2], false)
     }
-    0
+    if args.len() >= 3 && args[0] == "--divide" {
+        return run_perft_cli(args[1], args[2], true)
+    }
+    if args.len() >= 1 && args[0] == "--bench-sliding" {
+        return run_bench_sliding()
+    }
+    let v = regicide.core.version()
+    if write_stdout("regicide $v\n") { 0 } else { 1 }
 }

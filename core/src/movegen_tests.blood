@@ -1,0 +1,306 @@
+namespace regicide.core.movegen
+
+@overflow(wrap)
+priv fn lcg(mut s: u64) -> u64 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    s
+}
+
+priv fn sorted_moves(list: regicide.core.types.MoveList) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(list.count)
+    for i in 0..list.count {
+        out.push(list.moves[i])
+    }
+    out.sort()
+    out
+}
+
+priv fn moves_equal(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "sliding attacks ray equals hq equals blood magic on all 64 squares" {
+    let t = regicide.core.board.Tables.new()
+    let m = regicide.core.attacks.MagicTables.new()
+    let rng: u64 = 0xCAFE_BABE_DEAD_BEEF
+    for sq in 0..64 {
+        let s = sq.to_u8()
+        // Empty and full occupancy
+        assert t.attacks.bishop(s, 0) == regicide.core.attacks.attacks_ray_bishop(s, 0)
+        assert m.bishop(s, 0) == regicide.core.attacks.attacks_ray_bishop(s, 0)
+        assert t.attacks.rook(s, 0) == regicide.core.attacks.attacks_ray_rook(s, 0)
+        assert m.rook(s, 0) == regicide.core.attacks.attacks_ray_rook(s, 0)
+
+        let full: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        assert t.attacks.bishop(s, full) == regicide.core.attacks.attacks_ray_bishop(s, full)
+        assert m.bishop(s, full) == regicide.core.attacks.attacks_ray_bishop(s, full)
+        assert t.attacks.rook(s, full) == regicide.core.attacks.attacks_ray_rook(s, full)
+        assert m.rook(s, full) == regicide.core.attacks.attacks_ray_rook(s, full)
+
+        // 256 random sparse & dense occupancies per square
+        for k in 0..256 {
+            let r1 = lcg(mut rng)
+            let r2 = lcg(mut rng)
+            let occ = if (k & 1) == 0 { r1 & r2 } else { r1 }
+            let rb = regicide.core.attacks.attacks_ray_bishop(s, occ)
+            let rr = regicide.core.attacks.attacks_ray_rook(s, occ)
+            assert t.attacks.bishop(s, occ) == rb
+            assert m.bishop(s, occ) == rb
+            assert t.attacks.rook(s, occ) == rr
+            assert m.rook(s, occ) == rr
+        }
+    }
+}
+
+test "strict fen parsing round trip and malformed rejections" {
+    let t = regicide.core.board.Tables.new()
+    let b = regicide.core.board.Board.from_fen(regicide.core.types.STARTPOS_FEN, t)?
+    assert b.to_fen() == regicide.core.types.STARTPOS_FEN
+    let k = regicide.core.board.Board.from_fen(regicide.core.types.KIWIPETE_FEN, t)?
+    assert k.to_fen() == regicide.core.types.KIWIPETE_FEN
+
+    let bad_fens: [str; 12] = [
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0",
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP w KQkq - 0 1",
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPX/RNBQKBNR w KQkq - 0 1",
+        "rnbq1bnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "Pnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR x KQkq - 0 1",
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQKk - 0 1",
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq e4 0 1",
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - -1 1",
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 0",
+        "4k3/8/8/8/8/8/4R3/4K3 w - - 0 1"
+    ]
+    for i in 0..12 {
+        let failed = try {
+            let _ = regicide.core.board.Board.from_fen(bad_fens[i], t)?
+            false
+        } catch {
+            regicide.core.board.FenError.BadFieldCount
+            | regicide.core.board.FenError.BadRankCount
+            | regicide.core.board.FenError.BadRankWidth
+            | regicide.core.board.FenError.BadPieceChar
+            | regicide.core.board.FenError.BadKingCount
+            | regicide.core.board.FenError.PawnOnBackRank
+            | regicide.core.board.FenError.BadSide
+            | regicide.core.board.FenError.BadCastling
+            | regicide.core.board.FenError.BadEnPassant
+            | regicide.core.board.FenError.BadHalfmove
+            | regicide.core.board.FenError.BadFullmove
+            | regicide.core.board.FenError.OpponentInCheck => true,
+        }
+        assert failed
+    }
+}
+
+test "special chess rules rook capture ep pin double check promotions and draws" {
+    let t = regicide.core.board.Tables.new()
+
+    // 1. Capturing opponent rook on h8 removes black kingside castling right
+    let b1 = regicide.core.board.Board.from_fen("r3k2r/8/8/8/8/8/1B6/4K3 w kq - 0 1", t)?
+    let mv_cap_rook = parse_uci_move(b1, t, "b2h8")
+    assert mv_cap_rook is .Some(_)
+    if mv_cap_rook is .Some(m) {
+        b1.make_move(t, m)
+        assert b1.castling == regicide.core.types.CASTLE_BQ
+        let (h, ph) = b1.compute_hashes(t)
+        assert b1.hash == h && b1.pawn_hash == ph
+        b1.unmake_move()
+        assert b1.castling == (regicide.core.types.CASTLE_BK | regicide.core.types.CASTLE_BQ)
+    }
+
+    // 2. En passant horizontal discovered check pin must be illegal AND not hashed into Zobrist key
+    let b2 = regicide.core.board.Board.from_fen("8/8/8/K2pP2r/8/8/8/7k w - d6 0 1", t)?
+    assert !b2.has_legal_ep(t)
+    assert parse_uci_move(b2, t, "e5d6") is .None
+    // Same position without ep square must share identical repetition hash
+    let b2_noep = regicide.core.board.Board.from_fen("8/8/8/K2pP2r/8/8/8/7k w - - 0 1", t)?
+    assert b2.hash == b2_noep.hash
+
+    // 3. En passant capturing a checking pawn IS legal
+    let b3 = regicide.core.board.Board.from_fen("8/8/8/3pP3/2K5/8/8/7k w - d6 0 1", t)?
+    assert b3.in_check(t)
+    assert b3.has_legal_ep(t)
+    assert parse_uci_move(b3, t, "e5d6") is .Some(_)
+
+    // 4. Double check allows ONLY king moves
+    let b4 = regicide.core.board.Board.from_fen("4k3/8/5N2/8/8/8/4R3/4K3 b - - 0 1", t)?
+    let list4 = regicide.core.types.MoveList.new()
+    gen_legal(b4, t, mut list4)
+    assert list4.count > 0
+    for i in 0..list4.count {
+        assert regicide.core.types.move_from(list4.moves[i]) == 60
+    }
+
+    // 5. All 4 promotions exist for quiet and capture promotion
+    let b5 = regicide.core.board.Board.from_fen("3n4/4P3/8/8/8/8/8/4K2k w - - 0 1", t)?
+    assert parse_uci_move(b5, t, "e7e8q") is .Some(_)
+    assert parse_uci_move(b5, t, "e7e8r") is .Some(_)
+    assert parse_uci_move(b5, t, "e7e8b") is .Some(_)
+    assert parse_uci_move(b5, t, "e7e8n") is .Some(_)
+    assert parse_uci_move(b5, t, "e7d8q") is .Some(_)
+    assert parse_uci_move(b5, t, "e7d8n") is .Some(_)
+
+    // 6. Checkmate precedes 50-move and 75-move draw
+    let b6 = regicide.core.board.Board.from_fen("7k/6Q1/6K1/8/8/8/8/8 b - - 150 90", t)?
+    assert game_status(b6, t) == regicide.core.board.GameStatus.Checkmate { winner: regicide.core.types.WHITE }
+
+    // 7. Stalemate detection
+    let b7 = regicide.core.board.Board.from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", t)?
+    assert game_status(b7, t) == regicide.core.board.GameStatus.Stalemate
+
+    // 8. Dead positions (insufficient material)
+    let dead_same_b = regicide.core.board.Board.from_fen("4k3/8/2b5/8/8/5B2/8/4K3 w - - 0 1", t)?
+    assert dead_same_b.is_insufficient_material()
+    let live_opp_b = regicide.core.board.Board.from_fen("4k3/8/2b5/8/8/4B3/8/4K3 w - - 0 1", t)?
+    assert !live_opp_b.is_insufficient_material()
+
+    // 9. Repetition count (3-fold claimable vs 5-fold automatic)
+    let b9 = regicide.core.board.Board.startpos(t)
+    let cycle: [str; 4] = ["g1f3", "g8f6", "f3g1", "f6g8"]
+    for rep in 0..4 {
+        for ci in 0..4 {
+            let om = parse_uci_move(b9, t, cycle[ci])
+            assert om is .Some(_)
+            if om is .Some(m) {
+                b9.make_move(t, m)
+            }
+        }
+        if rep == 1 {
+            assert b9.repetition_count() == 3
+            assert game_status(b9, t) == regicide.core.board.GameStatus.DrawThreefoldClaimable
+        }
+        if rep == 3 {
+            assert b9.repetition_count() == 5
+            assert game_status(b9, t) == regicide.core.board.GameStatus.DrawFivefoldRepetition
+        }
+    }
+}
+
+test "perft startpos depths 1 to 5" {
+    let t = regicide.core.board.Tables.new()
+    let b = regicide.core.board.Board.startpos(t)
+    assert perft(mut b, t, 1) == 20
+    assert perft(mut b, t, 2) == 400
+    assert perft(mut b, t, 3) == 8902
+    assert perft(mut b, t, 4) == 197281
+    assert perft(mut b, t, 5) == 4865609
+}
+
+test "perft kiwipete depths 1 to 4" {
+    let t = regicide.core.board.Tables.new()
+    let b = regicide.core.board.Board.from_fen(regicide.core.types.KIWIPETE_FEN, t)?
+    assert perft(mut b, t, 1) == 48
+    assert perft(mut b, t, 2) == 2039
+    assert perft(mut b, t, 3) == 97862
+    assert perft(mut b, t, 4) == 4085603
+}
+
+test "perft cpw special positions 3 4 5 6" {
+    let t = regicide.core.board.Tables.new()
+
+    // CPW Position 3 (EP pin & endgame)
+    let p3 = regicide.core.board.Board.from_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", t)?
+    assert perft(mut p3, t, 1) == 14
+    assert perft(mut p3, t, 2) == 191
+    assert perft(mut p3, t, 3) == 2812
+    assert perft(mut p3, t, 4) == 43238
+    assert perft(mut p3, t, 5) == 674624
+
+    // CPW Position 4 (promotions, checks, castling)
+    let p4 = regicide.core.board.Board.from_fen("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", t)?
+    assert perft(mut p4, t, 1) == 6
+    assert perft(mut p4, t, 2) == 264
+    assert perft(mut p4, t, 3) == 9467
+    assert perft(mut p4, t, 4) == 422333
+
+    // CPW Position 5 (known buggy-engine killer)
+    let p5 = regicide.core.board.Board.from_fen("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", t)?
+    assert perft(mut p5, t, 1) == 44
+    assert perft(mut p5, t, 2) == 1486
+    assert perft(mut p5, t, 3) == 62379
+    assert perft(mut p5, t, 4) == 2103487
+
+    // CPW Position 6 (Steven Edwards)
+    let p6 = regicide.core.board.Board.from_fen("r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", t)?
+    assert perft(mut p6, t, 1) == 46
+    assert perft(mut p6, t, 2) == 2079
+    assert perft(mut p6, t, 3) == 89890
+    assert perft(mut p6, t, 4) == 3894594
+}
+
+test "differential oracle 10000 seeded positions zobrist and full undo" {
+    let t = regicide.core.board.Tables.new()
+    let m = regicide.core.attacks.MagicTables.new()
+    let roots: [str; 6] = [
+        regicide.core.types.STARTPOS_FEN,
+        regicide.core.types.KIWIPETE_FEN,
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10"
+    ]
+
+    let rng: u64 = 0x5245_4749_4349_4445
+    let checked: u64 = 0
+    let game_idx: u64 = 0
+    let fast_list = regicide.core.types.MoveList.new()
+    let magic_list = regicide.core.types.MoveList.new()
+    let oracle_list = regicide.core.types.MoveList.new()
+
+    while checked < 10200 {
+        let fen = roots[game_idx % 6]
+        let b = regicide.core.board.Board.from_fen(fen, t)?
+        let initial = regicide.core.board.Board.from_fen(fen, t)?
+        let plies: u64 = 0
+
+        while plies < 90 && checked < 10200 {
+            gen_legal(b, t, mut fast_list)
+            gen_legal_magic(b, t, m, mut magic_list)
+            gen_legal_oracle(mut b, t, mut oracle_list)
+
+            let sf = sorted_moves(fast_list)
+            let sm = sorted_moves(magic_list)
+            let so = sorted_moves(oracle_list)
+            assert moves_equal(sf, so)
+            assert moves_equal(sm, so)
+
+            let (rh, rph) = b.compute_hashes(t)
+            assert b.hash == rh
+            assert b.pawn_hash == rph
+
+            // Spot-check FEN round-trip every 32 positions
+            if (checked & 31) == 0 {
+                let rt = regicide.core.board.Board.from_fen(b.to_fen(), t)?
+                assert regicide.core.board.Board.semantic_eq(b, rt)
+            }
+
+            checked += 1
+            if fast_list.count == 0 || b.halfmove >= 100 {
+                break
+            }
+            let pick = lcg(mut rng) % fast_list.count
+            b.make_move(t, fast_list.moves[pick])
+            plies += 1
+        }
+
+        // Unmake entire random game and verify full semantic state restoration
+        for _ in 0..plies {
+            b.unmake_move()
+        }
+        assert regicide.core.board.Board.semantic_eq(b, initial)
+        assert b.history.len() == 0
+        game_idx += 1
+    }
+    assert checked >= 10000
+}
