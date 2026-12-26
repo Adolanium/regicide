@@ -6,8 +6,8 @@
 - **OS:** macOS 27.3.1 (Build `26C91`), Darwin `27.3.0` (`RELEASE_ARM64_T8132`, `arm64`)
 - **Xcode CLT:** `/Library/Developer/CommandLineTools`, package `com.apple.pkg.CLTools_Executables` version `27.3.0.0.1796019205`
 - **C Linker / Compiler:** Apple clang `21.0.0` (`clang-2100.5.3.3`, target `arm64-apple-darwin27.3.0`)
-- **Blood Toolchain:** `blood 0.0.19 (#54f5e63e, store vintage #c0ae8ad1)`
-- **Release Build Flags:** `blood build regicide.main -o ./regicide --opt 3 --lto thin`
+- **Blood Toolchain:** `blood 0.0.24 (store vintage #e480e909)` (pinned in `workspace.blood` via `blood toolchain use 0.0.24`)
+- **Release Build Flags:** `BLOOD_CPU=apple-m4 blood build regicide.main -o ./regicide --opt 3 --lto full`
 
 ## 2. Repository Verification
 
@@ -16,9 +16,9 @@
 - **GitHub Actions permissions readback:** `{"enabled": false, "sha_pinning_required": false}`
 - **Root metadata commit (`main`):** `70f6da5bc90ed511708ca855d1aa88e815830fca`
 
-## 3. Release-Mode Blood 0.0.19 Primitive Probe on Apple M4
+## 3. Release-Mode Blood 0.0.24 Primitive Probe on Apple M4
 
-Source: `core/src/probe.blood` and `core/src/probe_tests.blood`.
+Source: `core/src/probe.blood` and `core/src/probe_tests.blood` (initially probed on `0.0.19`, upgraded and re-verified on `0.0.24`).
 
 | Primitive | Blood API | Verified Behavior | Disassembly / Measurement |
 |---|---|---|---|
@@ -28,7 +28,7 @@ Source: `core/src/probe.blood` and `core/src/probe_tests.blood`.
 | Leading zeros | `u64.leading_zeros()` | Exact match | `clz x17, x8` |
 | Clear lowest bit | `u64.clear_lowest()` | Exact match | `and x12, x12, x8` |
 | Fixed buffers (`[u64; 64]`) | Stack arrays + slice borrow | Zero heap allocations (`alloc_delta=0`) | Verified via `std.perf.heap_allocs()` delta |
-| Monotonic clock | `std.perf.now_ns()` (`CLOCK_UPTIME_RAW`) | Monotonic ns delta (`4750 ns` for 2048 iters) | ~2.3 ns/iteration |
+| Monotonic clock | `std.perf.now_ns()` (`CLOCK_UPTIME_RAW`) | Monotonic ns delta (`2958 ns` for 2048 iters on `0.0.24`) | ~1.4 ns/iteration |
 | Stdio flush | `std.sys.Stdio.write_out` | Verified via `Stdio.Capture` & live stdout | Single write syscall |
 | Atomics & Cancellation | `std.sync.Atomic<u64>`, `CancelSource`, `PoolTasks` | `atomic_sum=10000` (2×5000), `cancel_observed=true` | Lock-free `Relaxed`/`Acquire` atomics |
 | SIMD `i16x8` CReLU+madd | `std.simd.i16x8.{load_slice, max, min, madd}` | Exact scalar oracle match (incl. tail) | `ldr q3`, `smax.8h`, `smin.8h`, `smull`/`smull2`, `uzp1`/`uzp2`, `add.4s`, `addv.4s` |

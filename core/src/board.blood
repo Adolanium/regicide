@@ -1,0 +1,920 @@
+namespace regicide.core.board
+
+/// Bundled immutable precomputed tables (read-borrowed across search and threads).
+pub struct Tables {
+    pub attacks: regicide.core.attacks.Attacks
+    pub zobrist: regicide.core.zobrist.Zobrist
+}
+
+pub fn Tables.new() -> Tables {
+    Tables {
+        attacks: regicide.core.attacks.Attacks.new(),
+        zobrist: regicide.core.zobrist.Zobrist.new(),
+    }
+}
+
+/// Failure raised when parsing a malformed FEN string.
+@derive(Copy, Eq, Show)
+pub enum FenError {
+    BadFieldCount
+    BadRankCount
+    BadRankWidth
+    BadPieceChar
+    BadKingCount
+    PawnOnBackRank
+    BadSide
+    BadCastling
+    BadEnPassant
+    BadHalfmove
+    BadFullmove
+    OpponentInCheck
+}
+
+/// Compact per-ply undo record for make/unmake.
+@derive(Copy, Eq)
+pub struct Undo {
+    pub mv: u32
+    pub captured: u8
+    pub castling: u8
+    pub ep_sq: u8
+    pub ep_hashed: bool
+    pub halfmove: u16
+    pub hash: u64
+    pub pawn_hash: u64
+}
+
+/// Game adjudication state (separate from search draw heuristics).
+@derive(Copy, Eq, Show)
+pub enum GameStatus {
+    Ongoing
+    Checkmate { winner: u8 }
+    Stalemate
+    DrawInsufficientMaterial
+    DrawFivefoldRepetition
+    DrawSeventyFiveMove
+    DrawThreefoldClaimable
+    DrawFiftyMoveClaimable
+}
+
+/// Castling mask per square: ANDed with board.castling for both `from` and `to`.
+const CASTLING_MASK: [u8; 64] = [
+    13, 15, 15, 15, 12, 15, 15, 14,
+    15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15,
+    15, 15, 15, 15, 15, 15, 15, 15,
+     7, 15, 15, 15,  3, 15, 15, 11
+]
+
+/// Primary chess position state using bitboards, mailbox, cached king squares, and undo stack.
+pub struct Board {
+    pub pieces: [u64; 12]
+    pub occ: [u64; 3]
+    pub mailbox: [u8; 64]
+    pub king_sq: [u8; 2]
+    pub side: u8
+    pub castling: u8
+    pub ep_sq: u8
+    pub ep_hashed: bool
+    pub halfmove: u16
+    pub fullmove: u16
+    pub hash: u64
+    pub pawn_hash: u64
+    pub history: Vec<Undo>
+}
+
+pub fn Board.empty() -> Board {
+    Board {
+        pieces: [0; 12],
+        occ: [0; 3],
+        mailbox: [regicide.core.types.EMPTY; 64],
+        king_sq: [regicide.core.types.NO_SQ; 2],
+        side: regicide.core.types.WHITE,
+        castling: 0,
+        ep_sq: regicide.core.types.NO_SQ,
+        ep_hashed: false,
+        halfmove: 0,
+        fullmove: 1,
+        hash: 0,
+        pawn_hash: 0,
+        history: Vec.with_capacity(512),
+    }
+}
+
+/// Check if square `sq` is attacked by `attacker_color` using fast magic tables and custom occupancy.
+@inline(always)
+@overflow(wrap)
+pub fn is_sq_attacked_occ(b: Board, t: Tables, sq: u8, attacker: u8, occ: u64) -> bool {
+    let base = attacker.to_u64() * 6
+    let pawns = b.pieces[base]
+    let knights = b.pieces[base + 1]
+    let bishops = b.pieces[base + 2]
+    let rooks = b.pieces[base + 3]
+    let queens = b.pieces[base + 4]
+    let kings = b.pieces[base + 5]
+    // A square is attacked by `attacker` pawns iff `flip(attacker)` pawn attacks from `sq` hit `attacker` pawns.
+    if (t.attacks.pawn(regicide.core.types.flip_color(attacker), sq) & pawns) != 0 {
+        return true
+    }
+    if (t.attacks.knight[sq.to_u64()] & knights) != 0 {
+        return true
+    }
+    if (t.attacks.king[sq.to_u64()] & kings) != 0 {
+        return true
+    }
+    let bq = bishops | queens
+    if bq != 0 && (t.attacks.bishop(sq, occ) & bq) != 0 {
+        return true
+    }
+    let rq = rooks | queens
+    if rq != 0 && (t.attacks.rook(sq, occ) & rq) != 0 {
+        return true
+    }
+    false
+}
+
+/// Check if square `sq` is attacked by `attacker_color` using board's live occupancy.
+@inline(always)
+pub fn Board.is_sq_attacked(b: Board, t: Tables, sq: u8, attacker: u8) -> bool {
+    is_sq_attacked_occ(b, t, sq, attacker, b.occ[2])
+}
+
+/// Slow ray-based square attack test (independent oracle; uses no magic bitboards).
+@overflow(wrap)
+pub fn is_sq_attacked_ray(b: Board, t: Tables, sq: u8, attacker: u8, occ: u64) -> bool {
+    let base = attacker.to_u64() * 6
+    if (t.attacks.pawn(regicide.core.types.flip_color(attacker), sq) & b.pieces[base]) != 0 {
+        return true
+    }
+    if (t.attacks.knight[sq.to_u64()] & b.pieces[base + 1]) != 0 {
+        return true
+    }
+    if (t.attacks.king[sq.to_u64()] & b.pieces[base + 5]) != 0 {
+        return true
+    }
+    let bq = b.pieces[base + 2] | b.pieces[base + 4]
+    if bq != 0 && (regicide.core.attacks.attacks_ray_bishop(sq, occ) & bq) != 0 {
+        return true
+    }
+    let rq = b.pieces[base + 3] | b.pieces[base + 4]
+    if rq != 0 && (regicide.core.attacks.attacks_ray_rook(sq, occ) & rq) != 0 {
+        return true
+    }
+    false
+}
+
+@inline(always)
+pub fn Board.in_check(b: Board, t: Tables) -> bool {
+    let ksq = b.king_sq[b.side.to_u64()]
+    b.is_sq_attacked(t, ksq, regicide.core.types.flip_color(b.side))
+}
+
+/// Test whether an en passant capture by `b.side` from `from_sq` onto `b.ep_sq` is strictly legal.
+@overflow(wrap)
+pub fn is_ep_capture_legal(b: Board, t: Tables, from_sq: u8) -> bool {
+    let us = b.side
+    let them = regicide.core.types.flip_color(us)
+    let ep_sq = b.ep_sq
+    let cap_sq: u8 = if us == regicide.core.types.WHITE { ep_sq - 8 } else { ep_sq + 8 }
+    let ksq = b.king_sq[us.to_u64()]
+    let occ = (b.occ[2] ^ regicide.core.types.sq_bb(from_sq) ^ regicide.core.types.sq_bb(cap_sq)) | regicide.core.types.sq_bb(ep_sq)
+
+    let base = them.to_u64() * 6
+    let enemy_pawns = b.pieces[base] ^ regicide.core.types.sq_bb(cap_sq)
+    if (t.attacks.pawn(us, ksq) & enemy_pawns) != 0 {
+        return false
+    }
+    if (t.attacks.knight[ksq.to_u64()] & b.pieces[base + 1]) != 0 {
+        return false
+    }
+    if (t.attacks.king[ksq.to_u64()] & b.pieces[base + 5]) != 0 {
+        return false
+    }
+    let bq = b.pieces[base + 2] | b.pieces[base + 4]
+    if bq != 0 && (t.attacks.bishop(ksq, occ) & bq) != 0 {
+        return false
+    }
+    let rq = b.pieces[base + 3] | b.pieces[base + 4]
+    if rq != 0 && (t.attacks.rook(ksq, occ) & rq) != 0 {
+        return false
+    }
+    true
+}
+
+/// True iff `b.ep_sq != NO_SQ` and at least one strictly legal en passant capture exists for `b.side`.
+@overflow(wrap)
+pub fn Board.has_legal_ep(b: Board, t: Tables) -> bool {
+    if b.ep_sq >= 64 {
+        return false
+    }
+    let us = b.side
+    let them = regicide.core.types.flip_color(us)
+    let us_pawns = b.pieces[us.to_u64() * 6]
+    let cands = t.attacks.pawn(them, b.ep_sq) & us_pawns
+    let cur = cands
+    while cur != 0 {
+        let from_sq = cur.trailing_zeros().to_u8()
+        if is_ep_capture_legal(b, t, from_sq) {
+            return true
+        }
+        cur = cur.clear_lowest()
+    }
+    false
+}
+
+/// Recompute full Zobrist position hash and pawn hash from scratch.
+@overflow(wrap)
+pub fn Board.compute_hashes(b: Board, t: Tables) -> (u64, u64) {
+    let h: u64 = 0
+    let ph: u64 = 0
+    for p in 0..12 {
+        let bb = b.pieces[p]
+        while bb != 0 {
+            let sq = bb.trailing_zeros().to_u8()
+            let key = t.zobrist.piece_sq(p.to_u8(), sq)
+            h ^= key
+            if p == 0 || p == 6 {
+                ph ^= key
+            }
+            bb = bb.clear_lowest()
+        }
+    }
+    if b.side == regicide.core.types.BLACK {
+        h ^= t.zobrist.side
+    }
+    h ^= t.zobrist.castling[b.castling.to_u64()]
+    if b.has_legal_ep(t) {
+        h ^= t.zobrist.ep_file[(b.ep_sq & 7).to_u64()]
+    }
+    (h, ph)
+}
+
+/// Strict FEN parser. Fails without modifying any live position.
+pub fn Board.from_fen(fen: str, t: Tables) -> Board fails { FenError } {
+    let trimmed = fen.trim()
+    let raw_parts = trimmed.split(" ")
+    let parts: Vec<str> = Vec.with_capacity(6)
+    for i in 0..raw_parts.len() {
+        let tok = raw_parts[i].trim()
+        if !tok.is_empty() {
+            parts.push(tok)
+        }
+    }
+    if parts.len() != 6 {
+        fail FenError.BadFieldCount
+    }
+
+    let b = Board.empty()
+
+    // 1. Piece placement
+    let ranks = parts[0].split("/")
+    if ranks.len() != 8 {
+        fail FenError.BadRankCount
+    }
+    let wk_count: u64 = 0
+    let bk_count: u64 = 0
+    for ri in 0..8 {
+        let rank: u8 = (7 - ri).to_u8()
+        let file: u8 = 0
+        let rbytes: [u8] = ranks[ri]
+        for j in 0..rbytes.len() {
+            let ch = rbytes[j]
+            if ch >= '1' && ch <= '8' {
+                file += ch - '0'
+                if file > 8 {
+                    fail FenError.BadRankWidth
+                }
+            } else {
+                if file >= 8 {
+                    fail FenError.BadRankWidth
+                }
+                let piece: u8 = match ch {
+                    'P' => regicide.core.types.WP,
+                    'N' => regicide.core.types.WN,
+                    'B' => regicide.core.types.WB,
+                    'R' => regicide.core.types.WR,
+                    'Q' => regicide.core.types.WQ,
+                    'K' => regicide.core.types.WK,
+                    'p' => regicide.core.types.BP,
+                    'n' => regicide.core.types.BN,
+                    'b' => regicide.core.types.BB,
+                    'r' => regicide.core.types.BR,
+                    'q' => regicide.core.types.BQ,
+                    'k' => regicide.core.types.BK,
+                    _ => { fail FenError.BadPieceChar },
+                }
+                if (piece == regicide.core.types.WP || piece == regicide.core.types.BP) && (rank == 0 || rank == 7) {
+                    fail FenError.PawnOnBackRank
+                }
+                let sq = regicide.core.types.make_sq(file, rank)
+                let bit = regicide.core.types.sq_bb(sq)
+                b.pieces[piece.to_u64()] |= bit
+                let c = regicide.core.types.piece_color(piece)
+                b.occ[c.to_u64()] |= bit
+                b.occ[2] |= bit
+                b.mailbox[sq.to_u64()] = piece
+                if piece == regicide.core.types.WK {
+                    wk_count += 1
+                    b.king_sq[0] = sq
+                } else if piece == regicide.core.types.BK {
+                    bk_count += 1
+                    b.king_sq[1] = sq
+                }
+                file += 1
+            }
+        }
+        if file != 8 {
+            fail FenError.BadRankWidth
+        }
+    }
+    if wk_count != 1 || bk_count != 1 {
+        fail FenError.BadKingCount
+    }
+
+    // 2. Side to move
+    if parts[1] == "w" {
+        b.side = regicide.core.types.WHITE
+    } else if parts[1] == "b" {
+        b.side = regicide.core.types.BLACK
+    } else {
+        fail FenError.BadSide
+    }
+
+    // 3. Castling rights
+    let cstr = parts[2]
+    if cstr != "-" {
+        let cbytes: [u8] = cstr
+        let seen: u8 = 0
+        for i in 0..cbytes.len() {
+            let bit: u8 = match cbytes[i] {
+                'K' => regicide.core.types.CASTLE_WK,
+                'Q' => regicide.core.types.CASTLE_WQ,
+                'k' => regicide.core.types.CASTLE_BK,
+                'q' => regicide.core.types.CASTLE_BQ,
+                _ => { fail FenError.BadCastling },
+            }
+            if (seen & bit) != 0 {
+                fail FenError.BadCastling
+            }
+            seen |= bit
+        }
+        // Verify corresponding king and rook are actually on their home squares
+        if (seen & regicide.core.types.CASTLE_WK) != 0 {
+            if b.mailbox[4] != regicide.core.types.WK || b.mailbox[7] != regicide.core.types.WR {
+                fail FenError.BadCastling
+            }
+        }
+        if (seen & regicide.core.types.CASTLE_WQ) != 0 {
+            if b.mailbox[4] != regicide.core.types.WK || b.mailbox[0] != regicide.core.types.WR {
+                fail FenError.BadCastling
+            }
+        }
+        if (seen & regicide.core.types.CASTLE_BK) != 0 {
+            if b.mailbox[60] != regicide.core.types.BK || b.mailbox[63] != regicide.core.types.BR {
+                fail FenError.BadCastling
+            }
+        }
+        if (seen & regicide.core.types.CASTLE_BQ) != 0 {
+            if b.mailbox[60] != regicide.core.types.BK || b.mailbox[56] != regicide.core.types.BR {
+                fail FenError.BadCastling
+            }
+        }
+        b.castling = seen
+    }
+
+    // 4. En passant target square
+    let epstr = parts[3]
+    if epstr != "-" {
+        let eb: [u8] = epstr
+        if eb.len() != 2 {
+            fail FenError.BadEnPassant
+        }
+        if eb[0] < 'a' || eb[0] > 'h' || eb[1] < '1' || eb[1] > '8' {
+            fail FenError.BadEnPassant
+        }
+        let ef = eb[0] - 'a'
+        let er = eb[1] - '1'
+        if b.side == regicide.core.types.WHITE && er != 5 {
+            fail FenError.BadEnPassant
+        }
+        if b.side == regicide.core.types.BLACK && er != 2 {
+            fail FenError.BadEnPassant
+        }
+        let epsq = regicide.core.types.make_sq(ef, er)
+        if b.mailbox[epsq.to_u64()] != regicide.core.types.EMPTY {
+            fail FenError.BadEnPassant
+        }
+        let pushed_sq: u8 = if b.side == regicide.core.types.WHITE { epsq - 8 } else { epsq + 8 }
+        let expected_pawn = if b.side == regicide.core.types.WHITE { regicide.core.types.BP } else { regicide.core.types.WP }
+        if b.mailbox[pushed_sq.to_u64()] != expected_pawn {
+            fail FenError.BadEnPassant
+        }
+        b.ep_sq = epsq
+    }
+
+    // 5. Halfmove clock
+    let hm = try {
+        std.num.parse_u64(parts[4])?
+    } catch {
+        std.Malformed { .. } => { fail FenError.BadHalfmove },
+        std.Overflow { .. } => { fail FenError.BadHalfmove },
+    }
+    if hm > 60000 {
+        fail FenError.BadHalfmove
+    }
+    b.halfmove = hm.to_u16()
+
+    // 6. Fullmove number
+    let fm = try {
+        std.num.parse_u64(parts[5])?
+    } catch {
+        std.Malformed { .. } => { fail FenError.BadFullmove },
+        std.Overflow { .. } => { fail FenError.BadFullmove },
+    }
+    if fm == 0 || fm > 60000 {
+        fail FenError.BadFullmove
+    }
+    b.fullmove = fm.to_u16()
+
+    // 7. Opponent king must not be in check
+    let opp = regicide.core.types.flip_color(b.side)
+    if b.is_sq_attacked(t, b.king_sq[opp.to_u64()], b.side) {
+        fail FenError.OpponentInCheck
+    }
+
+    b.ep_hashed = b.has_legal_ep(t)
+    let (h, ph) = b.compute_hashes(t)
+    b.hash = h
+    b.pawn_hash = ph
+    b
+}
+
+pub fn Board.startpos(t: Tables) -> Board {
+    try {
+        Board.from_fen(regicide.core.types.STARTPOS_FEN, t)?
+    } catch {
+        FenError.BadFieldCount
+        | FenError.BadRankCount
+        | FenError.BadRankWidth
+        | FenError.BadPieceChar
+        | FenError.BadKingCount
+        | FenError.PawnOnBackRank
+        | FenError.BadSide
+        | FenError.BadCastling
+        | FenError.BadEnPassant
+        | FenError.BadHalfmove
+        | FenError.BadFullmove
+        | FenError.OpponentInCheck => Board.empty(),
+    }
+}
+
+/// Format board position into canonical FEN string.
+pub fn Board.to_fen(b: Board) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    for ri in 0..8 {
+        let rank: u8 = (7 - ri).to_u8()
+        let empty: u8 = 0
+        for file in 0..8 {
+            let sq = regicide.core.types.make_sq(file.to_u8(), rank)
+            let p = b.mailbox[sq.to_u64()]
+            if p == regicide.core.types.EMPTY {
+                empty += 1
+            } else {
+                if empty > 0 {
+                    out.push_byte('0' + empty)
+                    empty = 0
+                }
+                let ch: u8 = match p {
+                    0 => 'P',
+                    1 => 'N',
+                    2 => 'B',
+                    3 => 'R',
+                    4 => 'Q',
+                    5 => 'K',
+                    6 => 'p',
+                    7 => 'n',
+                    8 => 'b',
+                    9 => 'r',
+                    10 => 'q',
+                    11 => 'k',
+                    _ => '?',
+                }
+                out.push_byte(ch)
+            }
+        }
+        if empty > 0 {
+            out.push_byte('0' + empty)
+        }
+        if ri < 7 {
+            out.push_byte('/')
+        }
+    }
+    out.push_byte(' ')
+    out.push_byte(if b.side == regicide.core.types.WHITE { 'w' } else { 'b' })
+    out.push_byte(' ')
+    if b.castling == 0 {
+        out.push_byte('-')
+    } else {
+        if (b.castling & regicide.core.types.CASTLE_WK) != 0 { out.push_byte('K') }
+        if (b.castling & regicide.core.types.CASTLE_WQ) != 0 { out.push_byte('Q') }
+        if (b.castling & regicide.core.types.CASTLE_BK) != 0 { out.push_byte('k') }
+        if (b.castling & regicide.core.types.CASTLE_BQ) != 0 { out.push_byte('q') }
+    }
+    out.push_byte(' ')
+    if b.ep_sq >= 64 {
+        out.push_byte('-')
+    } else {
+        out.push_byte('a' + regicide.core.types.sq_file(b.ep_sq))
+        out.push_byte('1' + regicide.core.types.sq_rank(b.ep_sq))
+    }
+    out.push_byte(' ')
+    out.push_u64(b.halfmove.to_u64())
+    out.push_byte(' ')
+    out.push_u64(b.fullmove.to_u64())
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_piece(mut b: Board, t: Tables, piece: u8, sq: u8) {
+    let bit = regicide.core.types.sq_bb(sq)
+    let c = regicide.core.types.piece_color(piece).to_u64()
+    b.pieces[piece.to_u64()] |= bit
+    b.occ[c] |= bit
+    b.occ[2] |= bit
+    b.mailbox[sq.to_u64()] = piece
+    let key = t.zobrist.piece_sq(piece, sq)
+    b.hash ^= key
+    if piece == 0 || piece == 6 {
+        b.pawn_hash ^= key
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn remove_piece(mut b: Board, t: Tables, piece: u8, sq: u8) {
+    let bit = regicide.core.types.sq_bb(sq)
+    let c = regicide.core.types.piece_color(piece).to_u64()
+    b.pieces[piece.to_u64()] ^= bit
+    b.occ[c] ^= bit
+    b.occ[2] ^= bit
+    b.mailbox[sq.to_u64()] = regicide.core.types.EMPTY
+    let key = t.zobrist.piece_sq(piece, sq)
+    b.hash ^= key
+    if piece == 0 || piece == 6 {
+        b.pawn_hash ^= key
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn move_piece_quiet(mut b: Board, t: Tables, piece: u8, from: u8, to: u8) {
+    let mask = regicide.core.types.sq_bb(from) ^ regicide.core.types.sq_bb(to)
+    let c = regicide.core.types.piece_color(piece).to_u64()
+    b.pieces[piece.to_u64()] ^= mask
+    b.occ[c] ^= mask
+    b.occ[2] ^= mask
+    b.mailbox[from.to_u64()] = regicide.core.types.EMPTY
+    b.mailbox[to.to_u64()] = piece
+    let key = t.zobrist.piece_sq(piece, from) ^ t.zobrist.piece_sq(piece, to)
+    b.hash ^= key
+    if piece == 0 || piece == 6 {
+        b.pawn_hash ^= key
+    }
+}
+
+/// Apply a legal or pseudo-legal move onto the board, pushing an undo entry.
+@overflow(wrap)
+pub fn Board.make_move(mut b: Board, t: Tables, mv: u32) {
+    let from = regicide.core.types.move_from(mv)
+    let to = regicide.core.types.move_to(mv)
+    let flags = regicide.core.types.move_flags(mv)
+    let us = b.side
+    let them = regicide.core.types.flip_color(us)
+    let moving = b.mailbox[from.to_u64()]
+    let captured = if flags == regicide.core.types.FLAG_EP_CAPTURE {
+        regicide.core.types.make_piece(them, regicide.core.types.PT_PAWN)
+    } else {
+        b.mailbox[to.to_u64()]
+    }
+
+    b.history.push(Undo {
+        mv,
+        captured,
+        castling: b.castling,
+        ep_sq: b.ep_sq,
+        ep_hashed: b.ep_hashed,
+        halfmove: b.halfmove,
+        hash: b.hash,
+        pawn_hash: b.pawn_hash,
+    })
+
+    // Clear old EP key if hashed
+    if b.ep_hashed {
+        b.hash ^= t.zobrist.ep_file[(b.ep_sq & 7).to_u64()]
+        b.ep_hashed = false
+    }
+    b.ep_sq = regicide.core.types.NO_SQ
+
+    // Update castling rights
+    let new_castling = b.castling & CASTLING_MASK[from.to_u64()] & CASTLING_MASK[to.to_u64()]
+    if new_castling != b.castling {
+        b.hash ^= t.zobrist.castling[b.castling.to_u64()] ^ t.zobrist.castling[new_castling.to_u64()]
+        b.castling = new_castling
+    }
+
+    // Halfmove clock reset on pawn move or capture
+    let moving_pt = regicide.core.types.piece_type(moving)
+    if moving_pt == regicide.core.types.PT_PAWN || captured != regicide.core.types.EMPTY {
+        b.halfmove = 0
+    } else {
+        b.halfmove += 1
+    }
+
+    // Execute capture removal
+    if flags == regicide.core.types.FLAG_EP_CAPTURE {
+        let cap_sq: u8 = if us == regicide.core.types.WHITE { to - 8 } else { to + 8 }
+        remove_piece(mut b, t, captured, cap_sq)
+    } else if captured != regicide.core.types.EMPTY {
+        remove_piece(mut b, t, captured, to)
+    }
+
+    // Move or promote piece
+    if (flags & 8) != 0 {
+        let promo_pt = regicide.core.types.move_promo_pt(mv)
+        let promo_piece = regicide.core.types.make_piece(us, promo_pt)
+        remove_piece(mut b, t, moving, from)
+        put_piece(mut b, t, promo_piece, to)
+    } else {
+        move_piece_quiet(mut b, t, moving, from, to)
+        if moving_pt == regicide.core.types.PT_KING {
+            b.king_sq[us.to_u64()] = to
+            if flags == regicide.core.types.FLAG_KING_CASTLE {
+                let r_from: u8 = if us == regicide.core.types.WHITE { 7 } else { 63 }
+                let r_to: u8 = if us == regicide.core.types.WHITE { 5 } else { 61 }
+                move_piece_quiet(mut b, t, regicide.core.types.make_piece(us, regicide.core.types.PT_ROOK), r_from, r_to)
+            } else if flags == regicide.core.types.FLAG_QUEEN_CASTLE {
+                let r_from: u8 = if us == regicide.core.types.WHITE { 0 } else { 56 }
+                let r_to: u8 = if us == regicide.core.types.WHITE { 3 } else { 59 }
+                move_piece_quiet(mut b, t, regicide.core.types.make_piece(us, regicide.core.types.PT_ROOK), r_from, r_to)
+            }
+        }
+    }
+
+    // Switch side & update fullmove
+    if us == regicide.core.types.BLACK {
+        b.fullmove += 1
+    }
+    b.side = them
+    b.hash ^= t.zobrist.side
+
+    // Double pawn push sets EP square and hashes EP file iff legally relevant
+    if flags == regicide.core.types.FLAG_DOUBLE_PAWN {
+        b.ep_sq = if us == regicide.core.types.WHITE { from + 8 } else { from - 8 }
+        if b.has_legal_ep(t) {
+            b.ep_hashed = true
+            b.hash ^= t.zobrist.ep_file[(b.ep_sq & 7).to_u64()]
+        }
+    }
+}
+
+/// Undo the most recent move cleanly in O(1).
+@overflow(wrap)
+pub fn Board.unmake_move(mut b: Board) {
+    let hlen = b.history.len()
+    if hlen == 0 {
+        return
+    }
+    let u = b.history[hlen - 1]
+    b.history.truncate(hlen - 1)
+
+    let mv = u.mv
+    let from = regicide.core.types.move_from(mv)
+    let to = regicide.core.types.move_to(mv)
+    let flags = regicide.core.types.move_flags(mv)
+
+    let them = b.side
+    let us = regicide.core.types.flip_color(them)
+    b.side = us
+    if us == regicide.core.types.BLACK {
+        b.fullmove -= 1
+    }
+
+    b.castling = u.castling
+    b.ep_sq = u.ep_sq
+    b.ep_hashed = u.ep_hashed
+    b.halfmove = u.halfmove
+    b.hash = u.hash
+    b.pawn_hash = u.pawn_hash
+
+    let us_idx = us.to_u64()
+    let them_idx = them.to_u64()
+
+    if (flags & 8) != 0 {
+        // Undo promotion: remove promoted piece on `to`, restore pawn on `from`
+        let promo_piece = b.mailbox[to.to_u64()]
+        let to_bit = regicide.core.types.sq_bb(to)
+        let from_bit = regicide.core.types.sq_bb(from)
+        let pawn = regicide.core.types.make_piece(us, regicide.core.types.PT_PAWN)
+        b.pieces[promo_piece.to_u64()] ^= to_bit
+        b.pieces[pawn.to_u64()] |= from_bit
+        b.occ[us_idx] = (b.occ[us_idx] ^ to_bit) | from_bit
+        b.occ[2] = (b.occ[2] ^ to_bit) | from_bit
+        b.mailbox[to.to_u64()] = regicide.core.types.EMPTY
+        b.mailbox[from.to_u64()] = pawn
+    } else {
+        let piece = b.mailbox[to.to_u64()]
+        let mask = regicide.core.types.sq_bb(from) ^ regicide.core.types.sq_bb(to)
+        b.pieces[piece.to_u64()] ^= mask
+        b.occ[us_idx] ^= mask
+        b.occ[2] ^= mask
+        b.mailbox[to.to_u64()] = regicide.core.types.EMPTY
+        b.mailbox[from.to_u64()] = piece
+
+        let pt = regicide.core.types.piece_type(piece)
+        if pt == regicide.core.types.PT_KING {
+            b.king_sq[us_idx] = from
+            if flags == regicide.core.types.FLAG_KING_CASTLE {
+                let r_from: u8 = if us == regicide.core.types.WHITE { 7 } else { 63 }
+                let r_to: u8 = if us == regicide.core.types.WHITE { 5 } else { 61 }
+                let rook = regicide.core.types.make_piece(us, regicide.core.types.PT_ROOK)
+                let rmask = regicide.core.types.sq_bb(r_from) ^ regicide.core.types.sq_bb(r_to)
+                b.pieces[rook.to_u64()] ^= rmask
+                b.occ[us_idx] ^= rmask
+                b.occ[2] ^= rmask
+                b.mailbox[r_to.to_u64()] = regicide.core.types.EMPTY
+                b.mailbox[r_from.to_u64()] = rook
+            } else if flags == regicide.core.types.FLAG_QUEEN_CASTLE {
+                let r_from: u8 = if us == regicide.core.types.WHITE { 0 } else { 56 }
+                let r_to: u8 = if us == regicide.core.types.WHITE { 3 } else { 59 }
+                let rook = regicide.core.types.make_piece(us, regicide.core.types.PT_ROOK)
+                let rmask = regicide.core.types.sq_bb(r_from) ^ regicide.core.types.sq_bb(r_to)
+                b.pieces[rook.to_u64()] ^= rmask
+                b.occ[us_idx] ^= rmask
+                b.occ[2] ^= rmask
+                b.mailbox[r_to.to_u64()] = regicide.core.types.EMPTY
+                b.mailbox[r_from.to_u64()] = rook
+            }
+        }
+    }
+
+    // Restore captured piece
+    if u.captured != regicide.core.types.EMPTY {
+        let cap_sq: u8 = if flags == regicide.core.types.FLAG_EP_CAPTURE {
+            if us == regicide.core.types.WHITE { to - 8 } else { to + 8 }
+        } else {
+            to
+        }
+        let cbit = regicide.core.types.sq_bb(cap_sq)
+        b.pieces[u.captured.to_u64()] |= cbit
+        b.occ[them_idx] |= cbit
+        b.occ[2] |= cbit
+        b.mailbox[cap_sq.to_u64()] = u.captured
+    }
+}
+
+/// Apply a null move (search only, never in check).
+@overflow(wrap)
+pub fn Board.make_null_move(mut b: Board, t: Tables) {
+    b.history.push(Undo {
+        mv: regicide.core.types.MOVE_NONE,
+        captured: regicide.core.types.EMPTY,
+        castling: b.castling,
+        ep_sq: b.ep_sq,
+        ep_hashed: b.ep_hashed,
+        halfmove: b.halfmove,
+        hash: b.hash,
+        pawn_hash: b.pawn_hash,
+    })
+    if b.ep_hashed {
+        b.hash ^= t.zobrist.ep_file[(b.ep_sq & 7).to_u64()]
+        b.ep_hashed = false
+    }
+    b.ep_sq = regicide.core.types.NO_SQ
+    b.halfmove += 1
+    if b.side == regicide.core.types.BLACK {
+        b.fullmove += 1
+    }
+    b.side = regicide.core.types.flip_color(b.side)
+    b.hash ^= t.zobrist.side
+}
+
+pub fn Board.unmake_null_move(mut b: Board) {
+    let hlen = b.history.len()
+    if hlen == 0 {
+        return
+    }
+    let u = b.history[hlen - 1]
+    b.history.truncate(hlen - 1)
+    b.side = regicide.core.types.flip_color(b.side)
+    if b.side == regicide.core.types.BLACK {
+        b.fullmove -= 1
+    }
+    b.castling = u.castling
+    b.ep_sq = u.ep_sq
+    b.ep_hashed = u.ep_hashed
+    b.halfmove = u.halfmove
+    b.hash = u.hash
+    b.pawn_hash = u.pawn_hash
+}
+
+/// Count how many times the current position hash has occurred (including current position).
+pub fn Board.repetition_count(b: Board) -> u64 {
+    let count: u64 = 1
+    let hlen = b.history.len()
+    let max_back = b.halfmove.to_u64()
+    let step: u64 = 2
+    while step <= max_back && step <= hlen {
+        let idx = hlen - step
+        // Stop if we cross a null move boundary in search
+        if b.history[idx].mv == regicide.core.types.MOVE_NONE {
+            break
+        }
+        if b.history[idx].hash == b.hash {
+            count += 1
+        }
+        step += 2
+    }
+    count
+}
+
+/// True for search draw heuristic (2-fold repetition within search or 3-fold across game history, or 50-move).
+pub fn Board.is_search_draw(b: Board, search_root_ply: u64) -> bool {
+    if b.halfmove >= 100 {
+        return true
+    }
+    if b.is_insufficient_material() {
+        return true
+    }
+    let hlen = b.history.len()
+    let max_back = b.halfmove.to_u64()
+    let step: u64 = 2
+    let hits: u64 = 0
+    while step <= max_back && step <= hlen {
+        let idx = hlen - step
+        if b.history[idx].mv == regicide.core.types.MOVE_NONE {
+            break
+        }
+        if b.history[idx].hash == b.hash {
+            hits += 1
+            // Inside search tree (idx >= search_root_ply), 1 prior occurrence suffices; before root require 2.
+            if idx >= search_root_ply || hits >= 2 {
+                return true
+            }
+        }
+        step += 2
+    }
+    false
+}
+
+/// Known FIDE dead positions (cannot force mate by any sequence of legal moves):
+/// K vs K, K+N vs K, K+B vs K, K+B vs K+B on same-colored squares.
+pub fn Board.is_insufficient_material(b: Board) -> bool {
+    if (b.pieces[0] | b.pieces[3] | b.pieces[4] | b.pieces[6] | b.pieces[9] | b.pieces[10]) != 0 {
+        return false
+    }
+    let wn = b.pieces[1].popcount()
+    let wb = b.pieces[2].popcount()
+    let bn = b.pieces[7].popcount()
+    let bb = b.pieces[8].popcount()
+    let total_minors = wn + wb + bn + bb
+    if total_minors <= 1 {
+        return true
+    }
+    if total_minors == 2 && wn == 0 && bn == 0 && wb == 1 && bb == 1 {
+        let all_b = b.pieces[2] | b.pieces[8]
+        let on_light = (all_b & regicide.core.types.LIGHT_SQUARES) != 0
+        let on_dark = (all_b & regicide.core.types.DARK_SQUARES) != 0
+        return !(on_light && on_dark)
+    }
+    false
+}
+
+/// Full semantic equality check (for undo-stack round-trip verification).
+pub fn Board.semantic_eq(a: Board, b: Board) -> bool {
+    if a.side != b.side || a.castling != b.castling || a.ep_sq != b.ep_sq || a.ep_hashed != b.ep_hashed {
+        return false
+    }
+    if a.halfmove != b.halfmove || a.fullmove != b.fullmove || a.hash != b.hash || a.pawn_hash != b.pawn_hash {
+        return false
+    }
+    if a.king_sq[0] != b.king_sq[0] || a.king_sq[1] != b.king_sq[1] {
+        return false
+    }
+    if a.occ[0] != b.occ[0] || a.occ[1] != b.occ[1] || a.occ[2] != b.occ[2] {
+        return false
+    }
+    for i in 0..12 {
+        if a.pieces[i] != b.pieces[i] {
+            return false
+        }
+    }
+    for sq in 0..64 {
+        if a.mailbox[sq] != b.mailbox[sq] {
+            return false
+        }
+    }
+    true
+}

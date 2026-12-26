@@ -18,27 +18,34 @@
 
 ## Quickstart (macOS arm64)
 
-Requires pinned Blood `0.0.19` (`blood --version`) and Xcode Command Line Tools (Clang 16+).
+Requires pinned Blood `0.0.24` (pinned in `workspace.blood`) and Xcode Command Line Tools (Clang 16+).
 
 ```sh
 # Type-check and lint the workspace
 blood check && blood lint
 
-# Run tests in release mode
+# Run all tests in release mode (probe + perft + 10,200-position differential oracle)
 blood test --release
 
-# Build native release executable
-blood build regicide.main -o ./regicide --opt 3 --lto thin
+# Build native Apple M4 release executable
+BLOOD_CPU=apple-m4 blood build regicide.main -o ./regicide --opt 3 --lto full
 
-# Run the M4 hardware primitive probe offline
+# Run M4 hardware primitive probe, sliding-attack benchmark, and perft
 ./regicide --probe
+./regicide --bench-sliding
+./regicide --perft startpos 6
+./regicide --perft kiwipete 5
+./regicide --divide startpos 3
 ```
 
 ## Current Status & Measured Results
 
-- **Stage:** M0 (Baseline probe & workspace scaffold complete; board/movegen next).
+- **Stage:** M1 (Board, strict FEN, Zobrist, dual movegen, perft, and 10,200-position oracle differential suite complete; UCI & initial search next).
 - **Host:** Apple M4 (4P + 6E cores), 32 GiB RAM, macOS 27.3.1 (arm64).
-- **Toolchain:** `blood 0.0.19 (#54f5e63e, store vintage #c0ae8ad1)`.
+- **Toolchain:** `blood 0.0.24 (store vintage #e480e909)` pinned in `workspace.blood`.
+- **Perft Throughput (1T, M4, `BLOOD_CPU=apple-m4 --opt 3 --lto full`):**
+  - Startpos d6 (`119,060,324` nodes): `312 ms` (`380.7 MNPS`)
+  - Kiwipete d5 (`193,690,690` nodes): `352 ms` (`548.7 MNPS`, ARM64 `rbit`/`rev` Hyperbola Quintessence; beats 841 KiB Plain Magic at `533.7 MNPS` with `0.15 ms` vs `121.2 ms` init)
 - **Stockfish 19 Baseline:** `sf_19` (`stockfish-macos-universal`, SHA-256 `8eed6112...`, `nn-1a298aa575a0.nnue`, bench 16 MiB / 1T / d13: `1,245,220 nps`).
 - **Playing Strength:** Pending M2/M3 playable build and first diagnostic match.
 

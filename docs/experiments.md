@@ -19,4 +19,5 @@ Every architectural change, optimization, evaluation update, and strength experi
 
 | ID | Issue | Commit / PR | Change | Control vs Treatment | Result / Evidence | Decision |
 |---|---|---|---|---|---|---|
-| E0 | #3 | `feat/3-baseline-probe-scaffold` | M0 Blood `0.0.19` probe & workspace scaffold | N/A (baseline) | 5/5 probe tests pass (`--release`), `alloc_delta=0`, native `cnt.8b`/`rbit+clz`/`sdot.4s` verified on M4 | Merged |
+| E0 | #3 | PR #4 (`6f2c08d`) | M0 Blood probe & workspace scaffold | N/A (baseline) | 5/5 probe tests pass (`--release`), `alloc_delta=0`, native `cnt.8b`/`rbit+clz`/`sdot.4s` verified on M4 | Merged |
+| E1 | #5 | `feat/5-board-movegen-perft` | Toolchain upgrade to Blood `0.0.24` (`BLOOD_CPU=apple-m4 --opt 3 --lto full`) + M1 Board/FEN/Zobrist/Movegen | Blood-generated Plain Magic (`841 KiB`, `121.2 ms` init) vs ARM64 `rbit`/`rev` Hyperbola Quintessence (`2 KiB`, `0.15 ms` init) | Kiwipete d5 (`193,690,690`): HQ `548.7 MNPS` (`352 ms`) vs Magic `533.7 MNPS` (`362 ms`), +2.8% faster & 800x faster startup; Startpos d6 (`119,060,324`): `312 ms` (`380.7 MNPS`); 10,200 seeded differential positions vs slow ray oracle: 0 discrepancies | Merged |

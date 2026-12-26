@@ -1,0 +1,42 @@
+namespace regicide.core.zobrist
+
+/// Deterministic SplitMix64 generator seeded from ASCII "REGICIDE".
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> u64 {
+    state += 0x9E37_79B9_7F4A_7C15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// Reproducible Zobrist hash keys derived completely in Blood.
+pub struct Zobrist {
+    pub psq: [u64; 768]
+    pub castling: [u64; 16]
+    pub ep_file: [u64; 8]
+    pub side: u64
+}
+
+pub fn Zobrist.new() -> Zobrist {
+    let state: u64 = 0x5245_4749_4349_4445
+    let psq: [u64; 768] = [0; 768]
+    for i in 0..768 {
+        psq[i] = splitmix64(mut state)
+    }
+    let castling: [u64; 16] = [0; 16]
+    for i in 0..16 {
+        castling[i] = splitmix64(mut state)
+    }
+    let ep_file: [u64; 8] = [0; 8]
+    for i in 0..8 {
+        ep_file[i] = splitmix64(mut state)
+    }
+    let side = splitmix64(mut state)
+    Zobrist { psq, castling, ep_file, side }
+}
+
+@inline(always)
+pub fn Zobrist.piece_sq(z: Zobrist, piece: u8, sq: u8) -> u64 {
+    z.psq[piece.to_u64() * 64 + sq.to_u64()]
+}

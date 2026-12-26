@@ -1,0 +1,825 @@
+namespace regicide.core.movegen
+
+/// Emit promotion moves (Q, R, B, N) into `list`.
+@inline(always)
+priv fn push_promos(mut list: regicide.core.types.MoveList, from: u8, to: u8, is_cap: bool) {
+    if is_cap {
+        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_PROMO_CAP_Q))
+        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_PROMO_CAP_R))
+        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_PROMO_CAP_B))
+        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_PROMO_CAP_N))
+    } else {
+        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_PROMO_Q))
+        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_PROMO_R))
+        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_PROMO_B))
+        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_PROMO_N))
+    }
+}
+
+/// Fast legal move generator using precomputed leaper attacks, magic sliders, check masks, and pin rays.
+/// Generates strictly legal moves directly with zero make/unmake legality filtering.
+@overflow(wrap)
+pub fn gen_legal(b: regicide.core.board.Board, t: regicide.core.board.Tables, mut list: regicide.core.types.MoveList) {
+    list.clear()
+    let us = b.side
+    let them = regicide.core.types.flip_color(us)
+    let us_idx = us.to_u64()
+    let them_idx = them.to_u64()
+    let us_base = us_idx * 6
+    let them_base = them_idx * 6
+
+    let us_occ = b.occ[us_idx]
+    let them_occ = b.occ[them_idx]
+    let all_occ = b.occ[2]
+    let ksq = b.king_sq[us_idx]
+    let kbit = regicide.core.types.sq_bb(ksq)
+
+    let enemy_p = b.pieces[them_base]
+    let enemy_n = b.pieces[them_base + 1]
+    let enemy_b = b.pieces[them_base + 2]
+    let enemy_r = b.pieces[them_base + 3]
+    let enemy_q = b.pieces[them_base + 4]
+    let enemy_bq = enemy_b | enemy_q
+    let enemy_rq = enemy_r | enemy_q
+
+    // 1. Direct checkers attacking our king
+    let checkers: u64 = (t.attacks.pawn(us, ksq) & enemy_p)
+        | (t.attacks.knight[ksq.to_u64()] & enemy_n)
+        | (t.attacks.bishop(ksq, all_occ) & enemy_bq)
+        | (t.attacks.rook(ksq, all_occ) & enemy_rq)
+
+    // 2. Legal king moves (with king removed from occupancy to prevent self-shielding)
+    let occ_no_king = all_occ ^ kbit
+    let king_targets = t.attacks.king[ksq.to_u64()] & (~us_occ)
+    let cur = king_targets
+    while cur != 0 {
+        let to = cur.trailing_zeros().to_u8()
+        if !regicide.core.board.is_sq_attacked_occ(b, t, to, them, occ_no_king) {
+            let flags = if (them_occ & regicide.core.types.sq_bb(to)) != 0 {
+                regicide.core.types.FLAG_CAPTURE
+            } else {
+                regicide.core.types.FLAG_QUIET
+            }
+            list.push(regicide.core.types.make_move(ksq, to, flags))
+        }
+        cur = cur.clear_lowest()
+    }
+
+    // 3. Double check: only king moves are legal
+    let num_checkers = checkers.popcount()
+    if num_checkers >= 2 {
+        return
+    }
+
+    // 4. Compute pinned own pieces
+    let pinned: u64 = 0
+    let pinners = (t.attacks.rook(ksq, them_occ) & enemy_rq)
+        | (t.attacks.bishop(ksq, them_occ) & enemy_bq)
+    let pcur = pinners
+    while pcur != 0 {
+        let psq = pcur.trailing_zeros().to_u8()
+        let between = t.attacks.between_bb(ksq, psq)
+        let own_blockers = between & us_occ
+        if own_blockers.popcount() == 1 {
+            pinned |= own_blockers
+        }
+        pcur = pcur.clear_lowest()
+    }
+
+    // 5. Evasion mask (all squares if not in check; checker + interposition ray if single check)
+    let evasion_mask: u64 = if num_checkers == 1 {
+        let csq = checkers.trailing_zeros().to_u8()
+        checkers | t.attacks.between_bb(ksq, csq)
+    } else {
+        0xFFFF_FFFF_FFFF_FFFF
+    }
+
+    // 6. Castling (only when not in check)
+    if num_checkers == 0 {
+        if us == regicide.core.types.WHITE {
+            if (b.castling & regicide.core.types.CASTLE_WK) != 0 {
+                if (all_occ & 0x0000_0000_0000_0060) == 0 {
+                    if !b.is_sq_attacked(t, 5, them) && !b.is_sq_attacked(t, 6, them) {
+                        list.push(regicide.core.types.make_move(4, 6, regicide.core.types.FLAG_KING_CASTLE))
+                    }
+                }
+            }
+            if (b.castling & regicide.core.types.CASTLE_WQ) != 0 {
+                if (all_occ & 0x0000_0000_0000_000E) == 0 {
+                    if !b.is_sq_attacked(t, 3, them) && !b.is_sq_attacked(t, 2, them) {
+                        list.push(regicide.core.types.make_move(4, 2, regicide.core.types.FLAG_QUEEN_CASTLE))
+                    }
+                }
+            }
+        } else {
+            if (b.castling & regicide.core.types.CASTLE_BK) != 0 {
+                if (all_occ & 0x6000_0000_0000_0000) == 0 {
+                    if !b.is_sq_attacked(t, 61, them) && !b.is_sq_attacked(t, 62, them) {
+                        list.push(regicide.core.types.make_move(60, 62, regicide.core.types.FLAG_KING_CASTLE))
+                    }
+                }
+            }
+            if (b.castling & regicide.core.types.CASTLE_BQ) != 0 {
+                if (all_occ & 0x0E00_0000_0000_0000) == 0 {
+                    if !b.is_sq_attacked(t, 59, them) && !b.is_sq_attacked(t, 58, them) {
+                        list.push(regicide.core.types.make_move(60, 58, regicide.core.types.FLAG_QUEEN_CASTLE))
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Pawns
+    let us_pawns = b.pieces[us_base]
+    let empty_occ = ~all_occ
+    let pawns = us_pawns
+    while pawns != 0 {
+        let from = pawns.trailing_zeros().to_u8()
+        let fbit = regicide.core.types.sq_bb(from)
+        let pin_mask: u64 = if (pinned & fbit) != 0 { t.attacks.line_bb(ksq, from) } else { 0xFFFF_FFFF_FFFF_FFFF }
+        let allowed = evasion_mask & pin_mask
+
+        if us == regicide.core.types.WHITE {
+            let to = from + 8
+            let to_bit = regicide.core.types.sq_bb(to)
+            if (empty_occ & to_bit) != 0 {
+                if (allowed & to_bit) != 0 {
+                    if from >= 48 {
+                        push_promos(mut list, from, to, false)
+                    } else {
+                        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET))
+                    }
+                }
+                if from < 16 {
+                    let to2 = from + 16
+                    let to2_bit = regicide.core.types.sq_bb(to2)
+                    if (empty_occ & to2_bit) != 0 && (allowed & to2_bit) != 0 {
+                        list.push(regicide.core.types.make_move(from, to2, regicide.core.types.FLAG_DOUBLE_PAWN))
+                    }
+                }
+            }
+            let caps = t.attacks.pawn_w[from.to_u64()] & them_occ & allowed
+            let ccur = caps
+            while ccur != 0 {
+                let cto = ccur.trailing_zeros().to_u8()
+                if from >= 48 {
+                    push_promos(mut list, from, cto, true)
+                } else {
+                    list.push(regicide.core.types.make_move(from, cto, regicide.core.types.FLAG_CAPTURE))
+                }
+                ccur = ccur.clear_lowest()
+            }
+        } else {
+            let to = from - 8
+            let to_bit = regicide.core.types.sq_bb(to)
+            if (empty_occ & to_bit) != 0 {
+                if (allowed & to_bit) != 0 {
+                    if from < 16 {
+                        push_promos(mut list, from, to, false)
+                    } else {
+                        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET))
+                    }
+                }
+                if from >= 48 {
+                    let to2 = from - 16
+                    let to2_bit = regicide.core.types.sq_bb(to2)
+                    if (empty_occ & to2_bit) != 0 && (allowed & to2_bit) != 0 {
+                        list.push(regicide.core.types.make_move(from, to2, regicide.core.types.FLAG_DOUBLE_PAWN))
+                    }
+                }
+            }
+            let caps = t.attacks.pawn_b[from.to_u64()] & them_occ & allowed
+            let ccur = caps
+            while ccur != 0 {
+                let cto = ccur.trailing_zeros().to_u8()
+                if from < 16 {
+                    push_promos(mut list, from, cto, true)
+                } else {
+                    list.push(regicide.core.types.make_move(from, cto, regicide.core.types.FLAG_CAPTURE))
+                }
+                ccur = ccur.clear_lowest()
+            }
+        }
+        pawns = pawns.clear_lowest()
+    }
+
+    // En passant captures (checked explicitly for horizontal discovered pin and check evasion)
+    if b.ep_sq < 64 {
+        let ep_cands = t.attacks.pawn(them, b.ep_sq) & us_pawns
+        let ecur = ep_cands
+        while ecur != 0 {
+            let from = ecur.trailing_zeros().to_u8()
+            if regicide.core.board.is_ep_capture_legal(b, t, from) {
+                list.push(regicide.core.types.make_move(from, b.ep_sq, regicide.core.types.FLAG_EP_CAPTURE))
+            }
+            ecur = ecur.clear_lowest()
+        }
+    }
+
+    // 8. Knights (pinned knights can never move)
+    let knights = b.pieces[us_base + 1] & (~pinned)
+    let ncur = knights
+    while ncur != 0 {
+        let from = ncur.trailing_zeros().to_u8()
+        let targets = t.attacks.knight[from.to_u64()] & (~us_occ) & evasion_mask
+        let tcur = targets
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let flags = if (them_occ & regicide.core.types.sq_bb(to)) != 0 {
+                regicide.core.types.FLAG_CAPTURE
+            } else {
+                regicide.core.types.FLAG_QUIET
+            }
+            list.push(regicide.core.types.make_move(from, to, flags))
+            tcur = tcur.clear_lowest()
+        }
+        ncur = ncur.clear_lowest()
+    }
+
+    // 9. Bishops
+    let bishops = b.pieces[us_base + 2]
+    let bcur = bishops
+    while bcur != 0 {
+        let from = bcur.trailing_zeros().to_u8()
+        let fbit = regicide.core.types.sq_bb(from)
+        let targets = t.attacks.bishop(from, all_occ) & (~us_occ) & evasion_mask
+        if (pinned & fbit) != 0 {
+            targets &= t.attacks.line_bb(ksq, from)
+        }
+        let tcur = targets
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let flags = if (them_occ & regicide.core.types.sq_bb(to)) != 0 {
+                regicide.core.types.FLAG_CAPTURE
+            } else {
+                regicide.core.types.FLAG_QUIET
+            }
+            list.push(regicide.core.types.make_move(from, to, flags))
+            tcur = tcur.clear_lowest()
+        }
+        bcur = bcur.clear_lowest()
+    }
+
+    // 10. Rooks
+    let rooks = b.pieces[us_base + 3]
+    let rcur = rooks
+    while rcur != 0 {
+        let from = rcur.trailing_zeros().to_u8()
+        let fbit = regicide.core.types.sq_bb(from)
+        let targets = t.attacks.rook(from, all_occ) & (~us_occ) & evasion_mask
+        if (pinned & fbit) != 0 {
+            targets &= t.attacks.line_bb(ksq, from)
+        }
+        let tcur = targets
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let flags = if (them_occ & regicide.core.types.sq_bb(to)) != 0 {
+                regicide.core.types.FLAG_CAPTURE
+            } else {
+                regicide.core.types.FLAG_QUIET
+            }
+            list.push(regicide.core.types.make_move(from, to, flags))
+            tcur = tcur.clear_lowest()
+        }
+        rcur = rcur.clear_lowest()
+    }
+
+    // 11. Queens
+    let queens = b.pieces[us_base + 4]
+    let qcur = queens
+    while qcur != 0 {
+        let from = qcur.trailing_zeros().to_u8()
+        let fbit = regicide.core.types.sq_bb(from)
+        let targets = (t.attacks.bishop(from, all_occ) | t.attacks.rook(from, all_occ)) & (~us_occ) & evasion_mask
+        if (pinned & fbit) != 0 {
+            targets &= t.attacks.line_bb(ksq, from)
+        }
+        let tcur = targets
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let flags = if (them_occ & regicide.core.types.sq_bb(to)) != 0 {
+                regicide.core.types.FLAG_CAPTURE
+            } else {
+                regicide.core.types.FLAG_QUIET
+            }
+            list.push(regicide.core.types.make_move(from, to, flags))
+            tcur = tcur.clear_lowest()
+        }
+        qcur = qcur.clear_lowest()
+    }
+}
+
+/// Fast legal move generator variant using Blood-generated MagicTables (for M4 benchmarking vs HQ).
+@overflow(wrap)
+pub fn gen_legal_magic(
+    b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    m: regicide.core.attacks.MagicTables,
+    mut list: regicide.core.types.MoveList
+) {
+    list.clear()
+    let us = b.side
+    let them = regicide.core.types.flip_color(us)
+    let us_idx = us.to_u64()
+    let them_idx = them.to_u64()
+    let us_base = us_idx * 6
+    let them_base = them_idx * 6
+
+    let us_occ = b.occ[us_idx]
+    let them_occ = b.occ[them_idx]
+    let all_occ = b.occ[2]
+    let ksq = b.king_sq[us_idx]
+    let kbit = regicide.core.types.sq_bb(ksq)
+
+    let enemy_p = b.pieces[them_base]
+    let enemy_n = b.pieces[them_base + 1]
+    let enemy_b = b.pieces[them_base + 2]
+    let enemy_r = b.pieces[them_base + 3]
+    let enemy_q = b.pieces[them_base + 4]
+    let enemy_bq = enemy_b | enemy_q
+    let enemy_rq = enemy_r | enemy_q
+
+    let checkers: u64 = (t.attacks.pawn(us, ksq) & enemy_p)
+        | (t.attacks.knight[ksq.to_u64()] & enemy_n)
+        | (m.bishop(ksq, all_occ) & enemy_bq)
+        | (m.rook(ksq, all_occ) & enemy_rq)
+
+    let occ_no_king = all_occ ^ kbit
+    let king_targets = t.attacks.king[ksq.to_u64()] & (~us_occ)
+    let cur = king_targets
+    while cur != 0 {
+        let to = cur.trailing_zeros().to_u8()
+        let attacked = (t.attacks.pawn(us, to) & enemy_p) != 0
+            || (t.attacks.knight[to.to_u64()] & enemy_n) != 0
+            || (t.attacks.king[to.to_u64()] & b.pieces[them_base + 5]) != 0
+            || (enemy_bq != 0 && (m.bishop(to, occ_no_king) & enemy_bq) != 0)
+            || (enemy_rq != 0 && (m.rook(to, occ_no_king) & enemy_rq) != 0)
+        if !attacked {
+            let flags = if (them_occ & regicide.core.types.sq_bb(to)) != 0 {
+                regicide.core.types.FLAG_CAPTURE
+            } else {
+                regicide.core.types.FLAG_QUIET
+            }
+            list.push(regicide.core.types.make_move(ksq, to, flags))
+        }
+        cur = cur.clear_lowest()
+    }
+
+    let num_checkers = checkers.popcount()
+    if num_checkers >= 2 {
+        return
+    }
+
+    let pinned: u64 = 0
+    let pinners = (m.rook(ksq, them_occ) & enemy_rq)
+        | (m.bishop(ksq, them_occ) & enemy_bq)
+    let pcur = pinners
+    while pcur != 0 {
+        let psq = pcur.trailing_zeros().to_u8()
+        let between = t.attacks.between_bb(ksq, psq)
+        let own_blockers = between & us_occ
+        if own_blockers.popcount() == 1 {
+            pinned |= own_blockers
+        }
+        pcur = pcur.clear_lowest()
+    }
+
+    let evasion_mask: u64 = if num_checkers == 1 {
+        let csq = checkers.trailing_zeros().to_u8()
+        checkers | t.attacks.between_bb(ksq, csq)
+    } else {
+        0xFFFF_FFFF_FFFF_FFFF
+    }
+
+    if num_checkers == 0 {
+        if us == regicide.core.types.WHITE {
+            if (b.castling & regicide.core.types.CASTLE_WK) != 0 && (all_occ & 0x60) == 0 {
+                if !b.is_sq_attacked(t, 5, them) && !b.is_sq_attacked(t, 6, them) {
+                    list.push(regicide.core.types.make_move(4, 6, regicide.core.types.FLAG_KING_CASTLE))
+                }
+            }
+            if (b.castling & regicide.core.types.CASTLE_WQ) != 0 && (all_occ & 0x0E) == 0 {
+                if !b.is_sq_attacked(t, 3, them) && !b.is_sq_attacked(t, 2, them) {
+                    list.push(regicide.core.types.make_move(4, 2, regicide.core.types.FLAG_QUEEN_CASTLE))
+                }
+            }
+        } else {
+            if (b.castling & regicide.core.types.CASTLE_BK) != 0 && (all_occ & 0x6000_0000_0000_0000) == 0 {
+                if !b.is_sq_attacked(t, 61, them) && !b.is_sq_attacked(t, 62, them) {
+                    list.push(regicide.core.types.make_move(60, 62, regicide.core.types.FLAG_KING_CASTLE))
+                }
+            }
+            if (b.castling & regicide.core.types.CASTLE_BQ) != 0 && (all_occ & 0x0E00_0000_0000_0000) == 0 {
+                if !b.is_sq_attacked(t, 59, them) && !b.is_sq_attacked(t, 58, them) {
+                    list.push(regicide.core.types.make_move(60, 58, regicide.core.types.FLAG_QUEEN_CASTLE))
+                }
+            }
+        }
+    }
+
+    let us_pawns = b.pieces[us_base]
+    let empty_occ = ~all_occ
+    let pawns = us_pawns
+    while pawns != 0 {
+        let from = pawns.trailing_zeros().to_u8()
+        let fbit = regicide.core.types.sq_bb(from)
+        let pin_mask: u64 = if (pinned & fbit) != 0 { t.attacks.line_bb(ksq, from) } else { 0xFFFF_FFFF_FFFF_FFFF }
+        let allowed = evasion_mask & pin_mask
+        if us == regicide.core.types.WHITE {
+            let to = from + 8
+            let to_bit = regicide.core.types.sq_bb(to)
+            if (empty_occ & to_bit) != 0 {
+                if (allowed & to_bit) != 0 {
+                    if from >= 48 { push_promos(mut list, from, to, false) }
+                    else { list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET)) }
+                }
+                if from < 16 {
+                    let to2 = from + 16
+                    let to2_bit = regicide.core.types.sq_bb(to2)
+                    if (empty_occ & to2_bit) != 0 && (allowed & to2_bit) != 0 {
+                        list.push(regicide.core.types.make_move(from, to2, regicide.core.types.FLAG_DOUBLE_PAWN))
+                    }
+                }
+            }
+            let caps = t.attacks.pawn_w[from.to_u64()] & them_occ & allowed
+            let ccur = caps
+            while ccur != 0 {
+                let cto = ccur.trailing_zeros().to_u8()
+                if from >= 48 { push_promos(mut list, from, cto, true) }
+                else { list.push(regicide.core.types.make_move(from, cto, regicide.core.types.FLAG_CAPTURE)) }
+                ccur = ccur.clear_lowest()
+            }
+        } else {
+            let to = from - 8
+            let to_bit = regicide.core.types.sq_bb(to)
+            if (empty_occ & to_bit) != 0 {
+                if (allowed & to_bit) != 0 {
+                    if from < 16 { push_promos(mut list, from, to, false) }
+                    else { list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET)) }
+                }
+                if from >= 48 {
+                    let to2 = from - 16
+                    let to2_bit = regicide.core.types.sq_bb(to2)
+                    if (empty_occ & to2_bit) != 0 && (allowed & to2_bit) != 0 {
+                        list.push(regicide.core.types.make_move(from, to2, regicide.core.types.FLAG_DOUBLE_PAWN))
+                    }
+                }
+            }
+            let caps = t.attacks.pawn_b[from.to_u64()] & them_occ & allowed
+            let ccur = caps
+            while ccur != 0 {
+                let cto = ccur.trailing_zeros().to_u8()
+                if from < 16 { push_promos(mut list, from, cto, true) }
+                else { list.push(regicide.core.types.make_move(from, cto, regicide.core.types.FLAG_CAPTURE)) }
+                ccur = ccur.clear_lowest()
+            }
+        }
+        pawns = pawns.clear_lowest()
+    }
+
+    if b.ep_sq < 64 {
+        let ep_cands = t.attacks.pawn(them, b.ep_sq) & us_pawns
+        let ecur = ep_cands
+        while ecur != 0 {
+            let from = ecur.trailing_zeros().to_u8()
+            if regicide.core.board.is_ep_capture_legal(b, t, from) {
+                list.push(regicide.core.types.make_move(from, b.ep_sq, regicide.core.types.FLAG_EP_CAPTURE))
+            }
+            ecur = ecur.clear_lowest()
+        }
+    }
+
+    let knights = b.pieces[us_base + 1] & (~pinned)
+    let ncur = knights
+    while ncur != 0 {
+        let from = ncur.trailing_zeros().to_u8()
+        let targets = t.attacks.knight[from.to_u64()] & (~us_occ) & evasion_mask
+        let tcur = targets
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let flags = if (them_occ & regicide.core.types.sq_bb(to)) != 0 { regicide.core.types.FLAG_CAPTURE } else { regicide.core.types.FLAG_QUIET }
+            list.push(regicide.core.types.make_move(from, to, flags))
+            tcur = tcur.clear_lowest()
+        }
+        ncur = ncur.clear_lowest()
+    }
+
+    let bcur = b.pieces[us_base + 2]
+    while bcur != 0 {
+        let from = bcur.trailing_zeros().to_u8()
+        let targets = m.bishop(from, all_occ) & (~us_occ) & evasion_mask
+        if (pinned & regicide.core.types.sq_bb(from)) != 0 { targets &= t.attacks.line_bb(ksq, from) }
+        let tcur = targets
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let flags = if (them_occ & regicide.core.types.sq_bb(to)) != 0 { regicide.core.types.FLAG_CAPTURE } else { regicide.core.types.FLAG_QUIET }
+            list.push(regicide.core.types.make_move(from, to, flags))
+            tcur = tcur.clear_lowest()
+        }
+        bcur = bcur.clear_lowest()
+    }
+
+    let rcur = b.pieces[us_base + 3]
+    while rcur != 0 {
+        let from = rcur.trailing_zeros().to_u8()
+        let targets = m.rook(from, all_occ) & (~us_occ) & evasion_mask
+        if (pinned & regicide.core.types.sq_bb(from)) != 0 { targets &= t.attacks.line_bb(ksq, from) }
+        let tcur = targets
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let flags = if (them_occ & regicide.core.types.sq_bb(to)) != 0 { regicide.core.types.FLAG_CAPTURE } else { regicide.core.types.FLAG_QUIET }
+            list.push(regicide.core.types.make_move(from, to, flags))
+            tcur = tcur.clear_lowest()
+        }
+        rcur = rcur.clear_lowest()
+    }
+
+    let qcur = b.pieces[us_base + 4]
+    while qcur != 0 {
+        let from = qcur.trailing_zeros().to_u8()
+        let targets = (m.bishop(from, all_occ) | m.rook(from, all_occ)) & (~us_occ) & evasion_mask
+        if (pinned & regicide.core.types.sq_bb(from)) != 0 { targets &= t.attacks.line_bb(ksq, from) }
+        let tcur = targets
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let flags = if (them_occ & regicide.core.types.sq_bb(to)) != 0 { regicide.core.types.FLAG_CAPTURE } else { regicide.core.types.FLAG_QUIET }
+            list.push(regicide.core.types.make_move(from, to, flags))
+            tcur = tcur.clear_lowest()
+        }
+        qcur = qcur.clear_lowest()
+    }
+}
+
+/// Independent slow legal move oracle using pure ray attacks and make/unmake king-safety filtering.
+@overflow(wrap)
+pub fn gen_legal_oracle(mut b: regicide.core.board.Board, t: regicide.core.board.Tables, mut list: regicide.core.types.MoveList) {
+    let pseudo = regicide.core.types.MoveList.new()
+    let us = b.side
+    let them = regicide.core.types.flip_color(us)
+    let us_idx = us.to_u64()
+    let them_idx = them.to_u64()
+    let us_base = us_idx * 6
+    let us_occ = b.occ[us_idx]
+    let them_occ = b.occ[them_idx]
+    let all_occ = b.occ[2]
+    let empty_occ = ~all_occ
+
+    // Pawns
+    let pcur = b.pieces[us_base]
+    while pcur != 0 {
+        let from = pcur.trailing_zeros().to_u8()
+        if us == regicide.core.types.WHITE {
+            let to = from + 8
+            if (empty_occ & regicide.core.types.sq_bb(to)) != 0 {
+                if from >= 48 { push_promos(mut pseudo, from, to, false) }
+                else {
+                    pseudo.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET))
+                    if from < 16 {
+                        let to2 = from + 16
+                        if (empty_occ & regicide.core.types.sq_bb(to2)) != 0 {
+                            pseudo.push(regicide.core.types.make_move(from, to2, regicide.core.types.FLAG_DOUBLE_PAWN))
+                        }
+                    }
+                }
+            }
+            let ccur = t.attacks.pawn_w[from.to_u64()] & them_occ
+            while ccur != 0 {
+                let cto = ccur.trailing_zeros().to_u8()
+                if from >= 48 { push_promos(mut pseudo, from, cto, true) }
+                else { pseudo.push(regicide.core.types.make_move(from, cto, regicide.core.types.FLAG_CAPTURE)) }
+                ccur = ccur.clear_lowest()
+            }
+            if b.ep_sq < 64 && (t.attacks.pawn_w[from.to_u64()] & regicide.core.types.sq_bb(b.ep_sq)) != 0 {
+                pseudo.push(regicide.core.types.make_move(from, b.ep_sq, regicide.core.types.FLAG_EP_CAPTURE))
+            }
+        } else {
+            let to = from - 8
+            if (empty_occ & regicide.core.types.sq_bb(to)) != 0 {
+                if from < 16 { push_promos(mut pseudo, from, to, false) }
+                else {
+                    pseudo.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET))
+                    if from >= 48 {
+                        let to2 = from - 16
+                        if (empty_occ & regicide.core.types.sq_bb(to2)) != 0 {
+                            pseudo.push(regicide.core.types.make_move(from, to2, regicide.core.types.FLAG_DOUBLE_PAWN))
+                        }
+                    }
+                }
+            }
+            let ccur = t.attacks.pawn_b[from.to_u64()] & them_occ
+            while ccur != 0 {
+                let cto = ccur.trailing_zeros().to_u8()
+                if from < 16 { push_promos(mut pseudo, from, cto, true) }
+                else { pseudo.push(regicide.core.types.make_move(from, cto, regicide.core.types.FLAG_CAPTURE)) }
+                ccur = ccur.clear_lowest()
+            }
+            if b.ep_sq < 64 && (t.attacks.pawn_b[from.to_u64()] & regicide.core.types.sq_bb(b.ep_sq)) != 0 {
+                pseudo.push(regicide.core.types.make_move(from, b.ep_sq, regicide.core.types.FLAG_EP_CAPTURE))
+            }
+        }
+        pcur = pcur.clear_lowest()
+    }
+
+    // Knights
+    let ncur = b.pieces[us_base + 1]
+    while ncur != 0 {
+        let from = ncur.trailing_zeros().to_u8()
+        let tcur = t.attacks.knight[from.to_u64()] & (~us_occ)
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let fl = if (them_occ & regicide.core.types.sq_bb(to)) != 0 { regicide.core.types.FLAG_CAPTURE } else { regicide.core.types.FLAG_QUIET }
+            pseudo.push(regicide.core.types.make_move(from, to, fl))
+            tcur = tcur.clear_lowest()
+        }
+        ncur = ncur.clear_lowest()
+    }
+
+    // Bishops (pure ray)
+    let bcur = b.pieces[us_base + 2]
+    while bcur != 0 {
+        let from = bcur.trailing_zeros().to_u8()
+        let tcur = regicide.core.attacks.attacks_ray_bishop(from, all_occ) & (~us_occ)
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let fl = if (them_occ & regicide.core.types.sq_bb(to)) != 0 { regicide.core.types.FLAG_CAPTURE } else { regicide.core.types.FLAG_QUIET }
+            pseudo.push(regicide.core.types.make_move(from, to, fl))
+            tcur = tcur.clear_lowest()
+        }
+        bcur = bcur.clear_lowest()
+    }
+
+    // Rooks (pure ray)
+    let rcur = b.pieces[us_base + 3]
+    while rcur != 0 {
+        let from = rcur.trailing_zeros().to_u8()
+        let tcur = regicide.core.attacks.attacks_ray_rook(from, all_occ) & (~us_occ)
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let fl = if (them_occ & regicide.core.types.sq_bb(to)) != 0 { regicide.core.types.FLAG_CAPTURE } else { regicide.core.types.FLAG_QUIET }
+            pseudo.push(regicide.core.types.make_move(from, to, fl))
+            tcur = tcur.clear_lowest()
+        }
+        rcur = rcur.clear_lowest()
+    }
+
+    // Queens (pure ray)
+    let qcur = b.pieces[us_base + 4]
+    while qcur != 0 {
+        let from = qcur.trailing_zeros().to_u8()
+        let att = regicide.core.attacks.attacks_ray_bishop(from, all_occ) | regicide.core.attacks.attacks_ray_rook(from, all_occ)
+        let tcur = att & (~us_occ)
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            let fl = if (them_occ & regicide.core.types.sq_bb(to)) != 0 { regicide.core.types.FLAG_CAPTURE } else { regicide.core.types.FLAG_QUIET }
+            pseudo.push(regicide.core.types.make_move(from, to, fl))
+            tcur = tcur.clear_lowest()
+        }
+        qcur = qcur.clear_lowest()
+    }
+
+    // King + Castling (pure ray checks)
+    let ksq = b.king_sq[us_idx]
+    let kcur = t.attacks.king[ksq.to_u64()] & (~us_occ)
+    while kcur != 0 {
+        let to = kcur.trailing_zeros().to_u8()
+        let fl = if (them_occ & regicide.core.types.sq_bb(to)) != 0 { regicide.core.types.FLAG_CAPTURE } else { regicide.core.types.FLAG_QUIET }
+        pseudo.push(regicide.core.types.make_move(ksq, to, fl))
+        kcur = kcur.clear_lowest()
+    }
+    if !regicide.core.board.is_sq_attacked_ray(b, t, ksq, them, all_occ) {
+        if us == regicide.core.types.WHITE {
+            if (b.castling & regicide.core.types.CASTLE_WK) != 0 && (all_occ & 0x60) == 0 {
+                if !regicide.core.board.is_sq_attacked_ray(b, t, 5, them, all_occ) && !regicide.core.board.is_sq_attacked_ray(b, t, 6, them, all_occ) {
+                    pseudo.push(regicide.core.types.make_move(4, 6, regicide.core.types.FLAG_KING_CASTLE))
+                }
+            }
+            if (b.castling & regicide.core.types.CASTLE_WQ) != 0 && (all_occ & 0x0E) == 0 {
+                if !regicide.core.board.is_sq_attacked_ray(b, t, 3, them, all_occ) && !regicide.core.board.is_sq_attacked_ray(b, t, 2, them, all_occ) {
+                    pseudo.push(regicide.core.types.make_move(4, 2, regicide.core.types.FLAG_QUEEN_CASTLE))
+                }
+            }
+        } else {
+            if (b.castling & regicide.core.types.CASTLE_BK) != 0 && (all_occ & 0x6000_0000_0000_0000) == 0 {
+                if !regicide.core.board.is_sq_attacked_ray(b, t, 61, them, all_occ) && !regicide.core.board.is_sq_attacked_ray(b, t, 62, them, all_occ) {
+                    pseudo.push(regicide.core.types.make_move(60, 62, regicide.core.types.FLAG_KING_CASTLE))
+                }
+            }
+            if (b.castling & regicide.core.types.CASTLE_BQ) != 0 && (all_occ & 0x0E00_0000_0000_0000) == 0 {
+                if !regicide.core.board.is_sq_attacked_ray(b, t, 59, them, all_occ) && !regicide.core.board.is_sq_attacked_ray(b, t, 58, them, all_occ) {
+                    pseudo.push(regicide.core.types.make_move(60, 58, regicide.core.types.FLAG_QUEEN_CASTLE))
+                }
+            }
+        }
+    }
+
+    // Filter pseudo-legal moves by make/unmake + ray attack test
+    list.clear()
+    for i in 0..pseudo.count {
+        let mv = pseudo.moves[i]
+        b.make_move(t, mv)
+        let my_king = b.king_sq[us_idx]
+        let illegal = regicide.core.board.is_sq_attacked_ray(b, t, my_king, them, b.occ[2])
+        b.unmake_move()
+        if !illegal {
+            list.push(mv)
+        }
+    }
+}
+
+/// Resolve a UCI coordinate move string (e.g. "e2e4", "e7e8q") against legal moves.
+pub fn parse_uci_move(b: regicide.core.board.Board, t: regicide.core.board.Tables, uci: str) -> Option<u32> {
+    let list = regicide.core.types.MoveList.new()
+    gen_legal(b, t, mut list)
+    for i in 0..list.count {
+        let mv = list.moves[i]
+        if regicide.core.types.move_to_uci(mv) == uci {
+            return .Some(mv)
+        }
+    }
+    .None
+}
+
+/// Evaluate exact game status according to FIDE rules (mate precedes 50/75-move & repetition).
+pub fn game_status(b: regicide.core.board.Board, t: regicide.core.board.Tables) -> regicide.core.board.GameStatus {
+    let list = regicide.core.types.MoveList.new()
+    gen_legal(b, t, mut list)
+    if list.count == 0 {
+        if b.in_check(t) {
+            return regicide.core.board.GameStatus.Checkmate { winner: regicide.core.types.flip_color(b.side) }
+        }
+        return regicide.core.board.GameStatus.Stalemate
+    }
+    if b.is_insufficient_material() {
+        return regicide.core.board.GameStatus.DrawInsufficientMaterial
+    }
+    let reps = b.repetition_count()
+    if reps >= 5 {
+        return regicide.core.board.GameStatus.DrawFivefoldRepetition
+    }
+    if b.halfmove >= 150 {
+        return regicide.core.board.GameStatus.DrawSeventyFiveMove
+    }
+    if reps >= 3 {
+        return regicide.core.board.GameStatus.DrawThreefoldClaimable
+    }
+    if b.halfmove >= 100 {
+        return regicide.core.board.GameStatus.DrawFiftyMoveClaimable
+    }
+    regicide.core.board.GameStatus.Ongoing
+}
+
+/// Bulk-counting perft (legal leaf nodes, draw adjudication disabled).
+pub fn perft(mut b: regicide.core.board.Board, t: regicide.core.board.Tables, depth: u32) -> u64 {
+    if depth == 0 {
+        return 1
+    }
+    let list = regicide.core.types.MoveList.new()
+    gen_legal(b, t, mut list)
+    if depth == 1 {
+        return list.count
+    }
+    let nodes: u64 = 0
+    for i in 0..list.count {
+        b.make_move(t, list.moves[i])
+        nodes += perft(mut b, t, depth - 1)
+        b.unmake_move()
+    }
+    nodes
+}
+
+/// Bulk-counting perft using MagicTables (for M4 sliding-strategy comparison).
+pub fn perft_magic(mut b: regicide.core.board.Board, t: regicide.core.board.Tables, m: regicide.core.attacks.MagicTables, depth: u32) -> u64 {
+    if depth == 0 {
+        return 1
+    }
+    let list = regicide.core.types.MoveList.new()
+    gen_legal_magic(b, t, m, mut list)
+    if depth == 1 {
+        return list.count
+    }
+    let nodes: u64 = 0
+    for i in 0..list.count {
+        b.make_move(t, list.moves[i])
+        nodes += perft_magic(mut b, t, m, depth - 1)
+        b.unmake_move()
+    }
+    nodes
+}
+
+/// Perft divide: returns (move, subtree_nodes) pairs for every root legal move.
+pub fn divide(mut b: regicide.core.board.Board, t: regicide.core.board.Tables, depth: u32) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = Vec.with_capacity(64)
+    if depth == 0 {
+        return out
+    }
+    let list = regicide.core.types.MoveList.new()
+    gen_legal(b, t, mut list)
+    for i in 0..list.count {
+        let mv = list.moves[i]
+        b.make_move(t, mv)
+        let cnt = if depth == 1 { 1 } else { perft(mut b, t, depth - 1) }
+        b.unmake_move()
+        out.push((mv, cnt))
+    }
+    out
+}

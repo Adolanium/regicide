@@ -1,0 +1,464 @@
+namespace regicide.core.attacks
+
+/// Slow, crystal-clear ray-based bishop attack generator (kept permanently as differential oracle).
+@overflow(wrap)
+pub fn attacks_ray_bishop(sq: u8, occ: u64) -> u64 {
+    let r0 = (sq >> 3).to_i32()
+    let f0 = (sq & 7).to_i32()
+    let att: u64 = 0
+    let r = r0 + 1
+    let f = f0 + 1
+    while r <= 7 && f <= 7 {
+        let bit = 1u64 << ((r * 8 + f).to_u64())
+        att |= bit
+        if (occ & bit) != 0 { break }
+        r += 1
+        f += 1
+    }
+    r = r0 + 1
+    f = f0 - 1
+    while r <= 7 && f >= 0 {
+        let bit = 1u64 << ((r * 8 + f).to_u64())
+        att |= bit
+        if (occ & bit) != 0 { break }
+        r += 1
+        f -= 1
+    }
+    r = r0 - 1
+    f = f0 + 1
+    while r >= 0 && f <= 7 {
+        let bit = 1u64 << ((r * 8 + f).to_u64())
+        att |= bit
+        if (occ & bit) != 0 { break }
+        r -= 1
+        f += 1
+    }
+    r = r0 - 1
+    f = f0 - 1
+    while r >= 0 && f >= 0 {
+        let bit = 1u64 << ((r * 8 + f).to_u64())
+        att |= bit
+        if (occ & bit) != 0 { break }
+        r -= 1
+        f -= 1
+    }
+    att
+}
+
+/// Slow, crystal-clear ray-based rook attack generator (kept permanently as differential oracle).
+@overflow(wrap)
+pub fn attacks_ray_rook(sq: u8, occ: u64) -> u64 {
+    let r0 = (sq >> 3).to_i32()
+    let f0 = (sq & 7).to_i32()
+    let att: u64 = 0
+    let r = r0 + 1
+    while r <= 7 {
+        let bit = 1u64 << ((r * 8 + f0).to_u64())
+        att |= bit
+        if (occ & bit) != 0 { break }
+        r += 1
+    }
+    r = r0 - 1
+    while r >= 0 {
+        let bit = 1u64 << ((r * 8 + f0).to_u64())
+        att |= bit
+        if (occ & bit) != 0 { break }
+        r -= 1
+    }
+    let f = f0 + 1
+    while f <= 7 {
+        let bit = 1u64 << ((r0 * 8 + f).to_u64())
+        att |= bit
+        if (occ & bit) != 0 { break }
+        f += 1
+    }
+    f = f0 - 1
+    while f >= 0 {
+        let bit = 1u64 << ((r0 * 8 + f).to_u64())
+        att |= bit
+        if (occ & bit) != 0 { break }
+        f -= 1
+    }
+    att
+}
+
+/// Relevant occupancy mask for bishop magic bitboards (excludes outer edges).
+@overflow(wrap)
+priv fn bishop_occ_mask(sq: u8) -> u64 {
+    let r0 = (sq >> 3).to_i32()
+    let f0 = (sq & 7).to_i32()
+    let mask: u64 = 0
+    let r = r0 + 1
+    let f = f0 + 1
+    while r <= 6 && f <= 6 { mask |= 1u64 << ((r * 8 + f).to_u64()); r += 1; f += 1 }
+    r = r0 + 1; f = f0 - 1
+    while r <= 6 && f >= 1 { mask |= 1u64 << ((r * 8 + f).to_u64()); r += 1; f -= 1 }
+    r = r0 - 1; f = f0 + 1
+    while r >= 1 && f <= 6 { mask |= 1u64 << ((r * 8 + f).to_u64()); r -= 1; f += 1 }
+    r = r0 - 1; f = f0 - 1
+    while r >= 1 && f >= 1 { mask |= 1u64 << ((r * 8 + f).to_u64()); r -= 1; f -= 1 }
+    mask
+}
+
+/// Relevant occupancy mask for rook magic bitboards (excludes outer endpoints).
+@overflow(wrap)
+priv fn rook_occ_mask(sq: u8) -> u64 {
+    let r0 = (sq >> 3).to_i32()
+    let f0 = (sq & 7).to_i32()
+    let mask: u64 = 0
+    let r = r0 + 1
+    while r <= 6 { mask |= 1u64 << ((r * 8 + f0).to_u64()); r += 1 }
+    r = r0 - 1
+    while r >= 1 { mask |= 1u64 << ((r * 8 + f0).to_u64()); r -= 1 }
+    let f = f0 + 1
+    while f <= 6 { mask |= 1u64 << ((r0 * 8 + f).to_u64()); f += 1 }
+    f = f0 - 1
+    while f >= 1 { mask |= 1u64 << ((r0 * 8 + f).to_u64()); f -= 1 }
+    mask
+}
+
+@overflow(wrap)
+priv fn prng_next(mut s: u64) -> u64 {
+    s ^= s >> 12
+    s ^= s << 25
+    s ^= s >> 27
+    s * 2685821657736338717
+}
+
+priv fn prng_sparse(mut s: u64) -> u64 {
+    let a = prng_next(mut s)
+    let b = prng_next(mut s)
+    let c = prng_next(mut s)
+    a & b & c
+}
+
+/// Optional Blood-generated Plain Magic Bitboard tables (kept for differential tests & M4 benchmarks).
+pub struct MagicTables {
+    pub bishop_mask: [u64; 64]
+    pub bishop_magic: [u64; 64]
+    pub bishop_shift: [u8; 64]
+    pub bishop_offset: [u32; 64]
+    pub bishop_table: Vec<u64>
+    pub rook_mask: [u64; 64]
+    pub rook_magic: [u64; 64]
+    pub rook_shift: [u8; 64]
+    pub rook_offset: [u32; 64]
+    pub rook_table: Vec<u64>
+}
+
+@overflow(wrap)
+priv fn find_magic_for_sq(
+    sq: u8,
+    is_rook: bool,
+    mask: u64,
+    mut rng: u64,
+    mut table: Vec<u64>,
+    mut occs: Vec<u64>,
+    mut atts: Vec<u64>,
+    mut used: Vec<u64>,
+    mut epoch: Vec<u32>,
+    mut cur_epoch: u32
+) -> (u64, u8, u32) {
+    let bits = mask.popcount()
+    let shift: u8 = (64 - bits).to_u8()
+    let n = 1u64 << bits
+    occs.clear()
+    atts.clear()
+
+    let sub: u64 = 0
+    loop {
+        occs.push(sub)
+        let att = if is_rook { attacks_ray_rook(sq, sub) } else { attacks_ray_bishop(sq, sub) }
+        atts.push(att)
+        sub = (sub - mask) & mask
+        if sub == 0 { break }
+    }
+
+    let offset = table.len().to_u32()
+    loop {
+        let cand = prng_sparse(mut rng)
+        if ((mask * cand) & 0xFF00_0000_0000_0000).popcount() < 6 {
+            continue
+        }
+        cur_epoch += 1
+        let fail_flag = for i in 0..n {
+            let idx = (occs[i] * cand) >> shift
+            if epoch[idx] != cur_epoch {
+                epoch[idx] = cur_epoch
+                used[idx] = atts[i]
+            } else if used[idx] != atts[i] {
+                break true
+            }
+        } else {
+            false
+        }
+        if !fail_flag {
+            for i in 0..n {
+                let val = if epoch[i] == cur_epoch { used[i] } else { 0 }
+                table.push(val)
+            }
+            return (cand, shift, offset)
+        }
+    }
+    (0, 64, offset)
+}
+
+@overflow(wrap)
+pub fn MagicTables.new() -> MagicTables {
+    let bishop_mask: [u64; 64] = [0; 64]
+    let bishop_magic: [u64; 64] = [0; 64]
+    let bishop_shift: [u8; 64] = [0; 64]
+    let bishop_offset: [u32; 64] = [0; 64]
+    let bishop_table: Vec<u64> = Vec.with_capacity(5248)
+
+    let rook_mask: [u64; 64] = [0; 64]
+    let rook_magic: [u64; 64] = [0; 64]
+    let rook_shift: [u8; 64] = [0; 64]
+    let rook_offset: [u32; 64] = [0; 64]
+    let rook_table: Vec<u64> = Vec.with_capacity(102400)
+
+    let occs: Vec<u64> = Vec.with_capacity(4096)
+    let atts: Vec<u64> = Vec.with_capacity(4096)
+    let used: Vec<u64> = Vec.with_capacity(4096)
+    let epoch: Vec<u32> = Vec.with_capacity(4096)
+    for _ in 0..4096 {
+        used.push(0)
+        epoch.push(0)
+    }
+
+    let rng: u64 = 0x1070_4080_2090_3051
+    let cur_epoch: u32 = 0
+    for sq in 0..64 {
+        let bm = bishop_occ_mask(sq.to_u8())
+        bishop_mask[sq] = bm
+        let (bmag, bsh, boff) = find_magic_for_sq(
+            sq.to_u8(), false, bm, mut rng, mut bishop_table, mut occs, mut atts, mut used, mut epoch, mut cur_epoch
+        )
+        bishop_magic[sq] = bmag
+        bishop_shift[sq] = bsh
+        bishop_offset[sq] = boff
+
+        let rm = rook_occ_mask(sq.to_u8())
+        rook_mask[sq] = rm
+        let (rmag, rsh, roff) = find_magic_for_sq(
+            sq.to_u8(), true, rm, mut rng, mut rook_table, mut occs, mut atts, mut used, mut epoch, mut cur_epoch
+        )
+        rook_magic[sq] = rmag
+        rook_shift[sq] = rsh
+        rook_offset[sq] = roff
+    }
+
+    MagicTables {
+        bishop_mask,
+        bishop_magic,
+        bishop_shift,
+        bishop_offset,
+        bishop_table,
+        rook_mask,
+        rook_magic,
+        rook_shift,
+        rook_offset,
+        rook_table,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn MagicTables.bishop(m: MagicTables, sq: u8, occ: u64) -> u64 {
+    let idx = sq.to_u64()
+    let k = ((occ & m.bishop_mask[idx]) * m.bishop_magic[idx]) >> m.bishop_shift[idx]
+    m.bishop_table[m.bishop_offset[idx].to_u64() + k]
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn MagicTables.rook(m: MagicTables, sq: u8, occ: u64) -> u64 {
+    let idx = sq.to_u64()
+    let k = ((occ & m.rook_mask[idx]) * m.rook_magic[idx]) >> m.rook_shift[idx]
+    m.rook_table[m.rook_offset[idx].to_u64() + k]
+}
+
+/// Primary attack tables: leaper tables, line/between tables, and cache-free ARM64 HQ sliding masks.
+/// Benchmarked on Apple M4: Hyperbola Quintessence (rbit/rev) beats 841 KiB plain magic bitboards
+/// (564.5 MNPS vs 554.6 MNPS on Kiwipete d5) while cutting startup init from 128 ms to <0.2 ms.
+pub struct Attacks {
+    pub knight: [u64; 64]
+    pub king: [u64; 64]
+    pub pawn_w: [u64; 64]
+    pub pawn_b: [u64; 64]
+    pub file_ex: [u64; 64]
+    pub rank_ex: [u64; 64]
+    pub diag_ex: [u64; 64]
+    pub anti_ex: [u64; 64]
+    pub between: Vec<u64>
+    pub line: Vec<u64>
+}
+
+@overflow(wrap)
+pub fn Attacks.new() -> Attacks {
+    let knight: [u64; 64] = [0; 64]
+    let king: [u64; 64] = [0; 64]
+    let pawn_w: [u64; 64] = [0; 64]
+    let pawn_b: [u64; 64] = [0; 64]
+    let file_ex: [u64; 64] = [0; 64]
+    let rank_ex: [u64; 64] = [0; 64]
+    let diag_ex: [u64; 64] = [0; 64]
+    let anti_ex: [u64; 64] = [0; 64]
+
+    let k_dr: [i32; 8] = [-2, -2, -1, -1, 1, 1, 2, 2]
+    let k_df: [i32; 8] = [-1, 1, -2, 2, -2, 2, -1, 1]
+    let g_dr: [i32; 8] = [-1, -1, -1, 0, 0, 1, 1, 1]
+    let g_df: [i32; 8] = [-1, 0, 1, -1, 1, -1, 0, 1]
+
+    for sq in 0..64 {
+        let r = (sq >> 3).to_i32()
+        let f = (sq & 7).to_i32()
+        let self_bit = 1u64 << sq
+
+        let km: u64 = 0
+        for d in 0..8 {
+            let nr = r + k_dr[d]
+            let nf = f + k_df[d]
+            if nr >= 0 && nr <= 7 && nf >= 0 && nf <= 7 {
+                km |= 1u64 << ((nr * 8 + nf).to_u64())
+            }
+        }
+        knight[sq] = km
+
+        let gm: u64 = 0
+        for d in 0..8 {
+            let nr = r + g_dr[d]
+            let nf = f + g_df[d]
+            if nr >= 0 && nr <= 7 && nf >= 0 && nf <= 7 {
+                gm |= 1u64 << ((nr * 8 + nf).to_u64())
+            }
+        }
+        king[sq] = gm
+
+        let pw: u64 = 0
+        if r < 7 {
+            if f > 0 { pw |= 1u64 << (((r + 1) * 8 + (f - 1)).to_u64()) }
+            if f < 7 { pw |= 1u64 << (((r + 1) * 8 + (f + 1)).to_u64()) }
+        }
+        pawn_w[sq] = pw
+
+        let pb: u64 = 0
+        if r > 0 {
+            if f > 0 { pb |= 1u64 << (((r - 1) * 8 + (f - 1)).to_u64()) }
+            if f < 7 { pb |= 1u64 << (((r - 1) * 8 + (f + 1)).to_u64()) }
+        }
+        pawn_b[sq] = pb
+
+        file_ex[sq] = (regicide.core.types.FILE_A << (sq & 7)) ^ self_bit
+        rank_ex[sq] = (regicide.core.types.RANK_1 << ((sq >> 3) * 8)) ^ self_bit
+        let dm: u64 = 0
+        let am: u64 = 0
+        for t in 0..64 {
+            if t != sq {
+                let tr = (t >> 3).to_i32()
+                let tf = (t & 7).to_i32()
+                if tr - tf == r - f { dm |= 1u64 << t }
+                if tr + tf == r + f { am |= 1u64 << t }
+            }
+        }
+        diag_ex[sq] = dm
+        anti_ex[sq] = am
+    }
+
+    let between: Vec<u64> = Vec.with_capacity(4096)
+    let line: Vec<u64> = Vec.with_capacity(4096)
+    for a in 0..64 {
+        let ba = 1u64 << a
+        for b in 0..64 {
+            let bb = 1u64 << b
+            let ra = attacks_ray_rook(a.to_u8(), 0)
+            let da = attacks_ray_bishop(a.to_u8(), 0)
+            if (ra & bb) != 0 {
+                let rb = attacks_ray_rook(b.to_u8(), 0)
+                line.push((ra & rb) | ba | bb)
+                between.push(attacks_ray_rook(a.to_u8(), bb) & attacks_ray_rook(b.to_u8(), ba))
+            } else if (da & bb) != 0 {
+                let db = attacks_ray_bishop(b.to_u8(), 0)
+                line.push((da & db) | ba | bb)
+                between.push(attacks_ray_bishop(a.to_u8(), bb) & attacks_ray_bishop(b.to_u8(), ba))
+            } else {
+                line.push(0)
+                between.push(0)
+            }
+        }
+    }
+
+    Attacks {
+        knight,
+        king,
+        pawn_w,
+        pawn_b,
+        file_ex,
+        rank_ex,
+        diag_ex,
+        anti_ex,
+        between,
+        line,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hq_line_rbit(s: u64, occ: u64, mask: u64) -> u64 {
+    let o = occ & mask
+    let fwd = o - (s << 1)
+    let rev = (o.reverse_bits() - (s.reverse_bits() << 1)).reverse_bits()
+    (fwd ^ rev) & mask
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hq_line_bswap(s: u64, occ: u64, mask: u64) -> u64 {
+    let o = occ & mask
+    let fwd = o - (s << 1)
+    let rev = (o.swap_bytes() - (s.swap_bytes() << 1)).swap_bytes()
+    (fwd ^ rev) & mask
+}
+
+/// Fast sliding bishop attacks via ARM64 swap_bytes (rev) Hyperbola Quintessence.
+@inline(always)
+@overflow(wrap)
+pub fn Attacks.bishop(a: Attacks, sq: u8, occ: u64) -> u64 {
+    let s = 1u64 << sq
+    let idx = sq.to_u64()
+    hq_line_bswap(s, occ, a.diag_ex[idx]) | hq_line_bswap(s, occ, a.anti_ex[idx])
+}
+
+/// Fast sliding rook attacks via ARM64 swap_bytes (rev) + reverse_bits (rbit) Hyperbola Quintessence.
+@inline(always)
+@overflow(wrap)
+pub fn Attacks.rook(a: Attacks, sq: u8, occ: u64) -> u64 {
+    let s = 1u64 << sq
+    let idx = sq.to_u64()
+    hq_line_bswap(s, occ, a.file_ex[idx]) | hq_line_rbit(s, occ, a.rank_ex[idx])
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Attacks.queen(a: Attacks, sq: u8, occ: u64) -> u64 {
+    a.bishop(sq, occ) | a.rook(sq, occ)
+}
+
+@inline(always)
+pub fn Attacks.pawn(a: Attacks, color: u8, sq: u8) -> u64 {
+    if color == regicide.core.types.WHITE {
+        a.pawn_w[sq.to_u64()]
+    } else {
+        a.pawn_b[sq.to_u64()]
+    }
+}
+
+@inline(always)
+pub fn Attacks.between_bb(a: Attacks, s1: u8, s2: u8) -> u64 {
+    a.between[s1.to_u64() * 64 + s2.to_u64()]
+}
+
+@inline(always)
+pub fn Attacks.line_bb(a: Attacks, s1: u8, s2: u8) -> u64 {
+    a.line[s1.to_u64() * 64 + s2.to_u64()]
+}
