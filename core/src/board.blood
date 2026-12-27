@@ -41,6 +41,9 @@ pub struct Undo {
     pub halfmove: u16
     pub hash: u64
     pub pawn_hash: u64
+    pub w_nonpawn_hash: u64
+    pub b_nonpawn_hash: u64
+    pub minor_hash: u64
 }
 
 /// Game adjudication state (separate from search draw heuristics).
@@ -82,6 +85,9 @@ pub struct Board {
     pub fullmove: u16
     pub hash: u64
     pub pawn_hash: u64
+    pub w_nonpawn_hash: u64
+    pub b_nonpawn_hash: u64
+    pub minor_hash: u64
     pub history: Vec<Undo>
 }
 
@@ -99,6 +105,9 @@ pub fn Board.empty() -> Board {
         fullmove: 1,
         hash: 0,
         pawn_hash: 0,
+        w_nonpawn_hash: 0,
+        b_nonpawn_hash: 0,
+        minor_hash: 0,
         history: Vec.with_capacity(512),
     }
 }
@@ -228,6 +237,38 @@ pub fn Board.has_legal_ep(b: Board, t: Tables) -> bool {
         cur = cur.clear_lowest()
     }
     false
+}
+
+/// Bitmask of minor pieces + kings: WN(1), WB(2), WK(5), BN(7), BB(8), BK(11).
+const MINOR_KING_MASK: u32 = 0x09A6
+
+/// Recompute correction-history structural hashes `(w_nonpawn, b_nonpawn, minor)` from scratch.
+@overflow(wrap)
+pub fn Board.compute_corr_hashes(b: Board, t: Tables) -> (u64, u64, u64) {
+    let wnp: u64 = 0
+    let bnp: u64 = 0
+    let mh: u64 = 0
+    for p in 0..12 {
+        if p == 0 || p == 6 {
+            continue
+        }
+        let bb = b.pieces[p]
+        let is_minor = ((1u32 << p.to_u32()) & MINOR_KING_MASK) != 0
+        while bb != 0 {
+            let sq = bb.trailing_zeros().to_u8()
+            let key = t.zobrist.piece_sq(p.to_u8(), sq)
+            if p < 6 {
+                wnp ^= key
+            } else {
+                bnp ^= key
+            }
+            if is_minor {
+                mh ^= key
+            }
+            bb = bb.clear_lowest()
+        }
+    }
+    (wnp, bnp, mh)
 }
 
 /// Recompute full Zobrist position hash and pawn hash from scratch.
@@ -452,8 +493,12 @@ pub fn Board.from_fen(fen: str, t: Tables) -> Board fails { FenError } {
 
     b.ep_hashed = b.has_legal_ep(t)
     let (h, ph) = b.compute_hashes(t)
+    let (wnp, bnp, mh) = b.compute_corr_hashes(t)
     b.hash = h
     b.pawn_hash = ph
+    b.w_nonpawn_hash = wnp
+    b.b_nonpawn_hash = bnp
+    b.minor_hash = mh
     b
 }
 
@@ -544,6 +589,24 @@ pub fn Board.to_fen(b: Board) -> str {
 
 @inline(always)
 @overflow(wrap)
+priv fn xor_piece_hashes(mut b: Board, piece: u8, key: u64) {
+    b.hash ^= key
+    if piece == 0 || piece == 6 {
+        b.pawn_hash ^= key
+    } else {
+        if piece < 6 {
+            b.w_nonpawn_hash ^= key
+        } else {
+            b.b_nonpawn_hash ^= key
+        }
+        if ((1u32 << piece.to_u32()) & MINOR_KING_MASK) != 0 {
+            b.minor_hash ^= key
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn put_piece(mut b: Board, t: Tables, piece: u8, sq: u8) {
     let bit = regicide.core.types.sq_bb(sq)
     let c = regicide.core.types.piece_color(piece).to_u64()
@@ -551,11 +614,7 @@ priv fn put_piece(mut b: Board, t: Tables, piece: u8, sq: u8) {
     b.occ[c] |= bit
     b.occ[2] |= bit
     b.mailbox[sq.to_u64()] = piece
-    let key = t.zobrist.piece_sq(piece, sq)
-    b.hash ^= key
-    if piece == 0 || piece == 6 {
-        b.pawn_hash ^= key
-    }
+    xor_piece_hashes(mut b, piece, t.zobrist.piece_sq(piece, sq))
 }
 
 @inline(always)
@@ -567,11 +626,7 @@ priv fn remove_piece(mut b: Board, t: Tables, piece: u8, sq: u8) {
     b.occ[c] ^= bit
     b.occ[2] ^= bit
     b.mailbox[sq.to_u64()] = regicide.core.types.EMPTY
-    let key = t.zobrist.piece_sq(piece, sq)
-    b.hash ^= key
-    if piece == 0 || piece == 6 {
-        b.pawn_hash ^= key
-    }
+    xor_piece_hashes(mut b, piece, t.zobrist.piece_sq(piece, sq))
 }
 
 @inline(always)
@@ -584,11 +639,7 @@ priv fn move_piece_quiet(mut b: Board, t: Tables, piece: u8, from: u8, to: u8) {
     b.occ[2] ^= mask
     b.mailbox[from.to_u64()] = regicide.core.types.EMPTY
     b.mailbox[to.to_u64()] = piece
-    let key = t.zobrist.piece_sq(piece, from) ^ t.zobrist.piece_sq(piece, to)
-    b.hash ^= key
-    if piece == 0 || piece == 6 {
-        b.pawn_hash ^= key
-    }
+    xor_piece_hashes(mut b, piece, t.zobrist.piece_sq(piece, from) ^ t.zobrist.piece_sq(piece, to))
 }
 
 /// Apply a legal or pseudo-legal move onto the board, pushing an undo entry.
@@ -615,6 +666,9 @@ pub fn Board.make_move(mut b: Board, t: Tables, mv: u32) {
         halfmove: b.halfmove,
         hash: b.hash,
         pawn_hash: b.pawn_hash,
+        w_nonpawn_hash: b.w_nonpawn_hash,
+        b_nonpawn_hash: b.b_nonpawn_hash,
+        minor_hash: b.minor_hash,
     })
 
     // Clear old EP key if hashed
@@ -714,6 +768,9 @@ pub fn Board.unmake_move(mut b: Board) {
     b.halfmove = u.halfmove
     b.hash = u.hash
     b.pawn_hash = u.pawn_hash
+    b.w_nonpawn_hash = u.w_nonpawn_hash
+    b.b_nonpawn_hash = u.b_nonpawn_hash
+    b.minor_hash = u.minor_hash
 
     let us_idx = us.to_u64()
     let them_idx = them.to_u64()
@@ -793,6 +850,9 @@ pub fn Board.make_null_move(mut b: Board, t: Tables) {
         halfmove: b.halfmove,
         hash: b.hash,
         pawn_hash: b.pawn_hash,
+        w_nonpawn_hash: b.w_nonpawn_hash,
+        b_nonpawn_hash: b.b_nonpawn_hash,
+        minor_hash: b.minor_hash,
     })
     if b.ep_hashed {
         b.hash ^= t.zobrist.ep_file[(b.ep_sq & 7).to_u64()]
@@ -824,6 +884,9 @@ pub fn Board.unmake_null_move(mut b: Board) {
     b.halfmove = u.halfmove
     b.hash = u.hash
     b.pawn_hash = u.pawn_hash
+    b.w_nonpawn_hash = u.w_nonpawn_hash
+    b.b_nonpawn_hash = u.b_nonpawn_hash
+    b.minor_hash = u.minor_hash
 }
 
 /// Count how many times the current position hash has occurred (including current position).
@@ -903,7 +966,8 @@ pub fn Board.semantic_eq(a: Board, b: Board) -> bool {
     if a.side != b.side || a.castling != b.castling || a.ep_sq != b.ep_sq || a.ep_hashed != b.ep_hashed {
         return false
     }
-    if a.halfmove != b.halfmove || a.fullmove != b.fullmove || a.hash != b.hash || a.pawn_hash != b.pawn_hash {
+    if a.halfmove != b.halfmove || a.fullmove != b.fullmove || a.hash != b.hash || a.pawn_hash != b.pawn_hash
+        || a.w_nonpawn_hash != b.w_nonpawn_hash || a.b_nonpawn_hash != b.b_nonpawn_hash || a.minor_hash != b.minor_hash {
         return false
     }
     if a.king_sq[0] != b.king_sq[0] || a.king_sq[1] != b.king_sq[1] {

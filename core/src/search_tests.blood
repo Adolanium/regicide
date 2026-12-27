@@ -374,12 +374,18 @@ test "modern search upgrades find deep tactical fork and keep corrhist bounded" 
     assert regicide.core.types.move_to_uci(rf.best_move) == "c3c6"
     assert rf.score > 300
 
-    // Verify corrhist stayed strictly bounded inside [-CORR_MAX, CORR_MAX]
+    // Verify all 4 multi-term corrhist tables stayed strictly bounded inside [-CORR_MAX, CORR_MAX]
     let non_zero: u64 = 0
     for i in 0..st.pawn_corrhist.len() {
-        let v = st.pawn_corrhist[i].to_i32()
-        assert v >= -CORR_MAX && v <= CORR_MAX
-        if v != 0 { non_zero += 1 }
+        let vp = st.pawn_corrhist[i].to_i32()
+        let vw = st.w_nonpawn_corrhist[i].to_i32()
+        let vb = st.b_nonpawn_corrhist[i].to_i32()
+        let vm = st.minor_corrhist[i].to_i32()
+        assert vp >= -CORR_MAX && vp <= CORR_MAX
+        assert vw >= -CORR_MAX && vw <= CORR_MAX
+        assert vb >= -CORR_MAX && vb <= CORR_MAX
+        assert vm >= -CORR_MAX && vm <= CORR_MAX
+        if vp != 0 || vw != 0 || vb != 0 || vm != 0 { non_zero += 1 }
     }
     assert non_zero > 0
 }

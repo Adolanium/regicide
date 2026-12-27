@@ -142,8 +142,8 @@ pub fn format_info_line(info: SearchInfo) -> str {
 
 const HISTORY_MAX: i32 = 16384
 const CONT_STRIDE: u64 = 384 // 6 piece types * 64 squares
-const CORR_SIZE: u64 = 16384
-const CORR_MASK: u64 = 16383
+const CORR_SIZE: u64 = 4096  // 4 tables x 2 sides x 4096 x 2B = 64 KiB total (fits Apple M4 128 KiB L1D)
+const CORR_MASK: u64 = 4095
 const CORR_GRAIN: i32 = 128
 const CORR_MAX: i32 = 12288 // +/- 96 cp max pawn-structure eval correction
 const MAX_EXTENSIONS: u32 = 12
@@ -174,9 +174,12 @@ pub struct SearchState {
     pub killers: [u32; 256]          // [ply * 2 + slot]
     pub countermoves: Vec<u32>       // [2 * 4096]
     pub history: Vec<i16>            // [2 * 4096] butterfly history
-    pub cont_history: Vec<i16>       // [12 * 64 * 6 * 64] 1-ply & 2-ply continuation history
+    pub cont_history: Vec<i16>       // [12 * 64 * 6 * 64] 1-ply, 2-ply & 4-ply continuation history
     pub cap_history: Vec<i16>        // [12 * 64 * 6] capture history (piece, to, captured_pt)
     pub pawn_corrhist: Vec<i16>      // [2 * 16384] pawn-hash evaluation correction history
+    pub w_nonpawn_corrhist: Vec<i16> // [2 * 16384] white non-pawn evaluation correction history
+    pub b_nonpawn_corrhist: Vec<i16> // [2 * 16384] black non-pawn evaluation correction history
+    pub minor_corrhist: Vec<i16>     // [2 * 16384] minor-piece+king evaluation correction history
     pub prev_move: [u32; 128]        // move played to reach ply
     pub prev_piece: [u8; 128]        // colored piece (0..11) moved to reach ply
     pub eval_stack: [i32; 128]       // static eval per ply for `improving` detection
@@ -222,8 +225,14 @@ pub fn SearchState.new() -> SearchState {
     }
     let corr_total: u64 = 2 * CORR_SIZE
     let pawn_corrhist: Vec<i16> = Vec.with_capacity(corr_total)
+    let w_nonpawn_corrhist: Vec<i16> = Vec.with_capacity(corr_total)
+    let b_nonpawn_corrhist: Vec<i16> = Vec.with_capacity(corr_total)
+    let minor_corrhist: Vec<i16> = Vec.with_capacity(corr_total)
     for _ in 0..corr_total {
         pawn_corrhist.push(0)
+        w_nonpawn_corrhist.push(0)
+        b_nonpawn_corrhist.push(0)
+        minor_corrhist.push(0)
     }
     // Derive logarithmic LMR reduction table in pure Blood
     let lmr_table: Vec<u8> = Vec.with_capacity(4096)
@@ -259,6 +268,9 @@ pub fn SearchState.new() -> SearchState {
         cont_history,
         cap_history,
         pawn_corrhist,
+        w_nonpawn_corrhist,
+        b_nonpawn_corrhist,
+        minor_corrhist,
         prev_move: [0; 128],
         prev_piece: [regicide.core.types.EMPTY; 128],
         eval_stack: [regicide.core.types.SCORE_NONE; 128],
@@ -301,6 +313,9 @@ pub fn SearchState.clear_heuristics(mut st: SearchState) {
     }
     for i in 0..st.pawn_corrhist.len() {
         st.pawn_corrhist[i] = 0
+        st.w_nonpawn_corrhist[i] = 0
+        st.b_nonpawn_corrhist[i] = 0
+        st.minor_corrhist[i] = 0
     }
 }
 
@@ -448,6 +463,15 @@ priv fn update_quiet_history(
             st.cont_history[c_idx2] = gravity_update(st.cont_history[c_idx2], bonus)
         }
     }
+    if st.cfg.use_cap_cont_hist && ply >= 4 && moving_pt < 6 {
+        let pp4 = st.prev_piece[ply - 3]
+        let pm4 = st.prev_move[ply - 3]
+        if pp4 < 12 && pm4 != regicide.core.types.MOVE_NONE {
+            let pto4 = regicide.core.types.move_to(pm4).to_u64()
+            let c_idx4 = (pp4.to_u64() * 64 + pto4) * CONT_STRIDE + moving_pt.to_u64() * 64 + to
+            st.cont_history[c_idx4] = gravity_update(st.cont_history[c_idx4], bonus / 2)
+        }
+    }
 }
 
 @inline(always)
@@ -474,6 +498,15 @@ priv fn quiet_history_score(b: regicide.core.board.Board, st: SearchState, mv: u
                 let pto2 = regicide.core.types.move_to(pm2).to_u64()
                 let c_idx2 = (pp2.to_u64() * 64 + pto2) * CONT_STRIDE + mpt.to_u64() * 64 + to
                 h += st.cont_history[c_idx2].to_i32()
+            }
+        }
+        if st.cfg.use_cap_cont_hist && ply >= 4 {
+            let pp4 = st.prev_piece[ply - 3]
+            let pm4 = st.prev_move[ply - 3]
+            if pp4 < 12 && pm4 != regicide.core.types.MOVE_NONE {
+                let pto4 = regicide.core.types.move_to(pm4).to_u64()
+                let c_idx4 = (pp4.to_u64() * 64 + pto4) * CONT_STRIDE + mpt.to_u64() * 64 + to
+                h += st.cont_history[c_idx4].to_i32() / 2
             }
         }
     }
@@ -517,26 +550,47 @@ priv fn apply_corrhist(b: regicide.core.board.Board, st: SearchState, raw_eval: 
     if !st.cfg.use_corrhist {
         return raw_eval
     }
-    let idx = b.side.to_u64() * CORR_SIZE + (b.pawn_hash & CORR_MASK)
-    let corr = st.pawn_corrhist[idx].to_i32() / CORR_GRAIN
-    let adj = raw_eval + corr
+    let s_off = b.side.to_u64() * CORR_SIZE
+    let cp = st.pawn_corrhist[s_off + (b.pawn_hash & CORR_MASK)].to_i32()
+    let cw = st.w_nonpawn_corrhist[s_off + (b.w_nonpawn_hash & CORR_MASK)].to_i32()
+    let cb = st.b_nonpawn_corrhist[s_off + (b.b_nonpawn_hash & CORR_MASK)].to_i32()
+    let cm = st.minor_corrhist[s_off + (b.minor_hash & CORR_MASK)].to_i32()
+    let corr = (cp * 7 + cw * 6 + cb * 6 + cm * 5) / (CORR_GRAIN * 16)
+    let clamped_corr = if corr > 140 { 140 } else if corr < -140 { -140 } else { corr }
+    let adj = raw_eval + clamped_corr
     let hi = regicide.core.types.SCORE_MATE_BOUND - 100
     if adj > hi { hi } else if adj < -hi { -hi } else { adj }
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn update_corrhist(b: regicide.core.board.Board, mut st: SearchState, depth: u32, diff: i32) {
-    let clamped_diff = if diff > 160 { 160 } else if diff < -160 { -160 } else { diff }
-    let scaled_err = clamped_diff * CORR_GRAIN
+priv fn corr_gravity_step(cur: i16, delta: i32) -> i16 {
+    let c = cur.to_i32()
+    let abs_d = if delta < 0 { -delta } else { delta }
+    let next = c + delta - (c * abs_d) / CORR_MAX
+    if next > CORR_MAX { CORR_MAX.to_i16() } else if next < -CORR_MAX { (-CORR_MAX).to_i16() } else { next.to_i16() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn update_corrhist(b: regicide.core.board.Board, mut st: SearchState, depth: u32, residual: i32) {
+    let clamped_err = if residual > 160 { 160 } else if residual < -160 { -160 } else { residual }
     let d_i = depth.to_i32()
     let w_raw = d_i * d_i + 1
-    let weight = if w_raw > 64 { 64 } else { w_raw }
-    let idx = b.side.to_u64() * CORR_SIZE + (b.pawn_hash & CORR_MASK)
-    let cur = st.pawn_corrhist[idx].to_i32()
-    let next = (cur * (1024 - weight) + scaled_err * weight) / 1024
-    let clamped = if next > CORR_MAX { CORR_MAX } else if next < -CORR_MAX { -CORR_MAX } else { next }
-    st.pawn_corrhist[idx] = clamped.to_i16()
+    let weight = if w_raw > 128 { 128 } else { w_raw }
+    let delta = (clamped_err * CORR_GRAIN * weight) / 1024
+    if delta == 0 {
+        return
+    }
+    let s_off = b.side.to_u64() * CORR_SIZE
+    let ip = s_off + (b.pawn_hash & CORR_MASK)
+    let iw = s_off + (b.w_nonpawn_hash & CORR_MASK)
+    let ib = s_off + (b.b_nonpawn_hash & CORR_MASK)
+    let im = s_off + (b.minor_hash & CORR_MASK)
+    st.pawn_corrhist[ip] = corr_gravity_step(st.pawn_corrhist[ip], delta)
+    st.w_nonpawn_corrhist[iw] = corr_gravity_step(st.w_nonpawn_corrhist[iw], delta)
+    st.b_nonpawn_corrhist[ib] = corr_gravity_step(st.b_nonpawn_corrhist[ib], delta)
+    st.minor_corrhist[im] = corr_gravity_step(st.minor_corrhist[im], delta)
 }
 
 priv fn score_move_full(
@@ -825,7 +879,7 @@ priv fn qsearch(
         } else {
             regicide.core.tt.BOUND_UPPER
         }
-        tt.store(b.hash, best_move, best_score, static_eval, 0, bound, ply)
+        tt.store(b.hash, best_move, best_score, static_eval, 0, bound, ply, false)
     }
     best_score
 }
@@ -848,7 +902,8 @@ priv fn try_probcut(
     tt_move: u32,
     next_ext_count: u32,
     cut_node: bool,
-    safe_tt_cutoff: bool
+    safe_tt_cutoff: bool,
+    tt_pv: bool
 ) -> Option<i32> needs { SearchClock } {
     let pc_beta = beta + 220
     let pc_depth = depth - 4
@@ -888,7 +943,7 @@ priv fn try_probcut(
         if pv_sc >= pc_beta {
             if st.cfg.use_tt && safe_tt_cutoff {
                 let d8: u8 = if pc_depth + 1 > 255 { 255 } else { (pc_depth + 1).to_u8() }
-                tt.store(b.hash, pmv, pv_sc, raw_eval, d8, regicide.core.tt.BOUND_LOWER, ply)
+                tt.store(b.hash, pmv, pv_sc, raw_eval, d8, regicide.core.tt.BOUND_LOWER, ply, tt_pv)
             }
             return .Some(pv_sc)
         }
@@ -1005,6 +1060,7 @@ priv fn pvs(
     let tt_depth: u32 = 0
     let tt_bound = regicide.core.tt.BOUND_NONE
     let tt_hit_flag = false
+    let hit_tt_pv = false
     let safe_tt_cutoff = b.halfmove < 80
     let is_singular_search = excluded_move != regicide.core.types.MOVE_NONE
 
@@ -1017,6 +1073,7 @@ priv fn pvs(
             tt_score = hit.score
             tt_depth = hit.depth.to_u32()
             tt_bound = hit.bound
+            hit_tt_pv = hit.tt_pv
             if !is_pv && safe_tt_cutoff && tt_depth >= depth {
                 if hit.bound == regicide.core.tt.BOUND_EXACT {
                     return hit.score
@@ -1030,6 +1087,7 @@ priv fn pvs(
             }
         }
     }
+    let tt_pv = is_pv || hit_tt_pv
 
     // Static evaluation, pawn correction history & improving detection (skipped in check)
     let raw_eval: i32 = regicide.core.types.SCORE_NONE
@@ -1069,8 +1127,8 @@ priv fn pvs(
             }
         }
 
-        // 2. Razoring (conservative quadratic margin so tactical queen-sac checkmates are never pruned)
-        if st.cfg.use_razoring && !is_pv && !in_check && depth <= 2
+        // 2. Razoring (conservative quadratic margin; never razor former-PV nodes)
+        if st.cfg.use_razoring && !is_pv && !tt_pv && !in_check && depth <= 2
             && alpha > -regicide.core.types.SCORE_MATE_BOUND && alpha < regicide.core.types.SCORE_MATE_BOUND {
             let d_i = depth.to_i32()
             if eval + 450 + 280 * d_i * d_i <= alpha {
@@ -1125,7 +1183,7 @@ priv fn pvs(
             let tt_blocks_pc = tt_hit_flag && tt_depth >= pc_depth && tt_score < pc_beta
                 && (tt_bound == regicide.core.tt.BOUND_UPPER || tt_bound == regicide.core.tt.BOUND_EXACT)
             if !tt_blocks_pc {
-                if try_probcut(mut b, t, tt, net_opt, mut st, stop_flag, depth, ply, beta, eval, raw_eval, tt_move, next_ext_count, cut_node, safe_tt_cutoff) is .Some(pc_sc) {
+                if try_probcut(mut b, t, tt, net_opt, mut st, stop_flag, depth, ply, beta, eval, raw_eval, tt_move, next_ext_count, cut_node, safe_tt_cutoff, tt_pv) is .Some(pc_sc) {
                     return pc_sc
                 }
             }
@@ -1213,11 +1271,11 @@ priv fn pvs(
                     update_cap_history(mut st, moving_piece, regicide.core.types.move_to(tt_move).to_u64(), vic_pt, bonus)
                 }
                 if st.cfg.use_corrhist && !in_check && is_quiet && sc > corrected {
-                    update_corrhist(b, mut st, depth, sc - raw_eval)
+                    update_corrhist(b, mut st, depth, sc - corrected)
                 }
                 if st.cfg.use_tt && safe_tt_cutoff {
                     let d8: u8 = if depth > 255 { 255 } else { depth.to_u8() }
-                    tt.store(b.hash, tt_move, sc, raw_eval, d8, regicide.core.tt.BOUND_LOWER, ply)
+                    tt.store(b.hash, tt_move, sc, raw_eval, d8, regicide.core.tt.BOUND_LOWER, ply, tt_pv)
                 }
                 return sc
             }
@@ -1235,16 +1293,6 @@ priv fn pvs(
     }
 
     let slot = if is_singular_search { 128u64 + ply } else { ply }
-    st.ply_slots[slot].list.count = 0
-    regicide.core.movegen.gen_legal(b, t, mut st.ply_slots[slot].list)
-    let move_count = st.ply_slots[slot].list.count
-    if move_count == 0 {
-        if in_check {
-            return -(regicide.core.types.SCORE_MATE - ply.to_i32())
-        }
-        return 0
-    }
-
     let counter_mv = if ply > 0 && st.prev_move[ply] != regicide.core.types.MOVE_NONE {
         let pm = st.prev_move[ply]
         let pf = regicide.core.types.move_from(pm).to_u64()
@@ -1254,13 +1302,184 @@ priv fn pvs(
         regicide.core.types.MOVE_NONE
     }
 
-    for i in 0..move_count {
-        let mv_i = st.ply_slots[slot].list.moves[i]
-        st.ply_slots[slot].scores[i] = score_move_full(b, t, st, mv_i, tt_move, ply, counter_mv)
+    // True 4-stage move generation on non-PV, non-check, non-singular nodes:
+    // Stage 0: Winning/equal tacticals (`gen_tactical` only — typically 3–5 moves!)
+    // Stage 1: Killers & countermove via `is_legal_move` (ZERO quiet movegen!)
+    // Stage 2: Remaining quiets (`gen_quiets`) + saved losing tacticals
+    // Stage 3: Full `gen_legal` fallback (PV, in-check evasions, singular nodes)
+    let use_staged_gen = st.cfg.use_staged_tt && !is_pv && !in_check && !is_singular_search && !want_singular
+    let stage: u8 = if use_staged_gen { 0u8 } else { 3u8 }
+    let list_idx: u64 = 0
+    let list_count: u64 = 0
+    let bad_caps: [u32; 48] = [0; 48]
+    let bad_scores: [i32; 48] = [0; 48]
+    let bad_count: u64 = 0
+    let special_idx: u8 = 0
+    let tried_k1 = regicide.core.types.MOVE_NONE
+    let tried_k2 = regicide.core.types.MOVE_NONE
+    let tried_cm = regicide.core.types.MOVE_NONE
+
+    if use_staged_gen {
+        st.ply_slots[slot].list.count = 0
+        regicide.core.movegen.gen_tactical(b, t, mut st.ply_slots[slot].list)
+        list_count = st.ply_slots[slot].list.count
+        for i in 0..list_count {
+            let mv_i = st.ply_slots[slot].list.moves[i]
+            st.ply_slots[slot].scores[i] = score_move_full(b, t, st, mv_i, tt_move, ply, counter_mv)
+        }
+    } else {
+        st.ply_slots[slot].list.count = 0
+        regicide.core.movegen.gen_legal(b, t, mut st.ply_slots[slot].list)
+        list_count = st.ply_slots[slot].list.count
+        if list_count == 0 {
+            if in_check {
+                return -(regicide.core.types.SCORE_MATE - ply.to_i32())
+            }
+            return 0
+        }
+        for i in 0..list_count {
+            let mv_i = st.ply_slots[slot].list.moves[i]
+            st.ply_slots[slot].scores[i] = score_move_full(b, t, st, mv_i, tt_move, ply, counter_mv)
+        }
     }
 
-    for i in 0..move_count {
-        let (mv, mv_score) = pick_best_move_pair(mut st.ply_slots[slot].list.moves, mut st.ply_slots[slot].scores, i, move_count)
+    loop {
+        let mv = regicide.core.types.MOVE_NONE
+        let mv_score: i32 = 0
+
+        if stage == 0 {
+            if list_idx < list_count {
+                let (pmv, psc) = pick_best_move_pair(mut st.ply_slots[slot].list.moves, mut st.ply_slots[slot].scores, list_idx, list_count)
+                list_idx += 1
+                if psc >= 0 {
+                    mv = pmv
+                    mv_score = psc
+                } else {
+                    // First negative score means all remaining tacticals are losing captures; save them for Stage 2
+                    if bad_count < 48 {
+                        bad_caps[bad_count] = pmv
+                        bad_scores[bad_count] = psc
+                        bad_count += 1
+                    }
+                    while list_idx < list_count {
+                        if bad_count < 48 {
+                            bad_caps[bad_count] = st.ply_slots[slot].list.moves[list_idx]
+                            bad_scores[bad_count] = st.ply_slots[slot].scores[list_idx]
+                            bad_count += 1
+                        }
+                        list_idx += 1
+                    }
+                    stage = 1
+                    continue
+                }
+            } else {
+                stage = 1
+                continue
+            }
+        } else if stage == 1 {
+            if st.cfg.use_ordering_heuristics {
+                let cand = regicide.core.types.MOVE_NONE
+                let cscore: i32 = 0
+                if special_idx == 0 {
+                    special_idx = 1
+                    if k1 != regicide.core.types.MOVE_NONE && k1 != tried_tt_move
+                        && !regicide.core.types.move_is_capture(k1) && !regicide.core.types.move_is_promo(k1)
+                        && regicide.core.movegen.is_legal_move(b, t, k1) {
+                        cand = k1
+                        cscore = 900000
+                        tried_k1 = k1
+                    }
+                } else if special_idx == 1 {
+                    special_idx = 2
+                    if k2 != regicide.core.types.MOVE_NONE && k2 != tried_tt_move && k2 != tried_k1
+                        && !regicide.core.types.move_is_capture(k2) && !regicide.core.types.move_is_promo(k2)
+                        && regicide.core.movegen.is_legal_move(b, t, k2) {
+                        cand = k2
+                        cscore = 850000
+                        tried_k2 = k2
+                    }
+                } else if special_idx == 2 {
+                    special_idx = 3
+                    if counter_mv != regicide.core.types.MOVE_NONE && counter_mv != tried_tt_move
+                        && counter_mv != tried_k1 && counter_mv != tried_k2
+                        && !regicide.core.types.move_is_capture(counter_mv) && !regicide.core.types.move_is_promo(counter_mv)
+                        && regicide.core.movegen.is_legal_move(b, t, counter_mv) {
+                        cand = counter_mv
+                        cscore = 800000
+                        tried_cm = counter_mv
+                    }
+                } else {
+                    stage = 2
+                    st.ply_slots[slot].list.count = 0
+                    regicide.core.movegen.gen_quiets(b, t, mut st.ply_slots[slot].list)
+                    let qn = st.ply_slots[slot].list.count
+                    let out_n: u64 = 0
+                    for qi in 0..qn {
+                        let qmv = st.ply_slots[slot].list.moves[qi]
+                        if qmv == tried_tt_move || qmv == tried_k1 || qmv == tried_k2 || qmv == tried_cm {
+                            continue
+                        }
+                        st.ply_slots[slot].list.moves[out_n] = qmv
+                        st.ply_slots[slot].scores[out_n] = quiet_history_score(b, st, qmv, ply)
+                        out_n += 1
+                    }
+                    for bi in 0..bad_count {
+                        let bmv = bad_caps[bi]
+                        if bmv == tried_tt_move { continue }
+                        if out_n < 256 {
+                            st.ply_slots[slot].list.moves[out_n] = bmv
+                            st.ply_slots[slot].scores[out_n] = bad_scores[bi]
+                            out_n += 1
+                        }
+                    }
+                    st.ply_slots[slot].list.count = out_n
+                    list_count = out_n
+                    list_idx = 0
+                    continue
+                }
+                if cand != regicide.core.types.MOVE_NONE {
+                    mv = cand
+                    mv_score = cscore
+                } else {
+                    continue
+                }
+            } else {
+                stage = 2
+                st.ply_slots[slot].list.count = 0
+                regicide.core.movegen.gen_quiets(b, t, mut st.ply_slots[slot].list)
+                let qn = st.ply_slots[slot].list.count
+                let out_n: u64 = 0
+                for qi in 0..qn {
+                    let qmv = st.ply_slots[slot].list.moves[qi]
+                    if qmv == tried_tt_move { continue }
+                    st.ply_slots[slot].list.moves[out_n] = qmv
+                    st.ply_slots[slot].scores[out_n] = 0
+                    out_n += 1
+                }
+                for bi in 0..bad_count {
+                    let bmv = bad_caps[bi]
+                    if bmv == tried_tt_move { continue }
+                    if out_n < 256 {
+                        st.ply_slots[slot].list.moves[out_n] = bmv
+                        st.ply_slots[slot].scores[out_n] = bad_scores[bi]
+                        out_n += 1
+                    }
+                }
+                st.ply_slots[slot].list.count = out_n
+                list_count = out_n
+                list_idx = 0
+                continue
+            }
+        } else {
+            if list_idx >= list_count {
+                break
+            }
+            let (pmv, psc) = pick_best_move_pair(mut st.ply_slots[slot].list.moves, mut st.ply_slots[slot].scores, list_idx, list_count)
+            list_idx += 1
+            mv = pmv
+            mv_score = psc
+        }
+
         if mv == excluded_move || (tried_tt_move != regicide.core.types.MOVE_NONE && mv == tried_tt_move) {
             continue
         }
@@ -1272,7 +1491,7 @@ priv fn pvs(
         let moving_pt = regicide.core.types.piece_type(moving_piece)
         let vic_pt = if is_cap { captured_piece_type(b, mv) } else { regicide.core.types.PT_PAWN }
 
-        // Singular Extensions, Multi-Cut & Negative Extensions (clean +1 singular, no tree blowup)
+        // Singular Extensions (+1 / Double +2), Multi-Cut & Negative Extensions
         let move_ext: i32 = 0
         if want_singular && mv == tt_move && next_ext_count < MAX_EXTENSIONS && ply < regicide.core.types.MAX_PLY - 8 {
             let s_beta = tt_score - 3 * depth.to_i32()
@@ -1302,13 +1521,12 @@ priv fn pvs(
             0
         }
 
-        if st.cfg.use_nnue { st.nnue_stack.push_move(b, mv, ply) }
-        b.make_move(t, mv)
-        let gives_check = b.in_check(t)
-
-        // Futility, LMP, and shallow SEE pruning (NEVER prune checking moves, promotions, PV, or mates!)
-        if st.cfg.use_futility_lmp && !is_pv && !in_check && !gives_check && !is_promo
+        // Pre-move LMP, Futility, History, and shallow SEE pruning checks (zero redundant make/unmake!)
+        // Checking moves are still strictly protected after `make_move`.
+        let want_prune = false
+        if st.cfg.use_futility_lmp && !is_pv && !in_check && !is_promo
             && moves_searched > 0 && best_score > -regicide.core.types.SCORE_MATE_BOUND {
+            let d_i = depth.to_i32()
             if is_quiet && !is_special_quiet && depth <= 4 {
                 let lmp_lim: u64 = if improving {
                     4 + depth.to_u64() * depth.to_u64()
@@ -1316,31 +1534,32 @@ priv fn pvs(
                     3 + (depth.to_u64() * depth.to_u64()) / 2
                 }
                 if quiet_count >= lmp_lim {
-                    b.unmake_move()
-                    continue
-                }
-                let fut_margin = 110 * depth.to_i32() + 70
-                if eval + fut_margin <= alpha {
-                    b.unmake_move()
-                    continue
+                    want_prune = true
+                } else if eval + 110 * d_i + 70 <= alpha {
+                    want_prune = true
+                } else if hist_sc < -3000 * d_i {
+                    want_prune = true
                 }
             }
-            if depth <= 5 {
-                let d_i = depth.to_i32()
+            if !want_prune && depth <= 5 {
                 if is_quiet && !is_special_quiet {
-                    b.unmake_move()
                     if !regicide.core.see.see_ge(b, t, mv, -45 * d_i * d_i) {
-                        continue
+                        want_prune = true
                     }
-                    b.make_move(t, mv)
                 } else if is_cap {
-                    b.unmake_move()
                     if !regicide.core.see.see_ge(b, t, mv, -90 * d_i) {
-                        continue
+                        want_prune = true
                     }
-                    b.make_move(t, mv)
                 }
             }
+        }
+
+        if st.cfg.use_nnue { st.nnue_stack.push_move(b, mv, ply) }
+        b.make_move(t, mv)
+        let gives_check = b.in_check(t)
+        if want_prune && !gives_check {
+            b.unmake_move()
+            continue
         }
 
         let sc: i32 = 0
@@ -1352,7 +1571,7 @@ priv fn pvs(
             let child_cut = if is_pv { false } else { !cut_node }
             sc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, new_depth, ply + 1, -beta, -alpha, is_pv, true, child_ext_count, regicide.core.types.MOVE_NONE, child_cut)
         } else {
-            // Late Move Reductions (LMR) — never reduce direct checking moves
+            // Late Move Reductions (LMR) — `tt_pv`-aware, never reduce direct checking moves
             let reduction: i32 = 0
             if st.cfg.use_lmr && depth >= 3 && !gives_check && moves_searched >= (if is_pv { 4 } else { 2 })
                 && (is_quiet || mv_score < 0) {
@@ -1365,7 +1584,7 @@ priv fn pvs(
                 if in_check { reduction -= 1 }
                 if is_special_quiet { reduction -= 1 }
                 if is_quiet {
-                    let h_adj = hist_sc / 6000
+                    let h_adj = hist_sc / 7000
                     let clamped_h = if h_adj > 2 { 2 } else if h_adj < -2 { -2 } else { h_adj }
                     reduction -= clamped_h
                 } else if is_cap && st.cfg.use_cap_cont_hist {
@@ -1436,9 +1655,15 @@ priv fn pvs(
         }
     }
 
-    // If all legal moves were excluded (only possible in singular search with 1 legal move), return alpha
-    if moves_searched == 0 && is_singular_search {
-        return orig_alpha
+    // If all legal moves were excluded (singular search with 1 legal move) or staged gen found 0 legal moves (stalemate, since !in_check)
+    if moves_searched == 0 {
+        if is_singular_search {
+            return orig_alpha
+        }
+        if in_check {
+            return -(regicide.core.types.SCORE_MATE - ply.to_i32())
+        }
+        return 0
     }
 
     if !is_singular_search && !st.stopped {
@@ -1460,13 +1685,13 @@ priv fn pvs(
                     || (bound == regicide.core.tt.BOUND_LOWER && best_score > corrected)
                     || (bound == regicide.core.tt.BOUND_UPPER && best_score < corrected)
                 if valid_update {
-                    update_corrhist(b, mut st, depth, best_score - raw_eval)
+                    update_corrhist(b, mut st, depth, best_score - corrected)
                 }
             }
         }
         if st.cfg.use_tt && safe_tt_cutoff {
             let d8: u8 = if depth > 255 { 255 } else { depth.to_u8() }
-            tt.store(b.hash, best_move, best_score, raw_eval, d8, bound, ply)
+            tt.store(b.hash, best_move, best_score, raw_eval, d8, bound, ply, tt_pv)
         }
     }
     best_score
@@ -1775,7 +2000,7 @@ priv fn search_worker(
 
         if st.cfg.use_tt && search_moves.len() == 0 && b.halfmove < 80 {
             let d8: u8 = if depth > 255 { 255 } else { depth.to_u8() }
-            tt.store(b.hash, best_move, best_score, st.eval_stack[0], d8, regicide.core.tt.BOUND_EXACT, 0)
+            tt.store(b.hash, best_move, best_score, st.eval_stack[0], d8, regicide.core.tt.BOUND_EXACT, 0, true)
         }
 
         if emit_info {

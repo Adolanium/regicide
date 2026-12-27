@@ -7,9 +7,9 @@ test "tt store probe mate normalization across distinct plies" {
 
     // Store mate-in-3 discovered at ply 2: score = SCORE_MATE - 5 = 30995
     let mate_at_ply2 = regicide.core.types.SCORE_MATE - 5
-    tt.store(h, mv, mate_at_ply2, 120, 6, BOUND_EXACT, 2)
+    tt.store(h, mv, mate_at_ply2, 120, 6, BOUND_EXACT, 2, true)
 
-    // Probe back at ply 2 -> exact match
+    // Probe back at ply 2 -> exact match + tt_pv preserved
     let hit2 = tt.probe(h, 2)
     assert hit2.found
     assert hit2.best_move == mv
@@ -17,57 +17,73 @@ test "tt store probe mate normalization across distinct plies" {
     assert hit2.static_eval == 120
     assert hit2.depth == 6
     assert hit2.bound == BOUND_EXACT
+    assert hit2.tt_pv
 
     // Probe the SAME position transposed to ply 5 -> mate score adjusted by -(5 - 2) = -3!
     let hit5 = tt.probe(h, 5)
     assert hit5.found
     assert hit5.score == regicide.core.types.SCORE_MATE - 8
+    assert hit5.tt_pv
 
     // Negative mate score (being mated) symmetrically adjusts the opposite way
     let h2: u64 = 0xDEAD_BEEF_CAFE_0002
     let mated_at_ply3 = -(regicide.core.types.SCORE_MATE - 7)
-    tt.store(h2, mv, mated_at_ply3, -400, 4, BOUND_UPPER, 3)
+    tt.store(h2, mv, mated_at_ply3, -400, 4, BOUND_UPPER, 3, false)
     let mhit6 = tt.probe(h2, 6)
     assert mhit6.found
     assert mhit6.score == -(regicide.core.types.SCORE_MATE - 10)
+    assert !mhit6.tt_pv
 }
 
-test "tt 2-way collision replacement generation aging and move preservation" {
-    // 1 bucket -> 2 slots; all keys map to bucket 0
+test "tt 4-way collision replacement generation aging tt_pv and move preservation" {
+    // 1 bucket -> 4 slots; all keys map to bucket 0
     let tt = TranspositionTable.with_buckets(1)
     let k1: u64 = 0x1111_0000_0000_0000
     let k2: u64 = 0x2222_0000_0000_0000
     let k3: u64 = 0x3333_0000_0000_0000
+    let k4: u64 = 0x4444_0000_0000_0000
+    let k5: u64 = 0x5555_0000_0000_0000
     let m1 = regicide.core.types.make_move(1, 18, regicide.core.types.FLAG_QUIET)
     let m2 = regicide.core.types.make_move(6, 21, regicide.core.types.FLAG_QUIET)
     let m3 = regicide.core.types.make_move(12, 28, regicide.core.types.FLAG_DOUBLE_PAWN)
+    let m4 = regicide.core.types.make_move(11, 27, regicide.core.types.FLAG_DOUBLE_PAWN)
+    let m5 = regicide.core.types.make_move(10, 26, regicide.core.types.FLAG_DOUBLE_PAWN)
 
-    // Fill both slots with depth 10 (k1) and depth 3 (k2)
-    tt.store(k1, m1, 50, 40, 10, BOUND_EXACT, 0)
-    tt.store(k2, m2, -20, -15, 3, BOUND_LOWER, 0)
+    // Fill all 4 slots with depths 10 (k1), 3 (k2), 8 (k3), 7 (k4)
+    tt.store(k1, m1, 50, 40, 10, BOUND_EXACT, 0, true)
+    tt.store(k2, m2, -20, -15, 3, BOUND_LOWER, 0, false)
+    tt.store(k3, m3, 15, 10, 8, BOUND_LOWER, 0, false)
+    tt.store(k4, m4, 5, 0, 7, BOUND_UPPER, 0, false)
     assert tt.probe(k1, 0).found
     assert tt.probe(k2, 0).found
+    assert tt.probe(k3, 0).found
+    assert tt.probe(k4, 0).found
 
     // Preserving move on same-key store with MOVE_NONE
-    tt.store(k1, regicide.core.types.MOVE_NONE, 60, 40, 11, BOUND_EXACT, 0)
+    tt.store(k1, regicide.core.types.MOVE_NONE, 60, 40, 11, BOUND_EXACT, 0, true)
     let h1 = tt.probe(k1, 0)
-    assert h1.found && h1.best_move == m1 && h1.score == 60 && h1.depth == 11
+    assert h1.found && h1.best_move == m1 && h1.score == 60 && h1.depth == 11 && h1.tt_pv
 
-    // 3rd colliding key evicts shallower k2 (depth 3), keeping deeper k1 (depth 11)
-    tt.store(k3, m3, 10, 5, 5, BOUND_EXACT, 0)
+    // 5th colliding key evicts shallowest k2 (depth 3), keeping deeper k1/k3/k4
+    tt.store(k5, m5, 10, 5, 5, BOUND_EXACT, 0, false)
     assert tt.probe(k1, 0).found
     assert tt.probe(k3, 0).found
+    assert tt.probe(k4, 0).found
+    assert tt.probe(k5, 0).found
     assert !tt.probe(k2, 0).found
 
-    // Age k1 and k3 by advancing generation 4 times; stale deep entry becomes evictable
+    // Age entries by advancing generation 4 times; refresh k3/k4/k5 so stale k1 becomes evictable
     tt.new_generation()
     tt.new_generation()
     tt.new_generation()
     tt.new_generation()
-    // Refresh k3 to current gen, then insert k2 -> k1 (stale) should be evicted
-    tt.store(k3, m3, 12, 5, 6, BOUND_EXACT, 0)
-    tt.store(k2, m2, 0, 0, 2, BOUND_EXACT, 0)
+    tt.store(k3, m3, 12, 5, 6, BOUND_EXACT, 0, false)
+    tt.store(k4, m4, 8, 2, 6, BOUND_EXACT, 0, false)
+    tt.store(k5, m5, 9, 3, 6, BOUND_EXACT, 0, false)
+    tt.store(k2, m2, 0, 0, 2, BOUND_EXACT, 0, false)
     assert tt.probe(k3, 0).found
+    assert tt.probe(k4, 0).found
+    assert tt.probe(k5, 0).found
     assert tt.probe(k2, 0).found
     assert !tt.probe(k1, 0).found
 }
@@ -77,7 +93,7 @@ test "tt resize clear and hashfull permille" {
     assert tt.slot_count() == 65536
     assert tt.hashfull_permille() == 0
 
-    tt.store(0x100, regicide.core.types.make_move(12, 28, regicide.core.types.FLAG_DOUBLE_PAWN), 25, 25, 4, BOUND_EXACT, 0)
+    tt.store(0x100, regicide.core.types.make_move(12, 28, regicide.core.types.FLAG_DOUBLE_PAWN), 25, 25, 4, BOUND_EXACT, 0, false)
     assert tt.probe(0x100, 0).found
 
     tt.clear()
@@ -91,13 +107,13 @@ test "tt resize clear and hashfull permille" {
 
 test "lockless atomic tt concurrent 8-thread collision stress" {
     provide { std.tasks.PoolTasks } {
-        // Tiny 64-bucket table forces extreme multi-thread write contention & XOR verification
-        let tt = TranspositionTable.with_buckets(64)
+        // Tiny 32-bucket (128-slot) 4-way table forces extreme multi-thread write contention & XOR verification
+        let tt = TranspositionTable.with_buckets(32)
         let corrupt = std.sync.Atomic.new(0u64)
         let hits = std.sync.Atomic.new(0u64)
 
         let _ = std.tasks.for_n_bounded(8, 8, |tid| {
-            // Each thread writes keys whose move/score/eval satisfy strict invariants tied to key
+            // Each thread writes keys whose move/score/eval/pv satisfy strict invariants tied to key
             let base_key = (tid + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             for iter in 0..10000 {
                 let k_idx = iter & 31
@@ -106,12 +122,13 @@ test "lockless atomic tt concurrent 8-thread collision stress" {
                 let expected_sc = (k_idx.to_i32() * 17) - 250
                 let expected_ev = expected_sc + 7
                 let expected_d = ((k_idx & 15) + 1).to_u8()
-                tt.store(key, expected_mv, expected_sc, expected_ev, expected_d, BOUND_EXACT, 0)
+                let expected_pv = (k_idx & 1) != 0
+                tt.store(key, expected_mv, expected_sc, expected_ev, expected_d, BOUND_EXACT, 0, expected_pv)
 
                 let h = tt.probe(key, 0)
                 if h.found {
                     let _ = hits.fetch_add(1, std.sync.Ordering.Relaxed)
-                    if h.best_move != expected_mv || h.score != expected_sc || h.static_eval != expected_ev || h.depth != expected_d {
+                    if h.best_move != expected_mv || h.score != expected_sc || h.static_eval != expected_ev || h.depth != expected_d || h.tt_pv != expected_pv {
                         let _ = corrupt.fetch_add(1, std.sync.Ordering.Relaxed)
                     }
                 }

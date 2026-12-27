@@ -211,7 +211,7 @@ priv fn run_bench_nnue() -> u8 needs { std.sys.Stdio } {
     let ob = regicide.core.nnue.output_bucket(b.occ[2])
     let t2 = std.perf.now_ns()
     for _ in 0..n_eval {
-        ev_acc = ev_acc.wrapping_add(regicide.core.nnue.eval_nnue_simd_from_acc(net, st.acc_even[0].v, st.acc_even[1].v, ob))
+        ev_acc = ev_acc.wrapping_add(regicide.core.nnue.eval_nnue_simd_from_acc(net, mut st.w_even[0].v, mut st.b_even[0].v, ob))
     }
     let dt_simd = std.perf.now_ns() - t2
     let ns_per_simd = dt_simd / n_eval

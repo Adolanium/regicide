@@ -28,9 +28,17 @@ blood check && blood lint
 # Run all tests in release mode (probe + perft + 10,200-position differential oracle)
 blood test --release
 
-# Build native Apple M4 release executables
+# Build native Apple M4 release executables (optional 2-step PGO adds +12–35% NPS)
 BLOOD_CPU=apple-m4 blood build regicide.main -o ./regicide --opt 3 --lto full
 BLOOD_CPU=apple-m4 blood build harness.main -o ./regicide_match --opt 3 --lto full
+
+# Optional Profile-Guided Optimization (PGO) build for peak Apple M4 throughput
+mkdir -p /tmp/regicide_pgo
+BLOOD_CPU=apple-m4 blood build regicide.main -o /tmp/regicide_pgo/gen --opt 3 --lto full --pgo generate=/tmp/regicide_pgo
+/tmp/regicide_pgo/gen --eval-file data/regicide.rnue --bench 13 1 > /dev/null
+xcrun llvm-profdata merge -o /tmp/regicide_pgo/merged.profdata /tmp/regicide_pgo/*.profraw
+BLOOD_CPU=apple-m4 blood build regicide.main -o ./regicide --opt 3 --lto full --pgo use=/tmp/regicide_pgo/merged.profdata
+rm -rf /tmp/regicide_pgo
 
 # Run M4 hardware primitive probe, NNUE micro-bench, multi-phase 1T & SMP search bench, sliding-attack bench, and perft
 ./regicide --probe
@@ -56,23 +64,22 @@ BLOOD_CPU=apple-m4 blood build harness.main -o ./regicide_match --opt 3 --lto fu
 
 ## Current Status & Measured Results
 
-- **Stage:** M7 (Apple M4 Hotspot Optimization, Finny Table + Ping-Pong Fixed-Block SIMD Accumulators, Lockless Hyatt-Mann Atomic TT & Multi-Threaded Lazy SMP — `1T` +29.4% faster at `4.11 MNPS`, `4T` `13.22 MNPS` / `+112.33 Elo` over `1T`, `8T` `20.82 MNPS`; M7.1 elite search upgrades & PGO next, followed by M8 scaled `RNUE0002` NNUE & training).
+- **Stage:** M7.1 (Giga-Optimization & Elite Search — 4-way 64-byte Lockless Atomic TT + `tt_pv`, L1D-resident `64 KiB` Multi-Term Correction History (`pawn`, `w_nonpawn`, `b_nonpawn`, `minor`), 4-ply Continuation History, History Quiet Pruning, Zero-Redundant Pre-Move Shallow SEE, True 4-Stage MoveGen (`gen_tactical -> killers/counter -> gen_quiets` with king-last quiet ordering), 4-bank zero-`_memcpy` `NnueStack`, and Apple M4 PGO — **`+49.18 Elo`** over M7 on identical weights; M8 scaled `RNUE0002` NNUE & Gen 2/Gen 3 training next).
 - **Host:** Apple M4 (4P + 6E cores), 32 GiB RAM, macOS 27.3.1 (arm64).
 - **Toolchain:** `blood 0.0.24 (store vintage #e480e909)` pinned in `workspace.blood`.
 - **Perft Throughput (1T, M4, `BLOOD_CPU=apple-m4 --opt 3 --lto full`):**
   - Startpos d6 (`119,060,324` nodes): `312 ms` (`380.7 MNPS`)
   - Kiwipete d5 (`193,690,690` nodes): `352 ms` (`548.7 MNPS`, ARM64 `rbit`/`rev` Hyperbola Quintessence; beats 841 KiB Plain Magic at `533.7 MNPS` with `0.15 ms` vs `121.2 ms` init)
 - **NNUE Micro-Benchmark (`./regicide --bench-nnue`, Kiwipete, M4 NEON, bit-exact with scalar oracle):**
-  - `simd_forward_only_ns = 28 ns` (**2.1× faster than `eval_classical` at `59 ns`**, `ipc = 6.67`, zero inner-loop bounds traps), `inc_make_eval_unmake_ns = 75 ns` (down from `93 ns` via zero-COW ping-pong fixed `[i16; 256]` blocks), `cold_refresh_both_ns = 38 ns` warm Finny hit (down from `339 ns`, **8.9× faster**), `scalar_full_oracle_ns = 1,560 ns`.
-- **Search Benchmarks (`BLOOD_CPU=apple-m4 --opt 3 --lto full`, `data/regicide.rnue`, 16 multi-phase positions):**
-  - **M7 1T NNUE (`--bench 12 3`, `Hash=16`):** `2,490,080` deterministic nodes (bit-exact with M6) in `605 ms` (**`4.11 MNPS`** vs M6 `783 ms` / `3.18 MNPS` = **`+29.4%` faster**)
-  - **M7 1T NNUE (`--bench 10 3`, `Hash=16`):** `928,343` deterministic nodes in `230 ms` (**`4.02 MNPS`** vs M6 `284 ms` / `3.26 MNPS`)
-  - **M7 Apple M4 Multi-Core Lazy SMP Scaling (`--bench-smp 14 <T> 1`, `Hash=64`, NNUE):**
-    - `1T`: `7,601,081` nodes, `2,120 ms`, **`3.59 MNPS`** (`1.00×`)
-    - `2T`: `10,304,276` nodes, `1,483 ms` (`1.43×` TTD), **`6.94 MNPS`** (`1.94×` NPS)
-    - `4T`: `15,250,560` nodes, `1,153 ms` (`1.84×` TTD), **`13.22 MNPS`** (`3.69×` NPS)
-    - `8T`: `18,417,616` nodes, `884 ms` (`2.40×` TTD), **`20.82 MNPS`** (`5.81×` NPS)
+  - `simd_forward_only_ns = 28 ns` (**2.1× faster than `eval_classical` at `59 ns`**, `ipc = 6.67`, zero inner-loop bounds traps), `inc_make_eval_unmake_ns = 74 ns` (4-bank disjoint `w_even/b_even/w_odd/b_odd`, zero `_memcpy`, `apply_delta_simd` frame `384 B` down from `3,792 B`), `cold_refresh_both_ns = 38 ns` warm Finny hit (down from `339 ns`, **8.9× faster**), `scalar_full_oracle_ns = 1,560 ns`.
+- **Search Benchmarks (`BLOOD_CPU=apple-m4 --opt 3 --lto full --pgo`, `data/regicide.rnue`, 16 multi-phase positions):**
+  - **M7.1 1T NNUE (`--bench 12 3`, `Hash=16`):** `4.40–4.54 MNPS` (`575–611 ms`; vs M6 `783 ms` / `3.18 MNPS` = **`+38–43%` faster**)
+  - **M7.1 1T NNUE (`--bench-smp 14 1 1`, `Hash=64`):** `6,618,699` nodes (**`-12.9%` fewer nodes** than M7 `7,601,081`) in **`1,857 ms`** (vs M7 `2,120 ms` = **`+14.2%` faster time-to-depth 14**)
+  - **M7.1 4T NNUE (`--bench-smp 14 4 1`, `Hash=64`):** `12,393,674` nodes (**`-18.7%` fewer nodes** than M7 `15,250,560`) in **`1,081 ms`** (`910 ms` / `14.61 MNPS` peak)
+  - **M7 8T Peak Throughput (`--bench-smp 14 8 1`, `Hash=64`):** up to **`20.82 MNPS`** (`874–884 ms`, `2.40×` TTD / `5.81×` NPS)
 - **Measured Strength Ladder (paired color-reversed openings, `0` incidents):**
+  - **`Regicide-M7.1` vs `Regicide-M7` (1T)** (`1.5+0.04`, 32 pairs / 64 games, `Hash=16`): **`16/41/7`** (`57.03%` `[95% CI: 51.32%, 62.75%]`, `penta=[0,2,20,9,1]`, **`+49.18 Elo` `[95% CI: +9.14, +90.58]`**, `0` time losses, `0` incidents)
+  - **`Regicide-M7.1-4T` vs `Regicide-M7-4T`** (`1.5+0.04`, 16 pairs / 32 games, `Hash=64`, `--confirm`): **`8/18/6`** (`53.13%` `[95% CI: 42.39%, 63.86%]`, `penta=[0,4,6,6,0]`, **`+21.74 Elo` `[-53.33, +98.93]`**, `0` time losses, `0` incidents)
   - **`Regicide-M7-4T` vs `Regicide-M7-1T`** (`1.5+0.04`, 24 pairs / 48 games, `Hash=64`, `--confirm`): **`20/23/5`** (`65.63%` `[95% CI: 55.87%, 75.38%]`, `penta=[0,3,7,10,4]`, **`+112.33 Elo` `[95% CI: +41.00, +194.35]`**, `0` time losses, `0` incidents)
   - **`Regicide-M7-4T` vs `Stockfish 19 (4T)`** (`5+0.1`, 3 pairs / 6 games, `Threads=4`, `Hash=256`, `--confirm`): `0/0/6` (`0.00%`, `0` time losses, `0` incidents)
   - **`Regicide-M6-Gen1-4M` (`data/regicide.rnue`) vs `Stockfish 19`** (`5+0.1`, 3 pairs / 6 games, 1T, `Hash=256`, `--confirm`): **`0/1/5`** (`8.33%` `[95% CI: 0.00%, 44.19%]`, `penta=[2,1,0,0,0]`, `-416.56 Elo` `[-inf, -40.56]`, `0` incidents; held Stockfish 19 to an 89-move draw down to bare kings in Game 1.1)
@@ -89,7 +96,7 @@ BLOOD_CPU=apple-m4 blood build harness.main -o ./regicide_match --opt 3 --lto fu
 
 ## Supported UCI Options
 
-- `Hash` (`spin`, default `16`, min `1`, max `2048`): Lockless atomic transposition table size in MiB (2-way XOR-verified 16-byte slots).
+- `Hash` (`spin`, default `16`, min `1`, max `2048`): Lockless atomic transposition table size in MiB (4-way 64-byte XOR-verified buckets with `tt_pv` flag).
 - `Clear Hash` (`button`): Clears the transposition table and search heuristics immediately.
 - `Threads` (`spin`, default `1`, min `1`, max `16`): Multi-threaded Lazy SMP worker count (`1` = exact deterministic reference mode; `2..16` share the lockless atomic TT and zero-copy read-only NNUE weights).
 - `Move Overhead` (`spin`, default `15`, min `0`, max `5000`): Safety reserve in milliseconds subtracted from remaining clock per move.
