@@ -89,6 +89,7 @@ test "uci EvalFile loads valid rnue weights and fails loudly on missing file" {
         }
 
         let script = "uci\n"
+        script.push("setoption name Threads value 4\n")
         script.push("setoption name EvalFile value /nonexistent/path/missing.rnue\n")
         script.push("setoption name UseNNUE value true\n")
         script.push("setoption name EvalFile value $wpath\n")
@@ -102,6 +103,7 @@ test "uci EvalFile loads valid rnue weights and fails loudly on missing file" {
 
         assert saved
         assert code == 0
+        assert out.contains("option name Threads type spin default 1 min 1 max 16")
         assert out.contains("option name EvalFile type string")
         assert out.contains("option name UseNNUE type check")
         assert out.contains("info string error: failed to load EvalFile")

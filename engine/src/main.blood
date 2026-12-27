@@ -211,7 +211,7 @@ priv fn run_bench_nnue() -> u8 needs { std.sys.Stdio } {
     let ob = regicide.core.nnue.output_bucket(b.occ[2])
     let t2 = std.perf.now_ns()
     for _ in 0..n_eval {
-        ev_acc = ev_acc.wrapping_add(regicide.core.nnue.eval_nnue_simd_from_acc(net, st.acc, 0, regicide.core.nnue.L1_SIZE, ob))
+        ev_acc = ev_acc.wrapping_add(regicide.core.nnue.eval_nnue_simd_from_acc(net, st.acc_even[0].v, st.acc_even[1].v, ob))
     }
     let dt_simd = std.perf.now_ns() - t2
     let ns_per_simd = dt_simd / n_eval
@@ -299,6 +299,28 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                 3
             }
             let s = regicide.core.bench.run_bench_with_nnue(depth, samples, 16, regicide.core.search.SearchConfig {}, .Some(move net))
+            let rep = regicide.core.bench.format_bench_report(s)
+            return if write_stdout(rep) && s.nodes_consistent { 0 } else { 1 }
+        }
+        if args.len() >= 3 && args[2] == "--bench-smp" {
+            let depth: u32 = if args.len() >= 4 {
+                try { std.num.parse_u64(args[3])?.to_u32() } catch { std.Malformed { .. } | std.Overflow { .. } => 11 }
+            } else {
+                11
+            }
+            let threads: u64 = if args.len() >= 5 {
+                try { std.num.parse_u64(args[4])? } catch { std.Malformed { .. } | std.Overflow { .. } => 4 }
+            } else {
+                4
+            }
+            let samples: u64 = if args.len() >= 6 {
+                try { std.num.parse_u64(args[5])? } catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
+            } else {
+                1
+            }
+            let s = provide { std.tasks.PoolTasks } {
+                regicide.core.bench.run_bench_smp(depth, samples, 64, threads, regicide.core.search.SearchConfig {}, .Some(move net))
+            }
             let rep = regicide.core.bench.format_bench_report(s)
             return if write_stdout(rep) && s.nodes_consistent { 0 } else { 1 }
         }

@@ -192,3 +192,28 @@ test "nnue incremental lazy SIMD matches full scalar oracle bit-for-bit across s
     }
     assert total_verified >= 2000
 }
+
+test "finny table invalidates on network swap and matches scalar oracle across repeated king bucket flips" {
+    let t = regicide.core.board.Tables.new()
+    let net_a = NnueNetwork.seeded_synthetic(0x1111_2222)
+    let net_b = NnueNetwork.seeded_synthetic(0x3333_4444)
+    let st = NnueStack.new()
+
+    // King walks back and forth across horizontal mirror boundary (d <-> e) and rank buckets (rank 1 <-> rank 2)
+    let b = regicide.core.board.Board.from_fen("r3k2r/ppp2ppp/2npbn2/4p3/4P3/2NPBN2/PPP2PPP/R3K2R w KQkq - 0 1", t)?
+    st.refresh_root(net_a, b)
+    assert eval_nnue(net_a, b, mut st, 0) == eval_nnue_scalar_full(net_a, b)
+
+    let moves_uci: [str; 10] = ["e1c1", "e8g8", "c1d2", "g8h8", "d2e2", "h8g8", "e2e1", "f8e8", "e1d2", "g8f8"]
+    for i in 0..10 {
+        let .Some(mv) = regicide.core.movegen.parse_uci_move(b, t, moves_uci[i]) else { assert false; return }
+        st.push_move(b, mv, i)
+        b.make_move(t, mv)
+        assert eval_nnue(net_a, b, mut st, i + 1) == eval_nnue_scalar_full(net_a, b)
+    }
+
+    // Swap to net_b on the exact same warm NnueStack -> Finny cache must auto-invalidate and match net_b bit-for-bit
+    st.refresh_root(net_b, b)
+    assert eval_nnue(net_b, b, mut st, 0) == eval_nnue_scalar_full(net_b, b)
+    assert st.finny_net_checksum == net_b.checksum
+}

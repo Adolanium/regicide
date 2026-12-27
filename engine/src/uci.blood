@@ -23,6 +23,7 @@ priv enum WorkerMsg {
     }
     ResizeHash { mb: u64 }
     ClearHash
+    SetThreads { threads: u64 }
     LoadEvalFile { path: str }
     SetUseNnue { enabled: bool }
 }
@@ -36,16 +37,18 @@ priv fn write_out_line(s: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-/// Persistent search worker owning the Transposition Table and NNUE network. Emits exactly one `bestmove` per Search job.
+/// Persistent search worker owning the Transposition Table, SMP helper pool, and NNUE network. Emits exactly one `bestmove` per Search job.
 priv fn search_worker_loop(
     tables: regicide.core.board.Tables,
     jobs: std.sync.Channel<WorkerMsg>,
     done_sink: std.sync.Sink<u64>,
     stop_flag: std.sync.Atomic<bool>,
     init_eval_file: str
-) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let st = regicide.core.search.SearchState.new()
+    let pool = regicide.core.search.SmpPool.new()
     let tt = regicide.core.tt.TranspositionTable.new_mb(16)
+    let threads: u64 = 1
     if !init_eval_file.is_empty() {
         try {
             let net = regicide.core.nnue.load_rnue_file(init_eval_file)?
@@ -70,6 +73,13 @@ priv fn search_worker_loop(
             WorkerMsg.ClearHash => {
                 tt.clear()
                 st.clear_heuristics()
+                pool.clear_heuristics()
+                let _ = done_sink.send(0)
+            },
+            WorkerMsg.SetThreads { threads: n } => {
+                let clamped = if n < 1 { 1u64 } else if n > 16 { 16u64 } else { n }
+                threads = clamped
+                pool.ensure_helpers(if clamped > 1 { clamped - 1 } else { 0 })
                 let _ = done_sink.send(0)
             },
             WorkerMsg.LoadEvalFile { path } => {
@@ -85,6 +95,7 @@ priv fn search_worker_loop(
                         st.set_nnue(move net)
                         tt.clear()
                         st.clear_heuristics()
+                        pool.clear_heuristics()
                         let _ = write_out_line("info string loaded RNUE weights from $path checksum=$csum\n")
                     } catch {
                         e => {
@@ -115,7 +126,7 @@ priv fn search_worker_loop(
             WorkerMsg.Search { board, limits, search_moves } => {
                 let b = board
                 let res = provide { UciReporter, regicide.core.search.SearchClock.Live } {
-                    regicide.core.search.search(mut b, tables, mut tt, limits, search_moves, stop_flag, mut st)
+                    regicide.core.search.search_smp(mut b, tables, tt, limits, search_moves, stop_flag, mut st, pool, threads)
                 }
                 while limits.infinite && !stop_flag.load(std.sync.Ordering.Acquire) {
                     std.sys.Clock.sleep(std.time.millis(1))
@@ -134,6 +145,7 @@ priv fn search_worker_loop(
             },
         }
     }
+    regicide.core.search.SmpPool.close(move pool)
 }
 
 /// Split a UCI line on ASCII spaces/tabs, skipping empty tokens.
@@ -382,6 +394,15 @@ priv fn apply_setoption(
             worker_busy = true
             wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
         }
+    } else if name == "Threads" || name == "threads" {
+        if parse_u64_opt(val) is .Some(n) {
+            if n >= 1 && n <= 16 {
+                if job_sink.send(WorkerMsg.SetThreads { threads: n }) is .Ok(_) {
+                    worker_busy = true
+                    wait_worker_idle(mut worker_busy, stop_flag, done_ch, false)
+                }
+            }
+        }
     } else if name == "EvalFile" || name == "evalfile" {
         if job_sink.send(WorkerMsg.LoadEvalFile { path: val }) is .Ok(_) {
             worker_busy = true
@@ -420,6 +441,7 @@ priv fn dispatch_line(
         out.push_str("\nid author Adolanium\n")
         out.push_str("option name Hash type spin default 16 min 1 max 2048\n")
         out.push_str("option name Clear Hash type button\n")
+        out.push_str("option name Threads type spin default 1 min 1 max 16\n")
         out.push_str("option name Move Overhead type spin default 15 min 0 max 5000\n")
         out.push_str("option name EvalFile type string default <empty>\n")
         out.push_str("option name UseNNUE type check default false\n")
