@@ -738,7 +738,7 @@ priv fn sigmoid_f32(x: f32) -> f32 {
     (1.0 / (1.0 + std.f64.exp(-cx))).to_f32()
 }
 
-/// Evaluate one sample in floating-point (`f32x4` SIMD SCReLU-256) returning raw score in units of `SCALE`.
+/// Evaluate one sample in floating-point (`f32x4` 4x-unrolled SIMD SCReLU-256) returning raw score in units of `SCALE`.
 pub fn eval_float_sample(f: FloatNnue, s: TrainSample) -> f32 {
     let w_feats: [u16; 32] = [0; 32]
     let b_feats: [u16; 32] = [0; 32]
@@ -749,10 +749,19 @@ pub fn eval_float_sample(f: FloatNnue, s: TrainSample) -> f32 {
     let acc_t: [f32; 256] = [0.0; 256]
     let j0: u64 = 0
     while j0 < l1 {
-        let vb = std.simd.f32x4.load_slice(f.ft_b, j0)
-        std.simd.f32x4.store_slice(vb, mut acc_u, j0)
-        std.simd.f32x4.store_slice(vb, mut acc_t, j0)
-        j0 += 4
+        let vb0 = std.simd.f32x4.load_slice(f.ft_b, j0)
+        let vb1 = std.simd.f32x4.load_slice(f.ft_b, j0 + 4)
+        let vb2 = std.simd.f32x4.load_slice(f.ft_b, j0 + 8)
+        let vb3 = std.simd.f32x4.load_slice(f.ft_b, j0 + 12)
+        std.simd.f32x4.store_slice(vb0, mut acc_u, j0)
+        std.simd.f32x4.store_slice(vb1, mut acc_u, j0 + 4)
+        std.simd.f32x4.store_slice(vb2, mut acc_u, j0 + 8)
+        std.simd.f32x4.store_slice(vb3, mut acc_u, j0 + 12)
+        std.simd.f32x4.store_slice(vb0, mut acc_t, j0)
+        std.simd.f32x4.store_slice(vb1, mut acc_t, j0 + 4)
+        std.simd.f32x4.store_slice(vb2, mut acc_t, j0 + 8)
+        std.simd.f32x4.store_slice(vb3, mut acc_t, j0 + 12)
+        j0 += 16
     }
     let us_is_white = s.side == regicide.core.types.WHITE
     for fi in 0..n_f {
@@ -762,11 +771,15 @@ pub fn eval_float_sample(f: FloatNnue, s: TrainSample) -> f32 {
         let wrt = f.eff_ft[ft..(ft + l1)]
         let j: u64 = 0
         while j < l1 {
-            let au = std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_u, j), std.simd.f32x4.load_slice(wru, j))
-            let at = std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_t, j), std.simd.f32x4.load_slice(wrt, j))
-            std.simd.f32x4.store_slice(au, mut acc_u, j)
-            std.simd.f32x4.store_slice(at, mut acc_t, j)
-            j += 4
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_u, j), std.simd.f32x4.load_slice(wru, j)), mut acc_u, j)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_u, j + 4), std.simd.f32x4.load_slice(wru, j + 4)), mut acc_u, j + 4)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_u, j + 8), std.simd.f32x4.load_slice(wru, j + 8)), mut acc_u, j + 8)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_u, j + 12), std.simd.f32x4.load_slice(wru, j + 12)), mut acc_u, j + 12)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_t, j), std.simd.f32x4.load_slice(wrt, j)), mut acc_t, j)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_t, j + 4), std.simd.f32x4.load_slice(wrt, j + 4)), mut acc_t, j + 4)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_t, j + 8), std.simd.f32x4.load_slice(wrt, j + 8)), mut acc_t, j + 8)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_t, j + 12), std.simd.f32x4.load_slice(wrt, j + 12)), mut acc_t, j + 12)
+            j += 16
         }
     }
 
@@ -774,16 +787,21 @@ pub fn eval_float_sample(f: FloatNnue, s: TrainSample) -> f32 {
     let w_th_off = w_us_off + l1
     let wu_s = f.out_w[w_us_off..(w_us_off + l1)]
     let wt_s = f.out_w[w_th_off..(w_th_off + l1)]
-    let vsum = std.simd.f32x4.splat(0.0)
+    let vsum0 = std.simd.f32x4.splat(0.0)
+    let vsum1 = std.simd.f32x4.splat(0.0)
     let j: u64 = 0
     while j < l1 {
-        let cu = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_u, j), 0.0, 1.0)
-        let ct = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_t, j), 0.0, 1.0)
-        vsum = std.simd.f32x4.fma(std.simd.f32x4.mul(cu, cu), std.simd.f32x4.load_slice(wu_s, j), vsum)
-        vsum = std.simd.f32x4.fma(std.simd.f32x4.mul(ct, ct), std.simd.f32x4.load_slice(wt_s, j), vsum)
-        j += 4
+        let cu0 = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_u, j), 0.0, 1.0)
+        let ct0 = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_t, j), 0.0, 1.0)
+        vsum0 = std.simd.f32x4.fma(std.simd.f32x4.mul(cu0, cu0), std.simd.f32x4.load_slice(wu_s, j), vsum0)
+        vsum0 = std.simd.f32x4.fma(std.simd.f32x4.mul(ct0, ct0), std.simd.f32x4.load_slice(wt_s, j), vsum0)
+        let cu1 = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_u, j + 4), 0.0, 1.0)
+        let ct1 = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_t, j + 4), 0.0, 1.0)
+        vsum1 = std.simd.f32x4.fma(std.simd.f32x4.mul(cu1, cu1), std.simd.f32x4.load_slice(wu_s, j + 4), vsum1)
+        vsum1 = std.simd.f32x4.fma(std.simd.f32x4.mul(ct1, ct1), std.simd.f32x4.load_slice(wt_s, j + 4), vsum1)
+        j += 8
     }
-    f.out_b[ob] + std.simd.f32x4.reduce_add(vsum)
+    f.out_b[ob] + std.simd.f32x4.reduce_add(std.simd.f32x4.add(vsum0, vsum1))
 }
 
 /// Compute target WDL in `[0, 1]` from side-to-move perspective blending search eval and game outcome.
@@ -879,6 +897,45 @@ priv fn BatchGrad.reset(mut g: BatchGrad) {
     for i in 0..g.out_wg.len() { g.out_wg[i] = 0.0 }
     for i in 0..g.out_bg.len() { g.out_bg[i] = 0.0 }
     g.loss_sum = 0.0
+}
+
+/// Parallel deterministic SIMD reduction of worker `ft_g` buffers into `dst_ft_g` (8 disjoint feature chunks).
+priv fn reduce_workers_ft_g(
+    mut dst_ft_g: Vec<f32>,
+    touched: [u8],
+    worker_grads: [BatchGrad],
+    workers: u64
+) needs { std.tasks.Tasks } {
+    let l1 = regicide.core.nnue.L1_SIZE
+    let f_chunk_rows: u64 = 768
+    std.tasks.par_for_chunks_mut(mut dst_ft_g, f_chunk_rows * l1, |cid, mut dst_chunk| {
+        let base_row = cid * f_chunk_rows
+        let rows = dst_chunk.len() / l1
+        for r in 0..rows {
+            let fu = base_row + r
+            if touched[fu] != 0 {
+                let d_off = r * l1
+                let s_off = fu * l1
+                for wid in 0..workers {
+                    if worker_grads[wid].ft_touched[fu] != 0 {
+                        let wg = worker_grads[wid].ft_g
+                        let j: u64 = 0
+                        while j < l1 {
+                            let v0 = std.simd.f32x4.add(std.simd.f32x4.load_slice(dst_chunk, d_off + j), std.simd.f32x4.load_slice(wg, s_off + j))
+                            let v1 = std.simd.f32x4.add(std.simd.f32x4.load_slice(dst_chunk, d_off + j + 4), std.simd.f32x4.load_slice(wg, s_off + j + 4))
+                            let v2 = std.simd.f32x4.add(std.simd.f32x4.load_slice(dst_chunk, d_off + j + 8), std.simd.f32x4.load_slice(wg, s_off + j + 8))
+                            let v3 = std.simd.f32x4.add(std.simd.f32x4.load_slice(dst_chunk, d_off + j + 12), std.simd.f32x4.load_slice(wg, s_off + j + 12))
+                            std.simd.f32x4.store_slice(v0, mut dst_chunk, d_off + j)
+                            std.simd.f32x4.store_slice(v1, mut dst_chunk, d_off + j + 4)
+                            std.simd.f32x4.store_slice(v2, mut dst_chunk, d_off + j + 8)
+                            std.simd.f32x4.store_slice(v3, mut dst_chunk, d_off + j + 12)
+                            j += 16
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Fold bucket-specific `ft_g` gradients into king-invariant `ft_sg` ONCE per mini-batch (exact by linearity!).
@@ -1293,7 +1350,6 @@ pub fn train_nnue(
             worker_grads.push(BatchGrad.new(false))
         }
     }
-    let l1 = regicide.core.nnue.L1_SIZE
 
     // Stochastic Weight Averaging (SWA) accumulators over final 30% cosine tail epochs
     let swa_start = (cfg.epochs * 7) / 10
@@ -1354,7 +1410,7 @@ pub fn train_nnue(
                         }
                     }
                 })
-                // Deterministic sequential SIMD reduction from persistent workers into master_grad
+                // Deterministic parallel SIMD reduction from persistent workers into master_grad (8 chunks x 768 features = 6144)
                 for wid in 0..workers {
                     let lg = worker_grads[wid]
                     master_grad.loss_sum += lg.loss_sum
@@ -1365,21 +1421,12 @@ pub fn train_nnue(
                             master_grad.ft_touched[fu] = 1
                             master_grad.touched_list.push(fid)
                         }
-                        let off = fu * l1
-                        let j: u64 = 0
-                        while j < l1 {
-                            let v = std.simd.f32x4.add(
-                                std.simd.f32x4.load_slice(master_grad.ft_g, off + j),
-                                std.simd.f32x4.load_slice(lg.ft_g, off + j)
-                            )
-                            std.simd.f32x4.store_slice(v, mut master_grad.ft_g, off + j)
-                            j += 4
-                        }
                     }
                     for i in 0..master_grad.ft_bg.len() { master_grad.ft_bg[i] += lg.ft_bg[i] }
                     for i in 0..master_grad.out_wg.len() { master_grad.out_wg[i] += lg.out_wg[i] }
                     for i in 0..master_grad.out_bg.len() { master_grad.out_bg[i] += lg.out_bg[i] }
                 }
+                reduce_workers_ft_g(mut master_grad.ft_g, master_grad.ft_touched, worker_grads, workers)
             }
 
             // Fold bucket gradients into shared base once per batch (exact by linearity, 50% faster!)
