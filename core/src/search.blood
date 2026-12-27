@@ -148,6 +148,12 @@ const CORR_GRAIN: i32 = 128
 const CORR_MAX: i32 = 12288 // +/- 96 cp max pawn-structure eval correction
 const MAX_EXTENSIONS: u32 = 12
 
+/// Pre-allocated per-ply move & score scratch buffer (eliminates 2 KiB stack frame + zero-init in `pvs` & `qsearch`).
+pub struct PlyScratch {
+    pub list: regicide.core.types.MoveList
+    pub scores: [i32; 256]
+}
+
 /// Reusable per-search scratch state (allocated once; zero per-node allocations).
 pub struct SearchState {
     pub nodes: u64
@@ -162,6 +168,8 @@ pub struct SearchState {
     pub cfg: SearchConfig
     pub pv_table: Vec<u32>
     pub pv_len: [u64; 128]
+    // Per-ply pre-allocated move & score scratch buffers ([0..127] = normal ply, [128..255] = singular search per ply)
+    pub ply_slots: Vec<PlyScratch>
     // Move ordering & evaluation correction heuristics
     pub killers: [u32; 256]          // [ply * 2 + slot]
     pub countermoves: Vec<u32>       // [2 * 4096]
@@ -186,6 +194,13 @@ pub fn SearchState.new() -> SearchState {
     let pv_table: Vec<u32> = Vec.with_capacity(16384)
     for _ in 0..16384 {
         pv_table.push(0)
+    }
+    let ply_slots: Vec<PlyScratch> = Vec.with_capacity(256)
+    for _ in 0..256 {
+        ply_slots.push(PlyScratch {
+            list: regicide.core.types.MoveList.new(),
+            scores: [0; 256],
+        })
     }
     let countermoves: Vec<u32> = Vec.with_capacity(8192)
     for _ in 0..8192 {
@@ -237,6 +252,7 @@ pub fn SearchState.new() -> SearchState {
         cfg: SearchConfig {},
         pv_table,
         pv_len: [0; 128],
+        ply_slots,
         killers: [0; 256],
         countermoves,
         history,
@@ -624,13 +640,14 @@ priv fn score_qmove(b: regicide.core.board.Board, mv: u32, tt_move: u32) -> i32 
 
 @inline(always)
 @overflow(wrap)
-priv fn pick_best_move(mut moves: [u32; 256], mut scores: [i32; 256], idx: u64, count: u64) -> u32 {
+priv fn pick_best_move_pair(mut moves: [u32; 256], mut scores: [i32; 256], idx: u64, count: u64) -> (u32, i32) {
     let n = if count > 256 { 256 } else { count }
+    let sc_view = scores[0..n]
     let best_i = idx
-    let best_s = scores[idx]
+    let best_s = sc_view[idx]
     let j = idx + 1
     while j < n {
-        let sj = scores[j]
+        let sj = sc_view[j]
         if sj > best_s {
             best_s = sj
             best_i = j
@@ -645,13 +662,26 @@ priv fn pick_best_move(mut moves: [u32; 256], mut scores: [i32; 256], idx: u64, 
         scores[idx] = scores[best_i]
         scores[best_i] = ts
     }
-    moves[idx]
+    (moves[idx], best_s)
 }
 
 @inline(always)
-priv fn eval_pos(b: regicide.core.board.Board, t: regicide.core.board.Tables, mut st: SearchState, ply: u64) -> i32 {
+@overflow(wrap)
+priv fn pick_best_move(mut moves: [u32; 256], mut scores: [i32; 256], idx: u64, count: u64) -> u32 {
+    let (mv, _) = pick_best_move_pair(mut moves, mut scores, idx, count)
+    mv
+}
+
+@inline(always)
+priv fn eval_pos(
+    b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    net_opt: Option<regicide.core.nnue.NnueNetwork>,
+    mut st: SearchState,
+    ply: u64
+) -> i32 {
     if st.cfg.use_nnue {
-        if st.nnue_net is .Some(net) {
+        if net_opt is .Some(net) {
             let raw = regicide.core.nnue.eval_nnue(net, b, mut st.nnue_stack, ply)
             if b.halfmove > 40 {
                 let rem = if b.halfmove >= 100 { 10 } else { 110 - b.halfmove.to_i32() }
@@ -667,12 +697,13 @@ priv fn eval_pos(b: regicide.core.board.Board, t: regicide.core.board.Tables, mu
     }
 }
 
-/// Quiescence search with TT probe/store, delta pruning, and SEE losing-capture pruning.
+/// Quiescence search with lockless atomic TT probe/store, delta pruning, and SEE losing-capture pruning.
 @overflow(wrap)
 priv fn qsearch(
     mut b: regicide.core.board.Board,
     t: regicide.core.board.Tables,
-    mut tt: regicide.core.tt.TranspositionTable,
+    tt: regicide.core.tt.TranspositionTable,
+    net_opt: Option<regicide.core.nnue.NnueNetwork>,
     mut st: SearchState,
     stop_flag: std.sync.Atomic<bool>,
     ply: u64,
@@ -690,7 +721,7 @@ priv fn qsearch(
         return 0
     }
     if ply >= regicide.core.types.MAX_PLY - 1 {
-        return eval_pos(b, t, mut st, ply)
+        return eval_pos(b, t, net_opt, mut st, ply)
     }
 
     let orig_alpha = alpha_in
@@ -720,13 +751,12 @@ priv fn qsearch(
     let in_check = b.in_check(t)
     let best_score: i32 = -regicide.core.types.SCORE_INF
     let static_eval: i32 = regicide.core.types.SCORE_NONE
-    let list = regicide.core.types.MoveList.new()
 
     if !in_check {
         let raw_stand = if tt_eval != regicide.core.types.SCORE_NONE {
             tt_eval
         } else {
-            eval_pos(b, t, mut st, ply)
+            eval_pos(b, t, net_opt, mut st, ply)
         }
         static_eval = raw_stand
         let stand_pat = apply_corrhist(b, st, raw_stand)
@@ -737,22 +767,25 @@ priv fn qsearch(
         if stand_pat > alpha {
             alpha = stand_pat
         }
-        regicide.core.movegen.gen_tactical(b, t, mut list)
+        st.ply_slots[ply].list.count = 0
+        regicide.core.movegen.gen_tactical(b, t, mut st.ply_slots[ply].list)
     } else {
-        regicide.core.movegen.gen_legal(b, t, mut list)
-        if list.count == 0 {
+        st.ply_slots[ply].list.count = 0
+        regicide.core.movegen.gen_legal(b, t, mut st.ply_slots[ply].list)
+        if st.ply_slots[ply].list.count == 0 {
             return -(regicide.core.types.SCORE_MATE - ply.to_i32())
         }
     }
 
-    let scores: [i32; 256] = [0; 256]
-    for i in 0..list.count {
-        scores[i] = score_qmove(b, list.moves[i], tt_move)
+    let qcount = st.ply_slots[ply].list.count
+    for i in 0..qcount {
+        let qmv = st.ply_slots[ply].list.moves[i]
+        st.ply_slots[ply].scores[i] = score_qmove(b, qmv, tt_move)
     }
 
     let best_move = regicide.core.types.MOVE_NONE
-    for i in 0..list.count {
-        let mv = pick_best_move(mut list.moves, mut scores, i, list.count)
+    for i in 0..qcount {
+        let (mv, _) = pick_best_move_pair(mut st.ply_slots[ply].list.moves, mut st.ply_slots[ply].scores, i, qcount)
         let is_promo = regicide.core.types.move_is_promo(mv)
         if !in_check && st.cfg.use_qsearch_see_pruning && !is_promo {
             // Delta pruning: skip captures that cannot plausibly raise alpha even without recapture
@@ -767,7 +800,7 @@ priv fn qsearch(
         }
         if st.cfg.use_nnue { st.nnue_stack.push_move(b, mv, ply) }
         b.make_move(t, mv)
-        let sc = -qsearch(mut b, t, mut tt, mut st, stop_flag, ply + 1, -beta, -alpha)
+        let sc = -qsearch(mut b, t, tt, net_opt, mut st, stop_flag, ply + 1, -beta, -alpha)
         b.unmake_move()
         if st.stopped {
             return 0
@@ -803,7 +836,8 @@ priv fn qsearch(
 priv fn try_probcut(
     mut b: regicide.core.board.Board,
     t: regicide.core.board.Tables,
-    mut tt: regicide.core.tt.TranspositionTable,
+    tt: regicide.core.tt.TranspositionTable,
+    net_opt: Option<regicide.core.nnue.NnueNetwork>,
     mut st: SearchState,
     stop_flag: std.sync.Atomic<bool>,
     depth: u32,
@@ -841,9 +875,9 @@ priv fn try_probcut(
         }
         if st.cfg.use_nnue { st.nnue_stack.push_move(b, pmv, ply) }
         b.make_move(t, pmv)
-        let qv = -qsearch(mut b, t, mut tt, mut st, stop_flag, ply + 1, -pc_beta, -pc_beta + 1)
+        let qv = -qsearch(mut b, t, tt, net_opt, mut st, stop_flag, ply + 1, -pc_beta, -pc_beta + 1)
         let pv_sc = if !st.stopped && qv >= pc_beta {
-            -pvs(mut b, t, mut tt, mut st, stop_flag, pc_depth, ply + 1, -pc_beta, -pc_beta + 1, false, true, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
+            -pvs(mut b, t, tt, net_opt, mut st, stop_flag, pc_depth, ply + 1, -pc_beta, -pc_beta + 1, false, true, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
         } else {
             qv
         }
@@ -920,7 +954,8 @@ priv fn record_cutoff_heuristics(
 priv fn pvs(
     mut b: regicide.core.board.Board,
     t: regicide.core.board.Tables,
-    mut tt: regicide.core.tt.TranspositionTable,
+    tt: regicide.core.tt.TranspositionTable,
+    net_opt: Option<regicide.core.nnue.NnueNetwork>,
     mut st: SearchState,
     stop_flag: std.sync.Atomic<bool>,
     depth_in: u32,
@@ -944,7 +979,7 @@ priv fn pvs(
         return 0
     }
     if ply >= regicide.core.types.MAX_PLY - 1 {
-        let re = eval_pos(b, t, mut st, ply)
+        let re = eval_pos(b, t, net_opt, mut st, ply)
         return apply_corrhist(b, st, re)
     }
 
@@ -958,7 +993,7 @@ priv fn pvs(
     }
 
     if depth == 0 {
-        return qsearch(mut b, t, mut tt, mut st, stop_flag, ply, alpha_in, beta)
+        return qsearch(mut b, t, tt, net_opt, mut st, stop_flag, ply, alpha_in, beta)
     }
 
     st.nodes += 1
@@ -1005,7 +1040,7 @@ priv fn pvs(
         raw_eval = if tt_eval != regicide.core.types.SCORE_NONE {
             tt_eval
         } else {
-            eval_pos(b, t, mut st, ply)
+            eval_pos(b, t, net_opt, mut st, ply)
         }
         corrected = apply_corrhist(b, st, raw_eval)
         eval = corrected
@@ -1039,7 +1074,7 @@ priv fn pvs(
             && alpha > -regicide.core.types.SCORE_MATE_BOUND && alpha < regicide.core.types.SCORE_MATE_BOUND {
             let d_i = depth.to_i32()
             if eval + 450 + 280 * d_i * d_i <= alpha {
-                let qsc = qsearch(mut b, t, mut tt, mut st, stop_flag, ply, alpha, alpha + 1)
+                let qsc = qsearch(mut b, t, tt, net_opt, mut st, stop_flag, ply, alpha, alpha + 1)
                 if st.stopped { return 0 }
                 if qsc <= alpha {
                     return qsc
@@ -1062,7 +1097,7 @@ priv fn pvs(
             }
             if st.cfg.use_nnue { st.nnue_stack.push_null(b, ply) }
             b.make_null_move(t)
-            let nsc = -pvs(mut b, t, mut tt, mut st, stop_flag, next_d, ply + 1, -beta, -beta + 1, false, false, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
+            let nsc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, next_d, ply + 1, -beta, -beta + 1, false, false, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
             b.unmake_null_move()
             if st.stopped {
                 return 0
@@ -1070,7 +1105,7 @@ priv fn pvs(
             if nsc >= beta {
                 let ret_sc = if nsc > regicide.core.types.SCORE_MATE_BOUND { beta } else { nsc }
                 if depth >= 12 {
-                    let vsc = pvs(mut b, t, mut tt, mut st, stop_flag, next_d, ply, beta - 1, beta, false, false, next_ext_count, regicide.core.types.MOVE_NONE, false)
+                    let vsc = pvs(mut b, t, tt, net_opt, mut st, stop_flag, next_d, ply, beta - 1, beta, false, false, next_ext_count, regicide.core.types.MOVE_NONE, false)
                     if st.stopped { return 0 }
                     if vsc >= beta {
                         return ret_sc
@@ -1090,7 +1125,7 @@ priv fn pvs(
             let tt_blocks_pc = tt_hit_flag && tt_depth >= pc_depth && tt_score < pc_beta
                 && (tt_bound == regicide.core.tt.BOUND_UPPER || tt_bound == regicide.core.tt.BOUND_EXACT)
             if !tt_blocks_pc {
-                if try_probcut(mut b, t, mut tt, mut st, stop_flag, depth, ply, beta, eval, raw_eval, tt_move, next_ext_count, cut_node, safe_tt_cutoff) is .Some(pc_sc) {
+                if try_probcut(mut b, t, tt, net_opt, mut st, stop_flag, depth, ply, beta, eval, raw_eval, tt_move, next_ext_count, cut_node, safe_tt_cutoff) is .Some(pc_sc) {
                     return pc_sc
                 }
             }
@@ -1146,7 +1181,7 @@ priv fn pvs(
 
         if st.cfg.use_nnue { st.nnue_stack.push_move(b, tt_move, ply) }
         b.make_move(t, tt_move)
-        let sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, ply + 1, -beta, -alpha, false, true, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
+        let sc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, depth - 1, ply + 1, -beta, -alpha, false, true, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
         b.unmake_move()
         if st.stopped {
             return 0
@@ -1199,9 +1234,11 @@ priv fn pvs(
         }
     }
 
-    let list = regicide.core.types.MoveList.new()
-    regicide.core.movegen.gen_legal(b, t, mut list)
-    if list.count == 0 {
+    let slot = if is_singular_search { 128u64 + ply } else { ply }
+    st.ply_slots[slot].list.count = 0
+    regicide.core.movegen.gen_legal(b, t, mut st.ply_slots[slot].list)
+    let move_count = st.ply_slots[slot].list.count
+    if move_count == 0 {
         if in_check {
             return -(regicide.core.types.SCORE_MATE - ply.to_i32())
         }
@@ -1217,17 +1254,16 @@ priv fn pvs(
         regicide.core.types.MOVE_NONE
     }
 
-    let scores: [i32; 256] = [0; 256]
-    for i in 0..list.count {
-        scores[i] = score_move_full(b, t, st, list.moves[i], tt_move, ply, counter_mv)
+    for i in 0..move_count {
+        let mv_i = st.ply_slots[slot].list.moves[i]
+        st.ply_slots[slot].scores[i] = score_move_full(b, t, st, mv_i, tt_move, ply, counter_mv)
     }
 
-    for i in 0..list.count {
-        let mv = pick_best_move(mut list.moves, mut scores, i, list.count)
+    for i in 0..move_count {
+        let (mv, mv_score) = pick_best_move_pair(mut st.ply_slots[slot].list.moves, mut st.ply_slots[slot].scores, i, move_count)
         if mv == excluded_move || (tried_tt_move != regicide.core.types.MOVE_NONE && mv == tried_tt_move) {
             continue
         }
-        let mv_score = scores[i]
         let is_cap = regicide.core.types.move_is_capture(mv)
         let is_promo = regicide.core.types.move_is_promo(mv)
         let is_quiet = !is_cap && !is_promo
@@ -1241,7 +1277,7 @@ priv fn pvs(
         if want_singular && mv == tt_move && next_ext_count < MAX_EXTENSIONS && ply < regicide.core.types.MAX_PLY - 8 {
             let s_beta = tt_score - 3 * depth.to_i32()
             let s_depth = (depth - 1) / 2
-            let s_sc = pvs(mut b, t, mut tt, mut st, stop_flag, s_depth, ply, s_beta - 1, s_beta, false, true, next_ext_count, mv, cut_node)
+            let s_sc = pvs(mut b, t, tt, net_opt, mut st, stop_flag, s_depth, ply, s_beta - 1, s_beta, false, true, next_ext_count, mv, cut_node)
             if st.stopped {
                 return 0
             }
@@ -1314,7 +1350,7 @@ priv fn pvs(
 
         if moves_searched == 0 || !st.cfg.use_pvs {
             let child_cut = if is_pv { false } else { !cut_node }
-            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, new_depth, ply + 1, -beta, -alpha, is_pv, true, child_ext_count, regicide.core.types.MOVE_NONE, child_cut)
+            sc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, new_depth, ply + 1, -beta, -alpha, is_pv, true, child_ext_count, regicide.core.types.MOVE_NONE, child_cut)
         } else {
             // Late Move Reductions (LMR) — never reduce direct checking moves
             let reduction: i32 = 0
@@ -1342,15 +1378,15 @@ priv fn pvs(
             }
 
             let lmr_depth = if new_depth.to_i32() > reduction { (new_depth.to_i32() - reduction).to_u32() } else { 0u32 }
-            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, lmr_depth, ply + 1, -alpha - 1, -alpha, false, true, child_ext_count, regicide.core.types.MOVE_NONE, true)
+            sc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, lmr_depth, ply + 1, -alpha - 1, -alpha, false, true, child_ext_count, regicide.core.types.MOVE_NONE, true)
 
             // If reduced search beat alpha, re-search at full depth with zero window
             if !st.stopped && reduction > 0 && sc > alpha {
-                sc = -pvs(mut b, t, mut tt, mut st, stop_flag, new_depth, ply + 1, -alpha - 1, -alpha, false, true, child_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
+                sc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, new_depth, ply + 1, -alpha - 1, -alpha, false, true, child_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
             }
             // If zero-window PVS beat alpha inside PV window, re-search with full window
             if !st.stopped && is_pv && sc > alpha && sc < beta {
-                sc = -pvs(mut b, t, mut tt, mut st, stop_flag, new_depth, ply + 1, -beta, -alpha, true, true, child_ext_count, regicide.core.types.MOVE_NONE, false)
+                sc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, new_depth, ply + 1, -beta, -alpha, true, true, child_ext_count, regicide.core.types.MOVE_NONE, false)
             }
         }
         b.unmake_move()
@@ -1466,7 +1502,8 @@ priv fn build_root_moves(
 priv fn search_root_window(
     mut b: regicide.core.board.Board,
     t: regicide.core.board.Tables,
-    mut tt: regicide.core.tt.TranspositionTable,
+    tt: regicide.core.tt.TranspositionTable,
+    net_opt: Option<regicide.core.nnue.NnueNetwork>,
     mut st: SearchState,
     stop_flag: std.sync.Atomic<bool>,
     mut root_moves: regicide.core.types.MoveList,
@@ -1497,11 +1534,11 @@ priv fn search_root_window(
         b.make_move(t, mv)
         let sc: i32 = 0
         if i == 0 || !st.cfg.use_pvs {
-            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, 1, -beta, -alpha, true, true, 0, regicide.core.types.MOVE_NONE, false)
+            sc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, depth - 1, 1, -beta, -alpha, true, true, 0, regicide.core.types.MOVE_NONE, false)
         } else {
-            sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, 1, -alpha - 1, -alpha, false, true, 0, regicide.core.types.MOVE_NONE, true)
+            sc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, depth - 1, 1, -alpha - 1, -alpha, false, true, 0, regicide.core.types.MOVE_NONE, true)
             if !st.stopped && sc > alpha && sc < beta {
-                sc = -pvs(mut b, t, mut tt, mut st, stop_flag, depth - 1, 1, -beta, -alpha, true, true, 0, regicide.core.types.MOVE_NONE, false)
+                sc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, depth - 1, 1, -beta, -alpha, true, true, 0, regicide.core.types.MOVE_NONE, false)
             }
         }
         b.unmake_move()
@@ -1530,15 +1567,22 @@ priv fn search_root_window(
     (iter_best_score, iter_best_move, searched_any)
 }
 
-/// Run iterative-deepening selective PVS with stability-aware time management and persistent TT.
-pub fn search(
+/// Core iterative-deepening selective PVS worker shared by 1T and Lazy SMP threads.
+/// When `thread_id == 0`, runs the exact deterministic reference search and emits UCI `info` lines.
+/// Helper threads (`thread_id > 0`) use staggered depth/aspiration diversity and publish node deltas per depth.
+priv fn search_worker(
     mut b: regicide.core.board.Board,
     t: regicide.core.board.Tables,
-    mut tt: regicide.core.tt.TranspositionTable,
+    tt: regicide.core.tt.TranspositionTable,
+    net_opt: Option<regicide.core.nnue.NnueNetwork>,
     limits: SearchLimits,
     search_moves: [u32],
     stop_flag: std.sync.Atomic<bool>,
-    mut st: SearchState
+    mut st: SearchState,
+    thread_id: u64,
+    emit_info: bool,
+    advance_tt_gen: bool,
+    helper_nodes_pub: std.sync.Atomic<u64>
 ) -> SearchResult needs { SearchReporter, SearchClock } {
     let start_ns = SearchClock.now_ns()
     let (soft_ns, hard_ns) = compute_deadlines_ns(limits, b.side, start_ns)
@@ -1557,14 +1601,14 @@ pub fn search(
     st.prev_move[0] = regicide.core.types.MOVE_NONE
     st.prev_piece[0] = regicide.core.types.EMPTY
     if st.cfg.use_nnue {
-        if st.nnue_net is .Some(net) {
+        if net_opt is .Some(net) {
             st.nnue_stack.refresh_root(net, b)
         }
     }
-    st.eval_stack[0] = if b.in_check(t) { regicide.core.types.SCORE_NONE } else { eval_pos(b, t, mut st, 0) }
+    st.eval_stack[0] = if b.in_check(t) { regicide.core.types.SCORE_NONE } else { eval_pos(b, t, net_opt, mut st, 0) }
 
     decay_heuristics(mut st)
-    if st.cfg.use_tt {
+    if advance_tt_gen && st.cfg.use_tt {
         tt.new_generation()
     }
 
@@ -1603,6 +1647,7 @@ pub fn search(
     let prev_iter_score: i32 = 0
     let stable_depths: u32 = 0
     let completed_depth: u32 = 0
+    let last_published_nodes: u64 = 0
     let best_pv: Vec<u32> = Vec.with_capacity(64)
     best_pv.push(best_move)
 
@@ -1614,25 +1659,28 @@ pub fn search(
         limits.max_depth
     }
 
-    let depth: u32 = 1
+    let depth: u32 = if thread_id > 0 && max_d > 1 { 1u32 + (thread_id & 1).to_u32() } else { 1u32 }
     while depth <= max_d {
-        if depth > 1 {
+        if depth > 1 || thread_id > 0 {
             if stop_flag.load(std.sync.Ordering.Relaxed) {
                 break
             }
-            let now = SearchClock.now_ns()
-            if st.hard_deadline_ns > 0 && now >= st.hard_deadline_ns {
-                break
-            }
-            if st.soft_deadline_ns > 0 && now >= st.soft_deadline_ns {
-                break
-            }
-            if st.max_nodes > 0 && st.nodes >= st.max_nodes {
-                break
+            if thread_id == 0 {
+                let now = SearchClock.now_ns()
+                if st.hard_deadline_ns > 0 && now >= st.hard_deadline_ns {
+                    break
+                }
+                if st.soft_deadline_ns > 0 && now >= st.soft_deadline_ns {
+                    break
+                }
+                if st.max_nodes > 0 && st.nodes >= st.max_nodes {
+                    break
+                }
             }
         }
 
-        let delta: i32 = 25
+        // Lazy SMP helper diversity: slightly varied initial aspiration width
+        let delta: i32 = if thread_id == 0 { 25 } else { 18 + ((thread_id % 3) * 7).to_i32() }
         let asp_alpha: i32 = -regicide.core.types.SCORE_INF
         let asp_beta: i32 = regicide.core.types.SCORE_INF
         if st.cfg.use_aspiration && depth >= 5 && best_score > -2000 && best_score < 2000 {
@@ -1646,7 +1694,7 @@ pub fn search(
 
         loop {
             let (sc, mv, did_any) = search_root_window(
-                mut b, t, mut tt, mut st, stop_flag, mut root_moves, depth, asp_alpha, asp_beta, iter_move
+                mut b, t, tt, net_opt, mut st, stop_flag, mut root_moves, depth, asp_alpha, asp_beta, iter_move
             )
             iter_score = sc
             if did_any {
@@ -1684,6 +1732,11 @@ pub fn search(
             }
         }
 
+        if thread_id > 0 && st.nodes > last_published_nodes {
+            let _ = helper_nodes_pub.fetch_add(st.nodes - last_published_nodes, std.sync.Ordering.Relaxed)
+            last_published_nodes = st.nodes
+        }
+
         if st.stopped {
             if completed_depth == 0 && searched_any {
                 best_move = iter_move
@@ -1703,8 +1756,8 @@ pub fn search(
         best_score = iter_score
         completed_depth = depth
 
-        // Modulate soft deadline based on stability & score drop (never exceeding hard deadline)
-        if limits.has_clock && limits.movetime_ms == 0 && !limits.infinite {
+        // Modulate soft deadline based on stability & score drop (main thread only; never exceeding hard deadline)
+        if thread_id == 0 && limits.has_clock && limits.movetime_ms == 0 && !limits.infinite {
             st.soft_deadline_ns = adjust_soft_deadline_ns(
                 start_ns, st.base_soft_ns, st.hard_deadline_ns, depth, stable_depths, score_drop
             )
@@ -1725,20 +1778,23 @@ pub fn search(
             tt.store(b.hash, best_move, best_score, st.eval_stack[0], d8, regicide.core.tt.BOUND_EXACT, 0)
         }
 
-        let now_rep = SearchClock.now_ns()
-        let elapsed_ms = if now_rep >= start_ns { (now_rep - start_ns) / 1_000_000 } else { 0 }
-        let hf = if st.cfg.use_tt { tt.hashfull_permille() } else { 0 }
-        SearchReporter.report(SearchInfo {
-            depth: completed_depth,
-            seldepth: st.seldepth,
-            score: best_score,
-            nodes: st.nodes,
-            elapsed_ms,
-            hashfull: hf,
-            pv: best_pv.clone(),
-        })
+        if emit_info {
+            let now_rep = SearchClock.now_ns()
+            let elapsed_ms = if now_rep >= start_ns { (now_rep - start_ns) / 1_000_000 } else { 0 }
+            let hf = if st.cfg.use_tt { tt.hashfull_permille() } else { 0 }
+            let total_n = st.nodes + helper_nodes_pub.load(std.sync.Ordering.Relaxed)
+            SearchReporter.report(SearchInfo {
+                depth: completed_depth,
+                seldepth: st.seldepth,
+                score: best_score,
+                nodes: total_n,
+                elapsed_ms,
+                hashfull: hf,
+                pv: best_pv.clone(),
+            })
+        }
 
-        if !limits.infinite && (best_score > regicide.core.types.SCORE_MATE_BOUND || best_score < -regicide.core.types.SCORE_MATE_BOUND) {
+        if thread_id == 0 && !limits.infinite && (best_score > regicide.core.types.SCORE_MATE_BOUND || best_score < -regicide.core.types.SCORE_MATE_BOUND) {
             let dist = if best_score > 0 {
                 regicide.core.types.SCORE_MATE - best_score
             } else {
@@ -1750,11 +1806,19 @@ pub fn search(
         }
 
         // Single legal move in timed game: no need to waste clock past depth 6
-        if limits.has_clock && !limits.infinite && root_moves.count == 1 && depth >= 6 {
+        if thread_id == 0 && limits.has_clock && !limits.infinite && root_moves.count == 1 && depth >= 6 {
             break
         }
 
         depth += 1
+        // Lazy SMP helper depth staggering so workers explore distinct subtrees
+        if thread_id > 0 && depth > 4 && depth < max_d && ((depth.to_u64() + thread_id) & 3) == 0 {
+            depth += 1
+        }
+    }
+
+    if thread_id > 0 && st.nodes > last_published_nodes {
+        let _ = helper_nodes_pub.fetch_add(st.nodes - last_published_nodes, std.sync.Ordering.Relaxed)
     }
 
     let end_ns = SearchClock.now_ns()
@@ -1771,4 +1835,194 @@ pub fn search(
         fh_total: st.fh_total,
         aspiration_researches: st.aspiration_researches,
     }
+}
+
+/// Run deterministic 1-thread iterative-deepening selective PVS with persistent TT.
+pub fn search(
+    mut b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    mut tt: regicide.core.tt.TranspositionTable,
+    limits: SearchLimits,
+    search_moves: [u32],
+    stop_flag: std.sync.Atomic<bool>,
+    mut st: SearchState
+) -> SearchResult needs { SearchReporter, SearchClock } {
+    let shared_net = std.mem.replace(mut st.nnue_net, .None)
+    let helper_nodes_pub = std.sync.Atomic.new(0u64)
+    let res = search_worker(mut b, t, tt, shared_net, limits, search_moves, stop_flag, mut st, 0, true, true, helper_nodes_pub)
+    st.nnue_net = move shared_net
+    res
+}
+
+/// Reusable pool of thread-private `SearchState` buffers for multi-threaded Lazy SMP.
+/// Allocated once when `Threads` changes — zero per-move allocations and zero false sharing.
+pub struct SmpPool {
+    pub helpers: std.sync.Mutex<Vec<SearchState>>
+}
+
+pub fn SmpPool.new() -> SmpPool {
+    SmpPool { helpers: std.sync.Mutex.new([]) }
+}
+
+pub fn SmpPool.close(move pool: SmpPool) {
+    let _ = std.sync.Mutex.into_inner(move pool.helpers)
+}
+
+pub fn SmpPool.ensure_helpers(pool: SmpPool, count: u64) {
+    pool.helpers.with { mut hs =>
+        while hs.len() < count {
+            hs.push(SearchState.new())
+        }
+        while hs.len() > count {
+            let _ = try {
+                let _ = hs.pop()?
+                true
+            } catch {
+                std.NotFound => false,
+            }
+        }
+    }
+}
+
+pub fn SmpPool.clear_heuristics(pool: SmpPool) {
+    pool.helpers.with { mut hs =>
+        for i in 0..hs.len() {
+            hs[i].clear_heuristics()
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct HelperPick {
+    pub depth: u32
+    pub score: i32
+    pub best_move: u32
+}
+
+/// Multi-threaded Lazy SMP search sharing one lockless atomic TT and zero-copy read-only NNUE weights.
+/// Falls back to exact deterministic 1-thread reference mode when `threads <= 1`.
+pub fn search_smp(
+    mut b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    tt: regicide.core.tt.TranspositionTable,
+    limits: SearchLimits,
+    search_moves: [u32],
+    stop_flag: std.sync.Atomic<bool>,
+    mut main_st: SearchState,
+    pool: SmpPool,
+    threads: u64
+) -> SearchResult needs { SearchReporter, SearchClock, std.tasks.Tasks } {
+    let n_threads = if threads < 1 { 1u64 } else if threads > 16 { 16u64 } else { threads }
+    let shared_net = std.mem.replace(mut main_st.nnue_net, .None)
+    let helper_nodes_pub = std.sync.Atomic.new(0u64)
+
+    if n_threads == 1 {
+        let res = search_worker(mut b, t, tt, shared_net, limits, search_moves, stop_flag, mut main_st, 0, true, true, helper_nodes_pub)
+        main_st.nnue_net = move shared_net
+        return res
+    }
+
+    let n_helpers = n_threads - 1
+    let cfg_copy = main_st.cfg
+    pool.helpers.with { mut hs =>
+        while hs.len() < n_helpers {
+            hs.push(SearchState.new())
+        }
+        while hs.len() > n_helpers {
+            let _ = try {
+                let _ = hs.pop()?
+                true
+            } catch {
+                std.NotFound => false,
+            }
+        }
+        for i in 0..n_helpers {
+            hs[i].cfg = cfg_copy
+        }
+    }
+
+    // Advance TT generation once before workers start so every thread shares the same generation
+    if main_st.cfg.use_tt {
+        tt.new_generation()
+    }
+
+    let smp_stop = std.sync.Atomic.new(false)
+    let helper_best = std.sync.Mutex.new(HelperPick {
+        depth: 0,
+        score: -regicide.core.types.SCORE_INF,
+        best_move: regicide.core.types.MOVE_NONE,
+    })
+
+    let helper_max_d = if limits.max_depth > 0 && limits.max_depth < 64 { limits.max_depth } else { 64u32 }
+    let helper_limits = SearchLimits {
+        max_depth: helper_max_d,
+        max_nodes: 0,
+        movetime_ms: 0,
+        infinite: true,
+        has_clock: false,
+    }
+    let root_board_ro = b.clone()
+
+    let main_res = SearchResult {
+        best_move: regicide.core.types.MOVE_NONE,
+        score: 0,
+        depth: 0,
+        seldepth: 0,
+        nodes: 0,
+        elapsed_ms: 0,
+        pv: [],
+        fh_first: 0,
+        fh_total: 0,
+        aspiration_researches: 0,
+    }
+
+    scope {
+        let h_task = fork {
+            pool.helpers.with { mut hs =>
+                std.tasks.par_for_chunks_mut(mut hs, 1, |idx, mut chunk| {
+                    let hb = root_board_ro.clone()
+                    let tid = idx + 1
+                    let hres = provide { SearchReporter.Null, SearchClock.Live } {
+                        search_worker(
+                            mut hb, t, tt, shared_net, helper_limits, search_moves, smp_stop, mut chunk[0], tid, false, false, helper_nodes_pub
+                        )
+                    }
+                    if hres.best_move != regicide.core.types.MOVE_NONE && hres.depth > 0 {
+                        helper_best.with { mut best =>
+                            if hres.depth > best.depth || (hres.depth == best.depth && hres.score > best.score) {
+                                best.depth = hres.depth
+                                best.score = hres.score
+                                best.best_move = hres.best_move
+                            }
+                        }
+                    }
+                })
+            }
+        }
+
+        main_res = search_worker(
+            mut b, t, tt, shared_net, limits, search_moves, stop_flag, mut main_st, 0, true, false, helper_nodes_pub
+        )
+        // Signal all helper threads to stop immediately and join cleanly before returning
+        smp_stop.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok(move h_task)
+    }
+
+    main_st.nnue_net = move shared_net
+
+    let extra_nodes = helper_nodes_pub.load(std.sync.Ordering.Acquire)
+    main_res.nodes += extra_nodes
+
+    let best_h = std.sync.Mutex.into_inner(move helper_best)
+    if best_h.best_move != regicide.core.types.MOVE_NONE {
+        let helper_mate = best_h.score > regicide.core.types.SCORE_MATE_BOUND && best_h.score > main_res.score
+        let helper_deeper = best_h.depth >= main_res.depth + 2 && best_h.score > main_res.score + 15
+        if helper_mate || helper_deeper {
+            main_res.best_move = best_h.best_move
+            main_res.score = best_h.score
+            main_res.depth = best_h.depth
+        }
+    }
+
+    main_res
 }

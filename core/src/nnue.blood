@@ -72,12 +72,26 @@ pub struct NnueDelta {
     pub b_ksq: u8
 }
 
-/// Pre-allocated per-search accumulator stack (zero per-node heap allocations).
+/// Fixed 256-neuron (512-byte) perspective accumulator block.
+/// Compile-time length 256 allows LLVM to eliminate every inner-loop bounds check and COW trap.
+@derive(Eq)
+pub struct AccBlock {
+    pub v: [i16; 256]
+}
+
+/// Pre-allocated per-search ping-pong accumulator stack + per-thread Finny Table (king-bucket cache).
+/// Even plies live in `acc_even` and odd plies in `acc_odd`, making `ply -> ply+1` updates strictly disjoint (`noalias`).
 pub struct NnueStack {
-    pub acc: Vec<i16>           // [128 * 2 * 256] = 65,536 i16 (128 KiB)
+    pub acc_even: Vec<AccBlock> // [64 * 2] = 128 blocks (64 KiB, plies 0,2,4..126)
+    pub acc_odd: Vec<AccBlock>  // [64 * 2] = 128 blocks (64 KiB, plies 1,3,5..127)
     pub computed: [bool; 256]   // [ply * 2 + persp]
     pub king_meta: [u8; 256]    // [ply * 2 + persp] = bucket * 2 + hm
     pub deltas: [NnueDelta; 128]
+    // Finny Table: 2 perspectives x 16 (bucket, hm) entries = 32 cached accumulators + piece bitboards (19 KiB)
+    pub finny_acc: Vec<AccBlock> // [32] blocks (16 KiB)
+    pub finny_pieces: Vec<u64>   // [32 * 12] = 384 u64 (3 KiB)
+    pub finny_valid: [bool; 32]
+    pub finny_net_checksum: u64
 }
 
 @inline(always)
@@ -91,16 +105,31 @@ pub fn empty_delta(w_ksq: u8, b_ksq: u8) -> NnueDelta {
 }
 
 pub fn NnueStack.new() -> NnueStack {
-    let total = regicide.core.types.MAX_PLY * 2 * L1_SIZE
-    let acc: Vec<i16> = Vec.with_capacity(total)
-    for _ in 0..total {
-        acc.push(0)
+    let half_blocks = regicide.core.types.MAX_PLY // 64 plies * 2 perspectives = 128
+    let acc_even: Vec<AccBlock> = Vec.with_capacity(half_blocks)
+    let acc_odd: Vec<AccBlock> = Vec.with_capacity(half_blocks)
+    for _ in 0..half_blocks {
+        acc_even.push(AccBlock { v: [0; 256] })
+        acc_odd.push(AccBlock { v: [0; 256] })
+    }
+    let finny_acc: Vec<AccBlock> = Vec.with_capacity(32)
+    for _ in 0..32 {
+        finny_acc.push(AccBlock { v: [0; 256] })
+    }
+    let finny_pieces: Vec<u64> = Vec.with_capacity(32 * 12)
+    for _ in 0..(32 * 12) {
+        finny_pieces.push(0)
     }
     NnueStack {
-        acc,
+        acc_even,
+        acc_odd,
         computed: [false; 256],
         king_meta: [0; 256],
         deltas: [empty_delta(4, 60); 128],
+        finny_acc,
+        finny_pieces,
+        finny_valid: [false; 32],
+        finny_net_checksum: 0,
     }
 }
 
@@ -311,36 +340,19 @@ pub fn eval_nnue_scalar_full(net: NnueNetwork, b: regicide.core.board.Board) -> 
 // 2. Apple M4 NEON SIMD Incremental Accumulator & SCReLU Forward Pass
 // ============================================================================
 
-/// Register-tiled SIMD full perspective refresh directly into `stack.acc[dst_off .. dst_off + 256]`.
-/// Keeps 8 NEON `i16x8` vectors (64 neurons) live in registers across all active pieces (1 store per neuron instead of ~32).
+/// Zero-bounds-trap, zero-COW register-tiled SIMD full refresh into disjoint 256-neuron fixed arrays.
 @overflow(wrap)
-pub fn refresh_perspective_simd(
-    net: NnueNetwork,
-    b: regicide.core.board.Board,
-    mut st: NnueStack,
-    ply: u64,
-    persp: u8
+priv fn refresh_full_blk(
+    mut dst: [i16; 256],
+    mut finny: [i16; 256],
+    biases: [i16],
+    weights: [i16],
+    f_bases: [u64; 32],
+    n_feat: u64
 ) {
-    let dst_off = (ply * 2 + persp.to_u64()) * L1_SIZE
-    let ksq = b.king_sq[persp.to_u64()]
-    let f_bases: [u64; 32] = [0; 32]
-    let n_feat: u64 = 0
-    for piece in 0..12 {
-        let bb = b.pieces[piece]
-        while bb != 0 {
-            let sq = bb.trailing_zeros().to_u8()
-            if n_feat < 32 {
-                f_bases[n_feat] = feature_index(persp, ksq, piece.to_u8(), sq) * L1_SIZE
-                n_feat += 1
-            }
-            bb = bb.clear_lowest()
-        }
+    if biases.len() < L1_SIZE {
+        return
     }
-
-    let biases = net.ft_biases[0..L1_SIZE]
-    let weights = net.ft_weights
-
-    // Process 4 tiles x 64 neurons (8 x i16x8 registers live in Apple M4 NEON register file)
     let tile: u64 = 0
     while tile < L1_SIZE {
         let r0 = std.simd.i16x8.load_slice(biases, tile)
@@ -365,20 +377,193 @@ pub fn refresh_perspective_simd(
             r7 = std.simd.i16x8.wrapping_add(r7, std.simd.i16x8.load_slice(wrow, 56))
         }
 
-        let doff = dst_off + tile
-        std.simd.i16x8.store_slice(r0, mut st.acc, doff)
-        std.simd.i16x8.store_slice(r1, mut st.acc, doff + 8)
-        std.simd.i16x8.store_slice(r2, mut st.acc, doff + 16)
-        std.simd.i16x8.store_slice(r3, mut st.acc, doff + 24)
-        std.simd.i16x8.store_slice(r4, mut st.acc, doff + 32)
-        std.simd.i16x8.store_slice(r5, mut st.acc, doff + 40)
-        std.simd.i16x8.store_slice(r6, mut st.acc, doff + 48)
-        std.simd.i16x8.store_slice(r7, mut st.acc, doff + 56)
+        std.simd.i16x8.store_slice(r0, mut dst, tile)
+        std.simd.i16x8.store_slice(r1, mut dst, tile + 8)
+        std.simd.i16x8.store_slice(r2, mut dst, tile + 16)
+        std.simd.i16x8.store_slice(r3, mut dst, tile + 24)
+        std.simd.i16x8.store_slice(r4, mut dst, tile + 32)
+        std.simd.i16x8.store_slice(r5, mut dst, tile + 40)
+        std.simd.i16x8.store_slice(r6, mut dst, tile + 48)
+        std.simd.i16x8.store_slice(r7, mut dst, tile + 56)
+
+        std.simd.i16x8.store_slice(r0, mut finny, tile)
+        std.simd.i16x8.store_slice(r1, mut finny, tile + 8)
+        std.simd.i16x8.store_slice(r2, mut finny, tile + 16)
+        std.simd.i16x8.store_slice(r3, mut finny, tile + 24)
+        std.simd.i16x8.store_slice(r4, mut finny, tile + 32)
+        std.simd.i16x8.store_slice(r5, mut finny, tile + 40)
+        std.simd.i16x8.store_slice(r6, mut finny, tile + 48)
+        std.simd.i16x8.store_slice(r7, mut finny, tile + 56)
         tile += 64
     }
+}
 
-    st.king_meta[ply * 2 + persp.to_u64()] = king_persp_meta(persp, ksq)
-    st.computed[ply * 2 + persp.to_u64()] = true
+/// Zero-bounds-trap, zero-COW register-tiled Finny Table differential refresh into fixed 256-neuron arrays.
+@overflow(wrap)
+priv fn refresh_finny_diff_blk(
+    mut dst: [i16; 256],
+    mut finny: [i16; 256],
+    weights: [i16],
+    sub_bases: [u64; 32],
+    n_sub: u64,
+    add_bases: [u64; 32],
+    n_add: u64
+) {
+    let tile: u64 = 0
+    while tile < L1_SIZE {
+        let r0 = std.simd.i16x8.load_slice(finny, tile)
+        let r1 = std.simd.i16x8.load_slice(finny, tile + 8)
+        let r2 = std.simd.i16x8.load_slice(finny, tile + 16)
+        let r3 = std.simd.i16x8.load_slice(finny, tile + 24)
+        let r4 = std.simd.i16x8.load_slice(finny, tile + 32)
+        let r5 = std.simd.i16x8.load_slice(finny, tile + 40)
+        let r6 = std.simd.i16x8.load_slice(finny, tile + 48)
+        let r7 = std.simd.i16x8.load_slice(finny, tile + 56)
+
+        for si in 0..n_sub {
+            let wb = sub_bases[si] + tile
+            let wrow = weights[wb..(wb + 64)]
+            r0 = std.simd.i16x8.wrapping_sub(r0, std.simd.i16x8.load_slice(wrow, 0))
+            r1 = std.simd.i16x8.wrapping_sub(r1, std.simd.i16x8.load_slice(wrow, 8))
+            r2 = std.simd.i16x8.wrapping_sub(r2, std.simd.i16x8.load_slice(wrow, 16))
+            r3 = std.simd.i16x8.wrapping_sub(r3, std.simd.i16x8.load_slice(wrow, 24))
+            r4 = std.simd.i16x8.wrapping_sub(r4, std.simd.i16x8.load_slice(wrow, 32))
+            r5 = std.simd.i16x8.wrapping_sub(r5, std.simd.i16x8.load_slice(wrow, 40))
+            r6 = std.simd.i16x8.wrapping_sub(r6, std.simd.i16x8.load_slice(wrow, 48))
+            r7 = std.simd.i16x8.wrapping_sub(r7, std.simd.i16x8.load_slice(wrow, 56))
+        }
+        for ai in 0..n_add {
+            let wb = add_bases[ai] + tile
+            let wrow = weights[wb..(wb + 64)]
+            r0 = std.simd.i16x8.wrapping_add(r0, std.simd.i16x8.load_slice(wrow, 0))
+            r1 = std.simd.i16x8.wrapping_add(r1, std.simd.i16x8.load_slice(wrow, 8))
+            r2 = std.simd.i16x8.wrapping_add(r2, std.simd.i16x8.load_slice(wrow, 16))
+            r3 = std.simd.i16x8.wrapping_add(r3, std.simd.i16x8.load_slice(wrow, 24))
+            r4 = std.simd.i16x8.wrapping_add(r4, std.simd.i16x8.load_slice(wrow, 32))
+            r5 = std.simd.i16x8.wrapping_add(r5, std.simd.i16x8.load_slice(wrow, 40))
+            r6 = std.simd.i16x8.wrapping_add(r6, std.simd.i16x8.load_slice(wrow, 48))
+            r7 = std.simd.i16x8.wrapping_add(r7, std.simd.i16x8.load_slice(wrow, 56))
+        }
+
+        std.simd.i16x8.store_slice(r0, mut dst, tile)
+        std.simd.i16x8.store_slice(r1, mut dst, tile + 8)
+        std.simd.i16x8.store_slice(r2, mut dst, tile + 16)
+        std.simd.i16x8.store_slice(r3, mut dst, tile + 24)
+        std.simd.i16x8.store_slice(r4, mut dst, tile + 32)
+        std.simd.i16x8.store_slice(r5, mut dst, tile + 40)
+        std.simd.i16x8.store_slice(r6, mut dst, tile + 48)
+        std.simd.i16x8.store_slice(r7, mut dst, tile + 56)
+
+        std.simd.i16x8.store_slice(r0, mut finny, tile)
+        std.simd.i16x8.store_slice(r1, mut finny, tile + 8)
+        std.simd.i16x8.store_slice(r2, mut finny, tile + 16)
+        std.simd.i16x8.store_slice(r3, mut finny, tile + 24)
+        std.simd.i16x8.store_slice(r4, mut finny, tile + 32)
+        std.simd.i16x8.store_slice(r5, mut finny, tile + 40)
+        std.simd.i16x8.store_slice(r6, mut finny, tile + 48)
+        std.simd.i16x8.store_slice(r7, mut finny, tile + 56)
+        tile += 64
+    }
+}
+
+/// Finny-accelerated SIMD perspective refresh directly into ping-pong accumulator stack.
+/// Bit-exact with full recomputation (abelian `i16` wrapping group); falls back to full refresh on cold bucket or large diff.
+@overflow(wrap)
+pub fn refresh_perspective_simd(
+    net: NnueNetwork,
+    b: regicide.core.board.Board,
+    mut st: NnueStack,
+    ply: u64,
+    persp: u8
+) {
+    if st.finny_net_checksum != net.checksum {
+        for i in 0..32 {
+            st.finny_valid[i] = false
+        }
+        st.finny_net_checksum = net.checksum
+    }
+
+    let p_u64 = persp.to_u64()
+    let blk_idx = (ply >> 1) * 2 + p_u64
+    let is_odd = (ply & 1) != 0
+    let ksq = b.king_sq[p_u64]
+    let meta = king_persp_meta(persp, ksq)
+    let entry = p_u64 * 16 + meta.to_u64()
+    let p_off = entry * 12
+
+    if st.finny_valid[entry] {
+        let sub_bases: [u64; 32] = [0; 32]
+        let add_bases: [u64; 32] = [0; 32]
+        let n_sub: u64 = 0
+        let n_add: u64 = 0
+        let too_many = false
+        for piece in 0..12 {
+            let old_bb = st.finny_pieces[p_off + piece]
+            let new_bb = b.pieces[piece]
+            let diff = old_bb ^ new_bb
+            if diff != 0 {
+                let rem = old_bb & diff
+                while rem != 0 {
+                    let sq = rem.trailing_zeros().to_u8()
+                    if n_sub < 16 {
+                        sub_bases[n_sub] = feature_index(persp, ksq, piece.to_u8(), sq) * L1_SIZE
+                        n_sub += 1
+                    } else {
+                        too_many = true
+                    }
+                    rem = rem.clear_lowest()
+                }
+                let add = new_bb & diff
+                while add != 0 {
+                    let sq = add.trailing_zeros().to_u8()
+                    if n_add < 16 {
+                        add_bases[n_add] = feature_index(persp, ksq, piece.to_u8(), sq) * L1_SIZE
+                        n_add += 1
+                    } else {
+                        too_many = true
+                    }
+                    add = add.clear_lowest()
+                }
+            }
+        }
+        if !too_many && (n_sub + n_add) <= 16 {
+            if is_odd {
+                refresh_finny_diff_blk(mut st.acc_odd[blk_idx].v, mut st.finny_acc[entry].v, net.ft_weights, sub_bases, n_sub, add_bases, n_add)
+            } else {
+                refresh_finny_diff_blk(mut st.acc_even[blk_idx].v, mut st.finny_acc[entry].v, net.ft_weights, sub_bases, n_sub, add_bases, n_add)
+            }
+            for piece in 0..12 {
+                st.finny_pieces[p_off + piece] = b.pieces[piece]
+            }
+            st.king_meta[ply * 2 + p_u64] = meta
+            st.computed[ply * 2 + p_u64] = true
+            return
+        }
+    }
+
+    let f_bases: [u64; 32] = [0; 32]
+    let n_feat: u64 = 0
+    for piece in 0..12 {
+        let bb = b.pieces[piece]
+        st.finny_pieces[p_off + piece] = bb
+        while bb != 0 {
+            let sq = bb.trailing_zeros().to_u8()
+            if n_feat < 32 {
+                f_bases[n_feat] = feature_index(persp, ksq, piece.to_u8(), sq) * L1_SIZE
+                n_feat += 1
+            }
+            bb = bb.clear_lowest()
+        }
+    }
+
+    if is_odd {
+        refresh_full_blk(mut st.acc_odd[blk_idx].v, mut st.finny_acc[entry].v, net.ft_biases[0..L1_SIZE], net.ft_weights, f_bases, n_feat)
+    } else {
+        refresh_full_blk(mut st.acc_even[blk_idx].v, mut st.finny_acc[entry].v, net.ft_biases[0..L1_SIZE], net.ft_weights, f_bases, n_feat)
+    }
+    st.finny_valid[entry] = true
+    st.king_meta[ply * 2 + p_u64] = meta
+    st.computed[ply * 2 + p_u64] = true
 }
 
 /// Initialize root ply (ply 0) of `NnueStack` for both perspectives.
@@ -387,7 +572,136 @@ pub fn NnueStack.refresh_root(mut st: NnueStack, net: NnueNetwork, b: regicide.c
     refresh_perspective_simd(net, b, mut st, 0, regicide.core.types.BLACK)
 }
 
-/// Fused pre-sliced SIMD incremental step from `src_ply` -> `dst_ply` for one perspective.
+/// Zero-bounds-trap, zero-COW 64-neuron register-tiled SIMD 1-sub 1-add delta update (quiet moves).
+@inline(never)
+@overflow(wrap)
+priv fn apply_1sub_1add_blk(src: [i16; 256], mut dst: [i16; 256], ws0: [i16], wa0: [i16]) {
+    if ws0.len() < L1_SIZE || wa0.len() < L1_SIZE {
+        return
+    }
+    let tile: u64 = 0
+    while tile < L1_SIZE {
+        let r0 = std.simd.i16x8.load_slice(src, tile)
+        let r1 = std.simd.i16x8.load_slice(src, tile + 8)
+        let r2 = std.simd.i16x8.load_slice(src, tile + 16)
+        let r3 = std.simd.i16x8.load_slice(src, tile + 24)
+        let r4 = std.simd.i16x8.load_slice(src, tile + 32)
+        let r5 = std.simd.i16x8.load_slice(src, tile + 40)
+        let r6 = std.simd.i16x8.load_slice(src, tile + 48)
+        let r7 = std.simd.i16x8.load_slice(src, tile + 56)
+
+        r0 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(r0, std.simd.i16x8.load_slice(ws0, tile)), std.simd.i16x8.load_slice(wa0, tile))
+        r1 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(r1, std.simd.i16x8.load_slice(ws0, tile + 8)), std.simd.i16x8.load_slice(wa0, tile + 8))
+        r2 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(r2, std.simd.i16x8.load_slice(ws0, tile + 16)), std.simd.i16x8.load_slice(wa0, tile + 16))
+        r3 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(r3, std.simd.i16x8.load_slice(ws0, tile + 24)), std.simd.i16x8.load_slice(wa0, tile + 24))
+        r4 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(r4, std.simd.i16x8.load_slice(ws0, tile + 32)), std.simd.i16x8.load_slice(wa0, tile + 32))
+        r5 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(r5, std.simd.i16x8.load_slice(ws0, tile + 40)), std.simd.i16x8.load_slice(wa0, tile + 40))
+        r6 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(r6, std.simd.i16x8.load_slice(ws0, tile + 48)), std.simd.i16x8.load_slice(wa0, tile + 48))
+        r7 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(r7, std.simd.i16x8.load_slice(ws0, tile + 56)), std.simd.i16x8.load_slice(wa0, tile + 56))
+
+        std.simd.i16x8.store_slice(r0, mut dst, tile)
+        std.simd.i16x8.store_slice(r1, mut dst, tile + 8)
+        std.simd.i16x8.store_slice(r2, mut dst, tile + 16)
+        std.simd.i16x8.store_slice(r3, mut dst, tile + 24)
+        std.simd.i16x8.store_slice(r4, mut dst, tile + 32)
+        std.simd.i16x8.store_slice(r5, mut dst, tile + 40)
+        std.simd.i16x8.store_slice(r6, mut dst, tile + 48)
+        std.simd.i16x8.store_slice(r7, mut dst, tile + 56)
+        tile += 64
+    }
+}
+
+/// Zero-bounds-trap, zero-COW 64-neuron register-tiled SIMD 2-sub 1-add delta update (captures & en passant).
+@inline(never)
+@overflow(wrap)
+priv fn apply_2sub_1add_blk(src: [i16; 256], mut dst: [i16; 256], ws0: [i16], ws1: [i16], wa0: [i16]) {
+    if ws0.len() < L1_SIZE || ws1.len() < L1_SIZE || wa0.len() < L1_SIZE {
+        return
+    }
+    let tile: u64 = 0
+    while tile < L1_SIZE {
+        let r0 = std.simd.i16x8.load_slice(src, tile)
+        let r1 = std.simd.i16x8.load_slice(src, tile + 8)
+        let r2 = std.simd.i16x8.load_slice(src, tile + 16)
+        let r3 = std.simd.i16x8.load_slice(src, tile + 24)
+        let r4 = std.simd.i16x8.load_slice(src, tile + 32)
+        let r5 = std.simd.i16x8.load_slice(src, tile + 40)
+        let r6 = std.simd.i16x8.load_slice(src, tile + 48)
+        let r7 = std.simd.i16x8.load_slice(src, tile + 56)
+
+        r0 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(r0, std.simd.i16x8.load_slice(ws0, tile)), std.simd.i16x8.load_slice(ws1, tile))
+        r1 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(r1, std.simd.i16x8.load_slice(ws0, tile + 8)), std.simd.i16x8.load_slice(ws1, tile + 8))
+        r2 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(r2, std.simd.i16x8.load_slice(ws0, tile + 16)), std.simd.i16x8.load_slice(ws1, tile + 16))
+        r3 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(r3, std.simd.i16x8.load_slice(ws0, tile + 24)), std.simd.i16x8.load_slice(ws1, tile + 24))
+        r4 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(r4, std.simd.i16x8.load_slice(ws0, tile + 32)), std.simd.i16x8.load_slice(ws1, tile + 32))
+        r5 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(r5, std.simd.i16x8.load_slice(ws0, tile + 40)), std.simd.i16x8.load_slice(ws1, tile + 40))
+        r6 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(r6, std.simd.i16x8.load_slice(ws0, tile + 48)), std.simd.i16x8.load_slice(ws1, tile + 48))
+        r7 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(r7, std.simd.i16x8.load_slice(ws0, tile + 56)), std.simd.i16x8.load_slice(ws1, tile + 56))
+
+        r0 = std.simd.i16x8.wrapping_add(r0, std.simd.i16x8.load_slice(wa0, tile))
+        r1 = std.simd.i16x8.wrapping_add(r1, std.simd.i16x8.load_slice(wa0, tile + 8))
+        r2 = std.simd.i16x8.wrapping_add(r2, std.simd.i16x8.load_slice(wa0, tile + 16))
+        r3 = std.simd.i16x8.wrapping_add(r3, std.simd.i16x8.load_slice(wa0, tile + 24))
+        r4 = std.simd.i16x8.wrapping_add(r4, std.simd.i16x8.load_slice(wa0, tile + 32))
+        r5 = std.simd.i16x8.wrapping_add(r5, std.simd.i16x8.load_slice(wa0, tile + 40))
+        r6 = std.simd.i16x8.wrapping_add(r6, std.simd.i16x8.load_slice(wa0, tile + 48))
+        r7 = std.simd.i16x8.wrapping_add(r7, std.simd.i16x8.load_slice(wa0, tile + 56))
+
+        std.simd.i16x8.store_slice(r0, mut dst, tile)
+        std.simd.i16x8.store_slice(r1, mut dst, tile + 8)
+        std.simd.i16x8.store_slice(r2, mut dst, tile + 16)
+        std.simd.i16x8.store_slice(r3, mut dst, tile + 24)
+        std.simd.i16x8.store_slice(r4, mut dst, tile + 32)
+        std.simd.i16x8.store_slice(r5, mut dst, tile + 40)
+        std.simd.i16x8.store_slice(r6, mut dst, tile + 48)
+        std.simd.i16x8.store_slice(r7, mut dst, tile + 56)
+        tile += 64
+    }
+}
+
+/// Zero-bounds-trap SIMD 2-sub 2-add delta update (castling without bucket flip).
+@overflow(wrap)
+priv fn apply_2sub_2add_blk(src: [i16; 256], mut dst: [i16; 256], ws0: [i16], ws1: [i16], wa0: [i16], wa1: [i16]) {
+    if ws0.len() < L1_SIZE || ws1.len() < L1_SIZE || wa0.len() < L1_SIZE || wa1.len() < L1_SIZE {
+        return
+    }
+    let j: u64 = 0
+    while j < L1_SIZE {
+        let v0 = std.simd.i16x8.load_slice(src, j)
+        let t0 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(v0, std.simd.i16x8.load_slice(ws0, j)), std.simd.i16x8.load_slice(ws1, j))
+        let r0 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_add(t0, std.simd.i16x8.load_slice(wa0, j)), std.simd.i16x8.load_slice(wa1, j))
+        std.simd.i16x8.store_slice(r0, mut dst, j)
+        j += 8
+    }
+}
+
+/// Zero-bounds-trap SIMD accumulator copy (null moves).
+@overflow(wrap)
+priv fn copy_acc_blk(src: [i16; 256], mut dst: [i16; 256]) {
+    let tile: u64 = 0
+    while tile < L1_SIZE {
+        let r0 = std.simd.i16x8.load_slice(src, tile)
+        let r1 = std.simd.i16x8.load_slice(src, tile + 8)
+        let r2 = std.simd.i16x8.load_slice(src, tile + 16)
+        let r3 = std.simd.i16x8.load_slice(src, tile + 24)
+        let r4 = std.simd.i16x8.load_slice(src, tile + 32)
+        let r5 = std.simd.i16x8.load_slice(src, tile + 40)
+        let r6 = std.simd.i16x8.load_slice(src, tile + 48)
+        let r7 = std.simd.i16x8.load_slice(src, tile + 56)
+
+        std.simd.i16x8.store_slice(r0, mut dst, tile)
+        std.simd.i16x8.store_slice(r1, mut dst, tile + 8)
+        std.simd.i16x8.store_slice(r2, mut dst, tile + 16)
+        std.simd.i16x8.store_slice(r3, mut dst, tile + 24)
+        std.simd.i16x8.store_slice(r4, mut dst, tile + 32)
+        std.simd.i16x8.store_slice(r5, mut dst, tile + 40)
+        std.simd.i16x8.store_slice(r6, mut dst, tile + 48)
+        std.simd.i16x8.store_slice(r7, mut dst, tile + 56)
+        tile += 64
+    }
+}
+
+/// Fused zero-COW, zero-bounds-trap SIMD incremental step from `src_ply` -> `src_ply + 1` (opposite parity!).
 @overflow(wrap)
 priv fn apply_delta_simd(
     net: NnueNetwork,
@@ -397,11 +711,9 @@ priv fn apply_delta_simd(
     persp: u8
 ) {
     let p_u64 = persp.to_u64()
-    let src_off = (src_ply * 2 + p_u64) * L1_SIZE
-    let dst_off = (dst_ply * 2 + p_u64) * L1_SIZE
-    if src_off + L1_SIZE > st.acc.len() || dst_off + L1_SIZE > st.acc.len() {
-        return
-    }
+    let s_idx = (src_ply >> 1) * 2 + p_u64
+    let d_idx = (dst_ply >> 1) * 2 + p_u64
+    let src_is_even = (src_ply & 1) == 0
     let d = st.deltas[dst_ply]
     let ksq = if persp == regicide.core.types.WHITE { d.w_ksq } else { d.b_ksq }
 
@@ -410,15 +722,10 @@ priv fn apply_delta_simd(
         let a0 = feature_index(persp, ksq, d.add_p0, d.add_sq0) * L1_SIZE
         let ws0 = net.ft_weights[s0..(s0 + L1_SIZE)]
         let wa0 = net.ft_weights[a0..(a0 + L1_SIZE)]
-        let j: u64 = 0
-        while j < L1_SIZE {
-            let v0 = std.simd.i16x8.load_slice(st.acc, src_off + j)
-            let v1 = std.simd.i16x8.load_slice(st.acc, src_off + j + 8)
-            let r0 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(v0, std.simd.i16x8.load_slice(ws0, j)), std.simd.i16x8.load_slice(wa0, j))
-            let r1 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(v1, std.simd.i16x8.load_slice(ws0, j + 8)), std.simd.i16x8.load_slice(wa0, j + 8))
-            std.simd.i16x8.store_slice(r0, mut st.acc, dst_off + j)
-            std.simd.i16x8.store_slice(r1, mut st.acc, dst_off + j + 8)
-            j += 16
+        if src_is_even {
+            apply_1sub_1add_blk(st.acc_even[s_idx].v, mut st.acc_odd[d_idx].v, ws0, wa0)
+        } else {
+            apply_1sub_1add_blk(st.acc_odd[s_idx].v, mut st.acc_even[d_idx].v, ws0, wa0)
         }
     } else if d.n_sub == 2 && d.n_add == 1 {
         let s0 = feature_index(persp, ksq, d.sub_p0, d.sub_sq0) * L1_SIZE
@@ -427,15 +734,10 @@ priv fn apply_delta_simd(
         let ws0 = net.ft_weights[s0..(s0 + L1_SIZE)]
         let ws1 = net.ft_weights[s1..(s1 + L1_SIZE)]
         let wa0 = net.ft_weights[a0..(a0 + L1_SIZE)]
-        let j: u64 = 0
-        while j < L1_SIZE {
-            let v0 = std.simd.i16x8.load_slice(st.acc, src_off + j)
-            let v1 = std.simd.i16x8.load_slice(st.acc, src_off + j + 8)
-            let t0 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(v0, std.simd.i16x8.load_slice(ws0, j)), std.simd.i16x8.load_slice(ws1, j))
-            let t1 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(v1, std.simd.i16x8.load_slice(ws0, j + 8)), std.simd.i16x8.load_slice(ws1, j + 8))
-            std.simd.i16x8.store_slice(std.simd.i16x8.wrapping_add(t0, std.simd.i16x8.load_slice(wa0, j)), mut st.acc, dst_off + j)
-            std.simd.i16x8.store_slice(std.simd.i16x8.wrapping_add(t1, std.simd.i16x8.load_slice(wa0, j + 8)), mut st.acc, dst_off + j + 8)
-            j += 16
+        if src_is_even {
+            apply_2sub_1add_blk(st.acc_even[s_idx].v, mut st.acc_odd[d_idx].v, ws0, ws1, wa0)
+        } else {
+            apply_2sub_1add_blk(st.acc_odd[s_idx].v, mut st.acc_even[d_idx].v, ws0, ws1, wa0)
         }
     } else if d.n_sub == 2 && d.n_add == 2 {
         let s0 = feature_index(persp, ksq, d.sub_p0, d.sub_sq0) * L1_SIZE
@@ -446,22 +748,16 @@ priv fn apply_delta_simd(
         let ws1 = net.ft_weights[s1..(s1 + L1_SIZE)]
         let wa0 = net.ft_weights[a0..(a0 + L1_SIZE)]
         let wa1 = net.ft_weights[a1..(a1 + L1_SIZE)]
-        let j: u64 = 0
-        while j < L1_SIZE {
-            let v0 = std.simd.i16x8.load_slice(st.acc, src_off + j)
-            let t0 = std.simd.i16x8.wrapping_sub(std.simd.i16x8.wrapping_sub(v0, std.simd.i16x8.load_slice(ws0, j)), std.simd.i16x8.load_slice(ws1, j))
-            let r0 = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_add(t0, std.simd.i16x8.load_slice(wa0, j)), std.simd.i16x8.load_slice(wa1, j))
-            std.simd.i16x8.store_slice(r0, mut st.acc, dst_off + j)
-            j += 8
+        if src_is_even {
+            apply_2sub_2add_blk(st.acc_even[s_idx].v, mut st.acc_odd[d_idx].v, ws0, ws1, wa0, wa1)
+        } else {
+            apply_2sub_2add_blk(st.acc_odd[s_idx].v, mut st.acc_even[d_idx].v, ws0, ws1, wa0, wa1)
         }
     } else {
-        let j: u64 = 0
-        while j < L1_SIZE {
-            let v0 = std.simd.i16x8.load_slice(st.acc, src_off + j)
-            let v1 = std.simd.i16x8.load_slice(st.acc, src_off + j + 8)
-            std.simd.i16x8.store_slice(v0, mut st.acc, dst_off + j)
-            std.simd.i16x8.store_slice(v1, mut st.acc, dst_off + j + 8)
-            j += 16
+        if src_is_even {
+            copy_acc_blk(st.acc_even[s_idx].v, mut st.acc_odd[d_idx].v)
+        } else {
+            copy_acc_blk(st.acc_odd[s_idx].v, mut st.acc_even[d_idx].v)
         }
     }
     st.computed[dst_ply * 2 + p_u64] = true
@@ -507,15 +803,14 @@ priv fn ensure_perspective(
     }
 }
 
-/// Evaluate exact quantized SCReLU output from materialized accumulators using Apple M4 NEON `i16x8` + `madd`.
+/// Evaluate exact quantized SCReLU output from materialized 256-neuron accumulator blocks using Apple M4 NEON.
 /// Bit-for-bit identical to `eval_nnue_scalar_full`.
 @inline(never)
 @overflow(wrap)
 pub fn eval_nnue_simd_from_acc(
     net: NnueNetwork,
-    acc: [i16],
-    us_off: u64,
-    them_off: u64,
+    au: [i16; 256],
+    at: [i16; 256],
     ob: u64
 ) -> i32 {
     let zero = std.simd.i16x8.splat(0)
@@ -523,9 +818,6 @@ pub fn eval_nnue_simd_from_acc(
     let w_us_base = ob * L1_SIZE * 2
     let w_th_base = w_us_base + L1_SIZE
 
-    // Pre-slice once outside the loop so LLVM eliminates all inner-loop bounds checks!
-    let au = acc[us_off..(us_off + L1_SIZE)]
-    let at = acc[them_off..(them_off + L1_SIZE)]
     let wu_s = net.out_weights[w_us_base..(w_us_base + L1_SIZE)]
     let wt_s = net.out_weights[w_th_base..(w_th_base + L1_SIZE)]
 
@@ -579,13 +871,21 @@ pub fn eval_nnue(
 ) -> i32 {
     ensure_perspective(net, b, mut st, ply, regicide.core.types.WHITE)
     ensure_perspective(net, b, mut st, ply, regicide.core.types.BLACK)
-    let w_off = (ply * 2) * L1_SIZE
-    let b_off = (ply * 2 + 1) * L1_SIZE
+    let w_idx = (ply >> 1) * 2
+    let b_idx = w_idx + 1
     let ob = output_bucket(b.occ[2])
-    if b.side == regicide.core.types.WHITE {
-        eval_nnue_simd_from_acc(net, st.acc, w_off, b_off, ob)
+    if (ply & 1) == 0 {
+        if b.side == regicide.core.types.WHITE {
+            eval_nnue_simd_from_acc(net, st.acc_even[w_idx].v, st.acc_even[b_idx].v, ob)
+        } else {
+            eval_nnue_simd_from_acc(net, st.acc_even[b_idx].v, st.acc_even[w_idx].v, ob)
+        }
     } else {
-        eval_nnue_simd_from_acc(net, st.acc, b_off, w_off, ob)
+        if b.side == regicide.core.types.WHITE {
+            eval_nnue_simd_from_acc(net, st.acc_odd[w_idx].v, st.acc_odd[b_idx].v, ob)
+        } else {
+            eval_nnue_simd_from_acc(net, st.acc_odd[b_idx].v, st.acc_odd[w_idx].v, ob)
+        }
     }
 }
 
@@ -815,6 +1115,6 @@ pub fn NnueNetwork.seeded_synthetic(seed: u64) -> NnueNetwork {
         ft_biases,
         out_weights,
         out_biases,
-        checksum: 0,
+        checksum: state | 1u64,
     }
 }

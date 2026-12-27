@@ -383,3 +383,86 @@ test "modern search upgrades find deep tactical fork and keep corrhist bounded" 
     }
     assert non_zero > 0
 }
+
+test "lazy smp 4-thread tactical accuracy determinism cancellation and hash resize" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = regicide.core.board.Tables.new()
+        let tt = regicide.core.tt.TranspositionTable.new_mb(8)
+        let stop_flag = std.sync.Atomic.new(false)
+        let st = SearchState.new()
+        let fork_b = regicide.core.board.Board.from_fen("5rk1/p4ppp/2r1q3/3N4/8/2R1P2P/PP1Q1PP1/6K1 w - - 0 1", t)?
+        let pool = SmpPool.new()
+
+        // 1. 1-thread mode via search_smp is bit-for-bit deterministic
+        let sp1 = regicide.core.board.Board.startpos(t)
+        let sp2 = regicide.core.board.Board.startpos(t)
+        tt.clear()
+        st.clear_heuristics()
+        let r1 = provide { SearchReporter.Null, SearchClock.Live } {
+            search_smp(mut sp1, t, tt, SearchLimits { max_depth: 6 }, [], stop_flag, mut st, pool, 1)
+        }
+        tt.clear()
+        st.clear_heuristics()
+        let r2 = provide { SearchReporter.Null, SearchClock.Live } {
+            search_smp(mut sp2, t, tt, SearchLimits { max_depth: 6 }, [], stop_flag, mut st, pool, 1)
+        }
+        assert r1.nodes == r2.nodes
+        assert r1.best_move == r2.best_move
+        assert r1.score == r2.score
+
+        // 2. 4-thread Lazy SMP finds forced deflection/royal fork cleanly and reports aggregate multi-thread nodes
+        tt.clear()
+        st.clear_heuristics()
+        pool.clear_heuristics()
+        let r_smp = provide { SearchReporter.Null, SearchClock.Live } {
+            search_smp(mut fork_b, t, tt, SearchLimits { max_depth: 9 }, [], stop_flag, mut st, pool, 4)
+        }
+        assert regicide.core.types.move_to_uci(r_smp.best_move) == "c3c6"
+        assert r_smp.score > 300
+        assert r_smp.nodes > 0
+
+        // 3. Thread count shrink + TT resize + timed deadline cancellation & clean worker join under 4T
+        pool.ensure_helpers(1)
+        tt.resize_mb(4)
+        let cb = regicide.core.board.Board.startpos(t)
+        stop_flag.store(false, std.sync.Ordering.Release)
+        let t0 = std.perf.now_ns()
+        let r_stop = provide { SearchReporter.Null, SearchClock.Live } {
+            search_smp(mut cb, t, tt, SearchLimits { max_depth: 64, movetime_ms: 40, move_overhead_ms: 5, has_clock: true }, [], stop_flag, mut st, pool, 4)
+        }
+        let cancel_ms = (std.perf.now_ns() - t0) / 1_000_000
+        assert r_stop.best_move != regicide.core.types.MOVE_NONE
+        assert r_stop.nodes > 0
+        assert cancel_ms < 250
+        SmpPool.close(move pool)
+    }
+}
+
+test "deep nested singular search uses disjoint ply scratch slots across 1t and 4t" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = regicide.core.board.Tables.new()
+        let tt = regicide.core.tt.TranspositionTable.new_mb(8)
+        let stop_flag = std.sync.Atomic.new(false)
+        let st = SearchState.new()
+        let b1 = regicide.core.board.Board.from_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", t)?
+        let b4 = regicide.core.board.Board.from_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", t)?
+        let pool = SmpPool.new()
+
+        // Sharp rook endgame reaching depth 18 quickly to exercise nested singular searches (`ply` & `ply+1`)
+        let r1 = provide { SearchReporter.Null, SearchClock.Live } {
+            search_smp(mut b1, t, tt, SearchLimits { max_depth: 18 }, [], stop_flag, mut st, pool, 1)
+        }
+        assert r1.best_move != regicide.core.types.MOVE_NONE
+        assert r1.depth == 18
+
+        tt.clear()
+        st.clear_heuristics()
+        pool.clear_heuristics()
+        let r4 = provide { SearchReporter.Null, SearchClock.Live } {
+            search_smp(mut b4, t, tt, SearchLimits { max_depth: 18 }, [], stop_flag, mut st, pool, 4)
+        }
+        assert r4.best_move != regicide.core.types.MOVE_NONE
+        assert r4.depth == 18
+        SmpPool.close(move pool)
+    }
+}

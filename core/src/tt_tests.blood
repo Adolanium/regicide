@@ -74,7 +74,7 @@ test "tt 2-way collision replacement generation aging and move preservation" {
 
 test "tt resize clear and hashfull permille" {
     let tt = TranspositionTable.new_mb(1)
-    assert tt.slots.len() == 65536
+    assert tt.slot_count() == 65536
     assert tt.hashfull_permille() == 0
 
     tt.store(0x100, regicide.core.types.make_move(12, 28, regicide.core.types.FLAG_DOUBLE_PAWN), 25, 25, 4, BOUND_EXACT, 0)
@@ -85,6 +85,41 @@ test "tt resize clear and hashfull permille" {
     assert tt.hashfull_permille() == 0
 
     tt.resize_mb(2)
-    assert tt.slots.len() == 131072
+    assert tt.slot_count() == 131072
     assert tt.size_mb == 2
+}
+
+test "lockless atomic tt concurrent 8-thread collision stress" {
+    provide { std.tasks.PoolTasks } {
+        // Tiny 64-bucket table forces extreme multi-thread write contention & XOR verification
+        let tt = TranspositionTable.with_buckets(64)
+        let corrupt = std.sync.Atomic.new(0u64)
+        let hits = std.sync.Atomic.new(0u64)
+
+        let _ = std.tasks.for_n_bounded(8, 8, |tid| {
+            // Each thread writes keys whose move/score/eval satisfy strict invariants tied to key
+            let base_key = (tid + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            for iter in 0..10000 {
+                let k_idx = iter & 31
+                let key = base_key ^ k_idx.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                let expected_mv = regicide.core.types.make_move((k_idx & 63).to_u8(), ((k_idx + 8) & 63).to_u8(), regicide.core.types.FLAG_QUIET)
+                let expected_sc = (k_idx.to_i32() * 17) - 250
+                let expected_ev = expected_sc + 7
+                let expected_d = ((k_idx & 15) + 1).to_u8()
+                tt.store(key, expected_mv, expected_sc, expected_ev, expected_d, BOUND_EXACT, 0)
+
+                let h = tt.probe(key, 0)
+                if h.found {
+                    let _ = hits.fetch_add(1, std.sync.Ordering.Relaxed)
+                    if h.best_move != expected_mv || h.score != expected_sc || h.static_eval != expected_ev || h.depth != expected_d {
+                        let _ = corrupt.fetch_add(1, std.sync.Ordering.Relaxed)
+                    }
+                }
+            }
+            0u64
+        })
+
+        assert corrupt.load(std.sync.Ordering.Acquire) == 0
+        assert hits.load(std.sync.Ordering.Acquire) > 10000
+    }
 }
