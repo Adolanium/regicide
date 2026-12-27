@@ -79,13 +79,17 @@ pub struct AccBlock {
     pub v: [i16; 256]
 }
 
-/// Pre-allocated per-search ping-pong accumulator stack + per-thread Finny Table (king-bucket cache).
-/// Even plies live in `acc_even` and odd plies in `acc_odd`, making `ply -> ply+1` updates strictly disjoint (`noalias`).
+/// Pre-allocated per-search 4-bank ping-pong accumulator stack + per-thread Finny Table (king-bucket cache).
+/// Splitting White/Black and Even/Odd plies into 4 disjoint `Vec<AccBlock>` banks lets Blood pass both source and
+/// destination blocks (and both White/Black accumulators during forward eval) strictly by 8-byte `mut` pointer —
+/// eliminating 100% of 512-byte `_memcpy` stack copies, COW traps, and bounds checks.
 pub struct NnueStack {
-    pub acc_even: Vec<AccBlock> // [64 * 2] = 128 blocks (64 KiB, plies 0,2,4..126)
-    pub acc_odd: Vec<AccBlock>  // [64 * 2] = 128 blocks (64 KiB, plies 1,3,5..127)
-    pub computed: [bool; 256]   // [ply * 2 + persp]
-    pub king_meta: [u8; 256]    // [ply * 2 + persp] = bucket * 2 + hm
+    pub w_even: Vec<AccBlock>    // [64] blocks (32 KiB, white plies 0,2,4..126)
+    pub b_even: Vec<AccBlock>    // [64] blocks (32 KiB, black plies 0,2,4..126)
+    pub w_odd: Vec<AccBlock>     // [64] blocks (32 KiB, white plies 1,3,5..127)
+    pub b_odd: Vec<AccBlock>     // [64] blocks (32 KiB, black plies 1,3,5..127)
+    pub computed: [bool; 256]    // [ply * 2 + persp]
+    pub king_meta: [u8; 256]     // [ply * 2 + persp] = bucket * 2 + hm
     pub deltas: [NnueDelta; 128]
     // Finny Table: 2 perspectives x 16 (bucket, hm) entries = 32 cached accumulators + piece bitboards (19 KiB)
     pub finny_acc: Vec<AccBlock> // [32] blocks (16 KiB)
@@ -105,12 +109,16 @@ pub fn empty_delta(w_ksq: u8, b_ksq: u8) -> NnueDelta {
 }
 
 pub fn NnueStack.new() -> NnueStack {
-    let half_blocks = regicide.core.types.MAX_PLY // 64 plies * 2 perspectives = 128
-    let acc_even: Vec<AccBlock> = Vec.with_capacity(half_blocks)
-    let acc_odd: Vec<AccBlock> = Vec.with_capacity(half_blocks)
-    for _ in 0..half_blocks {
-        acc_even.push(AccBlock { v: [0; 256] })
-        acc_odd.push(AccBlock { v: [0; 256] })
+    let half_plies = regicide.core.types.MAX_PLY / 2 // 64
+    let w_even: Vec<AccBlock> = Vec.with_capacity(half_plies)
+    let b_even: Vec<AccBlock> = Vec.with_capacity(half_plies)
+    let w_odd: Vec<AccBlock> = Vec.with_capacity(half_plies)
+    let b_odd: Vec<AccBlock> = Vec.with_capacity(half_plies)
+    for _ in 0..half_plies {
+        w_even.push(AccBlock { v: [0; 256] })
+        b_even.push(AccBlock { v: [0; 256] })
+        w_odd.push(AccBlock { v: [0; 256] })
+        b_odd.push(AccBlock { v: [0; 256] })
     }
     let finny_acc: Vec<AccBlock> = Vec.with_capacity(32)
     for _ in 0..32 {
@@ -121,8 +129,10 @@ pub fn NnueStack.new() -> NnueStack {
         finny_pieces.push(0)
     }
     NnueStack {
-        acc_even,
-        acc_odd,
+        w_even,
+        b_even,
+        w_odd,
+        b_odd,
         computed: [false; 256],
         king_meta: [0; 256],
         deltas: [empty_delta(4, 60); 128],
@@ -484,8 +494,9 @@ pub fn refresh_perspective_simd(
     }
 
     let p_u64 = persp.to_u64()
-    let blk_idx = (ply >> 1) * 2 + p_u64
+    let half_ply = ply >> 1
     let is_odd = (ply & 1) != 0
+    let is_white = persp == regicide.core.types.WHITE
     let ksq = b.king_sq[p_u64]
     let meta = king_persp_meta(persp, ksq)
     let entry = p_u64 * 16 + meta.to_u64()
@@ -527,10 +538,18 @@ pub fn refresh_perspective_simd(
             }
         }
         if !too_many && (n_sub + n_add) <= 16 {
-            if is_odd {
-                refresh_finny_diff_blk(mut st.acc_odd[blk_idx].v, mut st.finny_acc[entry].v, net.ft_weights, sub_bases, n_sub, add_bases, n_add)
+            if is_white {
+                if is_odd {
+                    refresh_finny_diff_blk(mut st.w_odd[half_ply].v, mut st.finny_acc[entry].v, net.ft_weights, sub_bases, n_sub, add_bases, n_add)
+                } else {
+                    refresh_finny_diff_blk(mut st.w_even[half_ply].v, mut st.finny_acc[entry].v, net.ft_weights, sub_bases, n_sub, add_bases, n_add)
+                }
             } else {
-                refresh_finny_diff_blk(mut st.acc_even[blk_idx].v, mut st.finny_acc[entry].v, net.ft_weights, sub_bases, n_sub, add_bases, n_add)
+                if is_odd {
+                    refresh_finny_diff_blk(mut st.b_odd[half_ply].v, mut st.finny_acc[entry].v, net.ft_weights, sub_bases, n_sub, add_bases, n_add)
+                } else {
+                    refresh_finny_diff_blk(mut st.b_even[half_ply].v, mut st.finny_acc[entry].v, net.ft_weights, sub_bases, n_sub, add_bases, n_add)
+                }
             }
             for piece in 0..12 {
                 st.finny_pieces[p_off + piece] = b.pieces[piece]
@@ -556,10 +575,18 @@ pub fn refresh_perspective_simd(
         }
     }
 
-    if is_odd {
-        refresh_full_blk(mut st.acc_odd[blk_idx].v, mut st.finny_acc[entry].v, net.ft_biases[0..L1_SIZE], net.ft_weights, f_bases, n_feat)
+    if is_white {
+        if is_odd {
+            refresh_full_blk(mut st.w_odd[half_ply].v, mut st.finny_acc[entry].v, net.ft_biases[0..L1_SIZE], net.ft_weights, f_bases, n_feat)
+        } else {
+            refresh_full_blk(mut st.w_even[half_ply].v, mut st.finny_acc[entry].v, net.ft_biases[0..L1_SIZE], net.ft_weights, f_bases, n_feat)
+        }
     } else {
-        refresh_full_blk(mut st.acc_even[blk_idx].v, mut st.finny_acc[entry].v, net.ft_biases[0..L1_SIZE], net.ft_weights, f_bases, n_feat)
+        if is_odd {
+            refresh_full_blk(mut st.b_odd[half_ply].v, mut st.finny_acc[entry].v, net.ft_biases[0..L1_SIZE], net.ft_weights, f_bases, n_feat)
+        } else {
+            refresh_full_blk(mut st.b_even[half_ply].v, mut st.finny_acc[entry].v, net.ft_biases[0..L1_SIZE], net.ft_weights, f_bases, n_feat)
+        }
     }
     st.finny_valid[entry] = true
     st.king_meta[ply * 2 + p_u64] = meta
@@ -572,10 +599,11 @@ pub fn NnueStack.refresh_root(mut st: NnueStack, net: NnueNetwork, b: regicide.c
     refresh_perspective_simd(net, b, mut st, 0, regicide.core.types.BLACK)
 }
 
-/// Zero-bounds-trap, zero-COW 64-neuron register-tiled SIMD 1-sub 1-add delta update (quiet moves).
+/// Zero-bounds-trap, zero-COW, zero-memcpy 64-neuron register-tiled SIMD 1-sub 1-add delta update (quiet moves).
+/// Both `mut src` and `mut dst` live in disjoint even/odd banks, so Blood passes two 8-byte pointers (0 bytes copied!).
 @inline(never)
 @overflow(wrap)
-priv fn apply_1sub_1add_blk(src: [i16; 256], mut dst: [i16; 256], ws0: [i16], wa0: [i16]) {
+priv fn apply_1sub_1add_blk(mut src: [i16; 256], mut dst: [i16; 256], ws0: [i16], wa0: [i16]) {
     if ws0.len() < L1_SIZE || wa0.len() < L1_SIZE {
         return
     }
@@ -611,10 +639,10 @@ priv fn apply_1sub_1add_blk(src: [i16; 256], mut dst: [i16; 256], ws0: [i16], wa
     }
 }
 
-/// Zero-bounds-trap, zero-COW 64-neuron register-tiled SIMD 2-sub 1-add delta update (captures & en passant).
+/// Zero-bounds-trap, zero-COW, zero-memcpy 64-neuron register-tiled SIMD 2-sub 1-add delta update (captures & en passant).
 @inline(never)
 @overflow(wrap)
-priv fn apply_2sub_1add_blk(src: [i16; 256], mut dst: [i16; 256], ws0: [i16], ws1: [i16], wa0: [i16]) {
+priv fn apply_2sub_1add_blk(mut src: [i16; 256], mut dst: [i16; 256], ws0: [i16], ws1: [i16], wa0: [i16]) {
     if ws0.len() < L1_SIZE || ws1.len() < L1_SIZE || wa0.len() < L1_SIZE {
         return
     }
@@ -659,9 +687,10 @@ priv fn apply_2sub_1add_blk(src: [i16; 256], mut dst: [i16; 256], ws0: [i16], ws
     }
 }
 
-/// Zero-bounds-trap SIMD 2-sub 2-add delta update (castling without bucket flip).
+/// Zero-bounds-trap, zero-memcpy SIMD 2-sub 2-add delta update (castling without bucket flip).
+@inline(never)
 @overflow(wrap)
-priv fn apply_2sub_2add_blk(src: [i16; 256], mut dst: [i16; 256], ws0: [i16], ws1: [i16], wa0: [i16], wa1: [i16]) {
+priv fn apply_2sub_2add_blk(mut src: [i16; 256], mut dst: [i16; 256], ws0: [i16], ws1: [i16], wa0: [i16], wa1: [i16]) {
     if ws0.len() < L1_SIZE || ws1.len() < L1_SIZE || wa0.len() < L1_SIZE || wa1.len() < L1_SIZE {
         return
     }
@@ -675,9 +704,10 @@ priv fn apply_2sub_2add_blk(src: [i16; 256], mut dst: [i16; 256], ws0: [i16], ws
     }
 }
 
-/// Zero-bounds-trap SIMD accumulator copy (null moves).
+/// Zero-bounds-trap, zero-memcpy SIMD accumulator copy (null moves).
+@inline(never)
 @overflow(wrap)
-priv fn copy_acc_blk(src: [i16; 256], mut dst: [i16; 256]) {
+priv fn copy_acc_blk(mut src: [i16; 256], mut dst: [i16; 256]) {
     let tile: u64 = 0
     while tile < L1_SIZE {
         let r0 = std.simd.i16x8.load_slice(src, tile)
@@ -701,7 +731,38 @@ priv fn copy_acc_blk(src: [i16; 256], mut dst: [i16; 256]) {
     }
 }
 
-/// Fused zero-COW, zero-bounds-trap SIMD incremental step from `src_ply` -> `src_ply + 1` (opposite parity!).
+/// Helper applying a single move delta between two disjoint even/odd perspective banks (zero memcpy!).
+@inline(always)
+@overflow(wrap)
+priv fn apply_delta_banks(
+    net: NnueNetwork,
+    mut src_blk: [i16; 256],
+    mut dst_blk: [i16; 256],
+    d: NnueDelta,
+    persp: u8
+) {
+    let ksq = if persp == regicide.core.types.WHITE { d.w_ksq } else { d.b_ksq }
+    if d.n_sub == 1 && d.n_add == 1 {
+        let s0 = feature_index(persp, ksq, d.sub_p0, d.sub_sq0) * L1_SIZE
+        let a0 = feature_index(persp, ksq, d.add_p0, d.add_sq0) * L1_SIZE
+        apply_1sub_1add_blk(mut src_blk, mut dst_blk, net.ft_weights[s0..(s0 + L1_SIZE)], net.ft_weights[a0..(a0 + L1_SIZE)])
+    } else if d.n_sub == 2 && d.n_add == 1 {
+        let s0 = feature_index(persp, ksq, d.sub_p0, d.sub_sq0) * L1_SIZE
+        let s1 = feature_index(persp, ksq, d.sub_p1, d.sub_sq1) * L1_SIZE
+        let a0 = feature_index(persp, ksq, d.add_p0, d.add_sq0) * L1_SIZE
+        apply_2sub_1add_blk(mut src_blk, mut dst_blk, net.ft_weights[s0..(s0 + L1_SIZE)], net.ft_weights[s1..(s1 + L1_SIZE)], net.ft_weights[a0..(a0 + L1_SIZE)])
+    } else if d.n_sub == 2 && d.n_add == 2 {
+        let s0 = feature_index(persp, ksq, d.sub_p0, d.sub_sq0) * L1_SIZE
+        let s1 = feature_index(persp, ksq, d.sub_p1, d.sub_sq1) * L1_SIZE
+        let a0 = feature_index(persp, ksq, d.add_p0, d.add_sq0) * L1_SIZE
+        let a1 = feature_index(persp, ksq, d.add_p1, d.add_sq1) * L1_SIZE
+        apply_2sub_2add_blk(mut src_blk, mut dst_blk, net.ft_weights[s0..(s0 + L1_SIZE)], net.ft_weights[s1..(s1 + L1_SIZE)], net.ft_weights[a0..(a0 + L1_SIZE)], net.ft_weights[a1..(a1 + L1_SIZE)])
+    } else {
+        copy_acc_blk(mut src_blk, mut dst_blk)
+    }
+}
+
+/// Fused zero-COW, zero-bounds-trap, zero-memcpy SIMD incremental step from `src_ply` -> `src_ply + 1` (opposite parity!).
 @overflow(wrap)
 priv fn apply_delta_simd(
     net: NnueNetwork,
@@ -711,53 +772,22 @@ priv fn apply_delta_simd(
     persp: u8
 ) {
     let p_u64 = persp.to_u64()
-    let s_idx = (src_ply >> 1) * 2 + p_u64
-    let d_idx = (dst_ply >> 1) * 2 + p_u64
+    let s_half = src_ply >> 1
+    let d_half = dst_ply >> 1
     let src_is_even = (src_ply & 1) == 0
     let d = st.deltas[dst_ply]
-    let ksq = if persp == regicide.core.types.WHITE { d.w_ksq } else { d.b_ksq }
 
-    if d.n_sub == 1 && d.n_add == 1 {
-        let s0 = feature_index(persp, ksq, d.sub_p0, d.sub_sq0) * L1_SIZE
-        let a0 = feature_index(persp, ksq, d.add_p0, d.add_sq0) * L1_SIZE
-        let ws0 = net.ft_weights[s0..(s0 + L1_SIZE)]
-        let wa0 = net.ft_weights[a0..(a0 + L1_SIZE)]
+    if persp == regicide.core.types.WHITE {
         if src_is_even {
-            apply_1sub_1add_blk(st.acc_even[s_idx].v, mut st.acc_odd[d_idx].v, ws0, wa0)
+            apply_delta_banks(net, mut st.w_even[s_half].v, mut st.w_odd[d_half].v, d, persp)
         } else {
-            apply_1sub_1add_blk(st.acc_odd[s_idx].v, mut st.acc_even[d_idx].v, ws0, wa0)
-        }
-    } else if d.n_sub == 2 && d.n_add == 1 {
-        let s0 = feature_index(persp, ksq, d.sub_p0, d.sub_sq0) * L1_SIZE
-        let s1 = feature_index(persp, ksq, d.sub_p1, d.sub_sq1) * L1_SIZE
-        let a0 = feature_index(persp, ksq, d.add_p0, d.add_sq0) * L1_SIZE
-        let ws0 = net.ft_weights[s0..(s0 + L1_SIZE)]
-        let ws1 = net.ft_weights[s1..(s1 + L1_SIZE)]
-        let wa0 = net.ft_weights[a0..(a0 + L1_SIZE)]
-        if src_is_even {
-            apply_2sub_1add_blk(st.acc_even[s_idx].v, mut st.acc_odd[d_idx].v, ws0, ws1, wa0)
-        } else {
-            apply_2sub_1add_blk(st.acc_odd[s_idx].v, mut st.acc_even[d_idx].v, ws0, ws1, wa0)
-        }
-    } else if d.n_sub == 2 && d.n_add == 2 {
-        let s0 = feature_index(persp, ksq, d.sub_p0, d.sub_sq0) * L1_SIZE
-        let s1 = feature_index(persp, ksq, d.sub_p1, d.sub_sq1) * L1_SIZE
-        let a0 = feature_index(persp, ksq, d.add_p0, d.add_sq0) * L1_SIZE
-        let a1 = feature_index(persp, ksq, d.add_p1, d.add_sq1) * L1_SIZE
-        let ws0 = net.ft_weights[s0..(s0 + L1_SIZE)]
-        let ws1 = net.ft_weights[s1..(s1 + L1_SIZE)]
-        let wa0 = net.ft_weights[a0..(a0 + L1_SIZE)]
-        let wa1 = net.ft_weights[a1..(a1 + L1_SIZE)]
-        if src_is_even {
-            apply_2sub_2add_blk(st.acc_even[s_idx].v, mut st.acc_odd[d_idx].v, ws0, ws1, wa0, wa1)
-        } else {
-            apply_2sub_2add_blk(st.acc_odd[s_idx].v, mut st.acc_even[d_idx].v, ws0, ws1, wa0, wa1)
+            apply_delta_banks(net, mut st.w_odd[s_half].v, mut st.w_even[d_half].v, d, persp)
         }
     } else {
         if src_is_even {
-            copy_acc_blk(st.acc_even[s_idx].v, mut st.acc_odd[d_idx].v)
+            apply_delta_banks(net, mut st.b_even[s_half].v, mut st.b_odd[d_half].v, d, persp)
         } else {
-            copy_acc_blk(st.acc_odd[s_idx].v, mut st.acc_even[d_idx].v)
+            apply_delta_banks(net, mut st.b_odd[s_half].v, mut st.b_even[d_half].v, d, persp)
         }
     }
     st.computed[dst_ply * 2 + p_u64] = true
@@ -803,14 +833,14 @@ priv fn ensure_perspective(
     }
 }
 
-/// Evaluate exact quantized SCReLU output from materialized 256-neuron accumulator blocks using Apple M4 NEON.
-/// Bit-for-bit identical to `eval_nnue_scalar_full`.
+/// Evaluate exact quantized SCReLU output from materialized 256-neuron accumulator arrays using Apple M4 NEON.
+/// Both `mut au` and `mut at` come from disjoint White/Black banks, passing two 8-byte pointers (0 bytes copied!).
 @inline(never)
 @overflow(wrap)
 pub fn eval_nnue_simd_from_acc(
     net: NnueNetwork,
-    au: [i16; 256],
-    at: [i16; 256],
+    mut au: [i16; 256],
+    mut at: [i16; 256],
     ob: u64
 ) -> i32 {
     let zero = std.simd.i16x8.splat(0)
@@ -861,7 +891,7 @@ pub fn eval_nnue_simd_from_acc(
     out_i64.to_i32()
 }
 
-/// Evaluate position at `ply` using lazy incremental accumulators + Apple M4 NEON SIMD.
+/// Evaluate position at `ply` using lazy incremental accumulators + Apple M4 NEON SIMD (zero memcpy!).
 @inline(always)
 pub fn eval_nnue(
     net: NnueNetwork,
@@ -871,20 +901,19 @@ pub fn eval_nnue(
 ) -> i32 {
     ensure_perspective(net, b, mut st, ply, regicide.core.types.WHITE)
     ensure_perspective(net, b, mut st, ply, regicide.core.types.BLACK)
-    let w_idx = (ply >> 1) * 2
-    let b_idx = w_idx + 1
+    let half_ply = ply >> 1
     let ob = output_bucket(b.occ[2])
     if (ply & 1) == 0 {
         if b.side == regicide.core.types.WHITE {
-            eval_nnue_simd_from_acc(net, st.acc_even[w_idx].v, st.acc_even[b_idx].v, ob)
+            eval_nnue_simd_from_acc(net, mut st.w_even[half_ply].v, mut st.b_even[half_ply].v, ob)
         } else {
-            eval_nnue_simd_from_acc(net, st.acc_even[b_idx].v, st.acc_even[w_idx].v, ob)
+            eval_nnue_simd_from_acc(net, mut st.b_even[half_ply].v, mut st.w_even[half_ply].v, ob)
         }
     } else {
         if b.side == regicide.core.types.WHITE {
-            eval_nnue_simd_from_acc(net, st.acc_odd[w_idx].v, st.acc_odd[b_idx].v, ob)
+            eval_nnue_simd_from_acc(net, mut st.w_odd[half_ply].v, mut st.b_odd[half_ply].v, ob)
         } else {
-            eval_nnue_simd_from_acc(net, st.acc_odd[b_idx].v, st.acc_odd[w_idx].v, ob)
+            eval_nnue_simd_from_acc(net, mut st.b_odd[half_ply].v, mut st.w_odd[half_ply].v, ob)
         }
     }
 }

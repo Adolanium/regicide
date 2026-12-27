@@ -898,6 +898,198 @@ pub fn gen_tactical(b: regicide.core.board.Board, t: regicide.core.board.Tables,
     }
 }
 
+/// Fast legal quiet move generator (non-captures, non-promotions, including castling & double pawn pushes) when NOT in check.
+/// Strictly disjoint complement of `gen_tactical`: `gen_tactical ∪ gen_quiets == gen_legal` whenever `!b.in_check(t)`.
+/// Precondition: `!b.in_check(t)`.
+@overflow(wrap)
+pub fn gen_quiets(b: regicide.core.board.Board, t: regicide.core.board.Tables, mut list: regicide.core.types.MoveList) {
+    list.clear()
+    let us = b.side
+    let them = regicide.core.types.flip_color(us)
+    let us_idx = us.to_u64()
+    let them_idx = them.to_u64()
+    let us_base = us_idx * 6
+    let them_base = them_idx * 6
+
+    let us_occ = b.occ[us_idx]
+    let them_occ = b.occ[them_idx]
+    let all_occ = b.occ[2]
+    let empty_occ = ~all_occ
+    let ksq = b.king_sq[us_idx]
+    let kbit = regicide.core.types.sq_bb(ksq)
+
+    let enemy_bq = b.pieces[them_base + 2] | b.pieces[them_base + 4]
+    let enemy_rq = b.pieces[them_base + 3] | b.pieces[them_base + 4]
+
+    // 1. Castling first (precondition: not in check; best default tie-break order!)
+    if us == regicide.core.types.WHITE {
+        if (b.castling & regicide.core.types.CASTLE_WK) != 0 {
+            if (all_occ & 0x0000_0000_0000_0060) == 0 {
+                if !b.is_sq_attacked(t, 5, them) && !b.is_sq_attacked(t, 6, them) {
+                    list.push(regicide.core.types.make_move(4, 6, regicide.core.types.FLAG_KING_CASTLE))
+                }
+            }
+        }
+        if (b.castling & regicide.core.types.CASTLE_WQ) != 0 {
+            if (all_occ & 0x0000_0000_0000_000E) == 0 {
+                if !b.is_sq_attacked(t, 3, them) && !b.is_sq_attacked(t, 2, them) {
+                    list.push(regicide.core.types.make_move(4, 2, regicide.core.types.FLAG_QUEEN_CASTLE))
+                }
+            }
+        }
+    } else {
+        if (b.castling & regicide.core.types.CASTLE_BK) != 0 {
+            if (all_occ & 0x6000_0000_0000_0000) == 0 {
+                if !b.is_sq_attacked(t, 61, them) && !b.is_sq_attacked(t, 62, them) {
+                    list.push(regicide.core.types.make_move(60, 62, regicide.core.types.FLAG_KING_CASTLE))
+                }
+            }
+        }
+        if (b.castling & regicide.core.types.CASTLE_BQ) != 0 {
+            if (all_occ & 0x0E00_0000_0000_0000) == 0 {
+                if !b.is_sq_attacked(t, 59, them) && !b.is_sq_attacked(t, 58, them) {
+                    list.push(regicide.core.types.make_move(60, 58, regicide.core.types.FLAG_QUEEN_CASTLE))
+                }
+            }
+        }
+    }
+
+    // 2. Pinned pieces
+    let pinned: u64 = 0
+    let pinners = (t.attacks.rook(ksq, them_occ) & enemy_rq)
+        | (t.attacks.bishop(ksq, them_occ) & enemy_bq)
+    let pcur = pinners
+    while pcur != 0 {
+        let psq = pcur.trailing_zeros().to_u8()
+        let between = t.attacks.between_bb(ksq, psq)
+        let own_blockers = between & us_occ
+        if own_blockers.popcount() == 1 {
+            pinned |= own_blockers
+        }
+        pcur = pcur.clear_lowest()
+    }
+
+    // 3. Quiet knight & bishop moves first for strong tie-break move ordering
+    let ncur = b.pieces[us_base + 1] & (~pinned)
+    while ncur != 0 {
+        let from = ncur.trailing_zeros().to_u8()
+        let tcur = t.attacks.knight[from.to_u64()] & empty_occ
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET))
+            tcur = tcur.clear_lowest()
+        }
+        ncur = ncur.clear_lowest()
+    }
+
+    let bcur = b.pieces[us_base + 2]
+    while bcur != 0 {
+        let from = bcur.trailing_zeros().to_u8()
+        let targets = t.attacks.bishop(from, all_occ) & empty_occ
+        if (pinned & regicide.core.types.sq_bb(from)) != 0 {
+            targets &= t.attacks.line_bb(ksq, from)
+        }
+        let tcur = targets
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET))
+            tcur = tcur.clear_lowest()
+        }
+        bcur = bcur.clear_lowest()
+    }
+
+    // 4. Non-promoting quiet pawn pushes (single + double)
+    let pawns = b.pieces[us_base]
+    while pawns != 0 {
+        let from = pawns.trailing_zeros().to_u8()
+        if us == regicide.core.types.WHITE {
+            if from < 48 {
+                let fbit = regicide.core.types.sq_bb(from)
+                let pin_mask: u64 = if (pinned & fbit) != 0 { t.attacks.line_bb(ksq, from) } else { 0xFFFF_FFFF_FFFF_FFFF }
+                let to = from + 8
+                let to_bit = regicide.core.types.sq_bb(to)
+                if (empty_occ & to_bit) != 0 {
+                    if (pin_mask & to_bit) != 0 {
+                        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET))
+                    }
+                    if from < 16 {
+                        let to2 = from + 16
+                        let to2_bit = regicide.core.types.sq_bb(to2)
+                        if (empty_occ & to2_bit) != 0 && (pin_mask & to2_bit) != 0 {
+                            list.push(regicide.core.types.make_move(from, to2, regicide.core.types.FLAG_DOUBLE_PAWN))
+                        }
+                    }
+                }
+            }
+        } else {
+            if from >= 16 {
+                let fbit = regicide.core.types.sq_bb(from)
+                let pin_mask: u64 = if (pinned & fbit) != 0 { t.attacks.line_bb(ksq, from) } else { 0xFFFF_FFFF_FFFF_FFFF }
+                let to = from - 8
+                let to_bit = regicide.core.types.sq_bb(to)
+                if (empty_occ & to_bit) != 0 {
+                    if (pin_mask & to_bit) != 0 {
+                        list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET))
+                    }
+                    if from >= 48 {
+                        let to2 = from - 16
+                        let to2_bit = regicide.core.types.sq_bb(to2)
+                        if (empty_occ & to2_bit) != 0 && (pin_mask & to2_bit) != 0 {
+                            list.push(regicide.core.types.make_move(from, to2, regicide.core.types.FLAG_DOUBLE_PAWN))
+                        }
+                    }
+                }
+            }
+        }
+        pawns = pawns.clear_lowest()
+    }
+
+    // 5. Quiet rook moves
+    let rcur = b.pieces[us_base + 3]
+    while rcur != 0 {
+        let from = rcur.trailing_zeros().to_u8()
+        let targets = t.attacks.rook(from, all_occ) & empty_occ
+        if (pinned & regicide.core.types.sq_bb(from)) != 0 {
+            targets &= t.attacks.line_bb(ksq, from)
+        }
+        let tcur = targets
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET))
+            tcur = tcur.clear_lowest()
+        }
+        rcur = rcur.clear_lowest()
+    }
+
+    // 6. Quiet queen moves
+    let qcur = b.pieces[us_base + 4]
+    while qcur != 0 {
+        let from = qcur.trailing_zeros().to_u8()
+        let targets = (t.attacks.bishop(from, all_occ) | t.attacks.rook(from, all_occ)) & empty_occ
+        if (pinned & regicide.core.types.sq_bb(from)) != 0 {
+            targets &= t.attacks.line_bb(ksq, from)
+        }
+        let tcur = targets
+        while tcur != 0 {
+            let to = tcur.trailing_zeros().to_u8()
+            list.push(regicide.core.types.make_move(from, to, regicide.core.types.FLAG_QUIET))
+            tcur = tcur.clear_lowest()
+        }
+        qcur = qcur.clear_lowest()
+    }
+
+    // 7. Quiet king moves LAST so tied 0-history quiets never try aimless king walks before piece development
+    let occ_no_king = all_occ ^ kbit
+    let kcur = t.attacks.king[ksq.to_u64()] & empty_occ
+    while kcur != 0 {
+        let to = kcur.trailing_zeros().to_u8()
+        if !regicide.core.board.is_sq_attacked_occ(b, t, to, them, occ_no_king) {
+            list.push(regicide.core.types.make_move(ksq, to, regicide.core.types.FLAG_QUIET))
+        }
+        kcur = kcur.clear_lowest()
+    }
+}
+
 /// Resolve a UCI coordinate move string (e.g. "e2e4", "e7e8q") against legal moves.
 pub fn parse_uci_move(b: regicide.core.board.Board, t: regicide.core.board.Tables, uci: str) -> Option<u32> {
     let list = regicide.core.types.MoveList.new()

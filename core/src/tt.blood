@@ -14,10 +14,11 @@ pub struct TtHit {
     pub static_eval: i32
     pub depth: u8
     pub bound: u8
+    pub tt_pv: bool
 }
 
-/// Bounded 2-way associative Lockless Atomic Transposition Table with generation aging and 64-bit XOR verification.
-/// Interleaved `[key_xor_0, data_0, key_xor_1, data_1, ...]` layout keeps each 2-way bucket inside 32 contiguous bytes.
+/// Bounded 4-way associative Lockless Atomic Transposition Table with generation aging, `tt_pv`, and 64-bit XOR verification.
+/// Interleaved `[key_xor_0, data_0, ..., key_xor_3, data_3]` layout keeps each 4-way bucket inside 64 contiguous bytes (1/2 Apple M4 cache line).
 pub struct TranspositionTable {
     pub words: Vec<std.sync.Atomic<u64>>
     pub bucket_mask: u64
@@ -51,14 +52,15 @@ pub fn score_from_tt(score: i32, ply: u64) -> i32 {
 
 @inline(always)
 @overflow(wrap)
-priv fn pack_data(mv: u32, score: i32, depth: u8, bound: u8, gen: u8, static_eval: i32) -> u64 {
+priv fn pack_data(mv: u32, score: i32, depth: u8, bound: u8, gen: u8, tt_pv: bool, static_eval: i32) -> u64 {
     let m16 = (mv & 0xFFFF).to_u64()
     let s16 = score.to_i16().to_u16().to_u64()
     let d8 = depth.to_u64()
     let b2 = (bound & 3).to_u64()
-    let g6 = (gen & 63).to_u64()
+    let g5 = (gen & 31).to_u64()
+    let pv1: u64 = if tt_pv { 1u64 } else { 0u64 }
     let e16 = static_eval.to_i16().to_u16().to_u64()
-    m16 | (s16 << 16) | (d8 << 32) | (b2 << 40) | (g6 << 42) | (e16 << 48)
+    m16 | (s16 << 16) | (d8 << 32) | (b2 << 40) | (g5 << 42) | (pv1 << 47) | (e16 << 48)
 }
 
 @inline(always)
@@ -83,7 +85,12 @@ priv fn unpack_bound(data: u64) -> u8 {
 
 @inline(always)
 priv fn unpack_gen(data: u64) -> u8 {
-    ((data >> 42) & 63).to_u8()
+    ((data >> 42) & 31).to_u8()
+}
+
+@inline(always)
+priv fn unpack_pv(data: u64) -> bool {
+    ((data >> 47) & 1) != 0
 }
 
 @inline(always)
@@ -93,8 +100,8 @@ priv fn unpack_eval(data: u64) -> i32 {
 
 priv fn compute_bucket_count(mb: u64) -> u64 {
     let clamped = if mb < 1 { 1 } else if mb > 2048 { 2048 } else { mb }
-    // Each bucket holds 2 slots * 16 bytes = 32 bytes
-    let max_buckets = (clamped * 1024 * 1024) / 32
+    // Each bucket holds 4 slots * 16 bytes = 64 bytes
+    let max_buckets = (clamped * 1024 * 1024) / 64
     let buckets: u64 = 1
     while (buckets << 1) <= max_buckets {
         buckets = buckets << 1
@@ -104,7 +111,7 @@ priv fn compute_bucket_count(mb: u64) -> u64 {
 
 pub fn TranspositionTable.new_mb(mb: u64) -> TranspositionTable {
     let buckets = compute_bucket_count(mb)
-    let num_words = buckets * 4
+    let num_words = buckets * 8
     let words: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(num_words)
     for _ in 0..num_words {
         words.push(std.sync.Atomic.new(0u64))
@@ -117,14 +124,14 @@ pub fn TranspositionTable.new_mb(mb: u64) -> TranspositionTable {
     }
 }
 
-/// Construct a tiny table with exact power-of-two bucket count (for collision & replacement unit tests).
+/// Construct a tiny table with exact power-of-two 4-way bucket count (for collision & replacement unit tests).
 pub fn TranspositionTable.with_buckets(buckets: u64) -> TranspositionTable {
     let b = if buckets < 1 { 1 } else { buckets }
     let p: u64 = 1
     while (p << 1) <= b {
         p = p << 1
     }
-    let num_words = p * 4
+    let num_words = p * 8
     let words: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(num_words)
     for _ in 0..num_words {
         words.push(std.sync.Atomic.new(0u64))
@@ -161,7 +168,7 @@ pub fn TranspositionTable.clear(tt: TranspositionTable) {
 pub fn TranspositionTable.resize_mb(mut tt: TranspositionTable, mb: u64) {
     let clamped = if mb < 1 { 1 } else if mb > 2048 { 2048 } else { mb }
     let buckets = compute_bucket_count(clamped)
-    let num_words = buckets * 4
+    let num_words = buckets * 8
     tt.words.clear()
     tt.words.reserve(num_words)
     for _ in 0..num_words {
@@ -175,22 +182,22 @@ pub fn TranspositionTable.resize_mb(mut tt: TranspositionTable, mb: u64) {
 @inline(always)
 pub fn TranspositionTable.new_generation(tt: TranspositionTable) {
     let cur = tt.generation.load(std.sync.Ordering.Relaxed)
-    let next = (cur + 1) & 63
+    let next = (cur + 1) & 31
     let final_gen = if next == 0 { 1u64 } else { next }
     tt.generation.store(final_gen, std.sync.Ordering.Relaxed)
 }
 
 @inline(always)
 priv fn age_distance(cur_gen: u8, entry_gen: u8) -> i32 {
-    ((cur_gen.to_u32() + 64 - entry_gen.to_u32()) & 63).to_i32()
+    ((cur_gen.to_u32() + 32 - entry_gen.to_u32()) & 31).to_i32()
 }
 
-/// Lockless probe of the 2-way bucket for `hash`, adjusting mate scores for `ply`.
+/// Lockless probe of the 4-way bucket for `hash`, adjusting mate scores for `ply`.
 /// Rejects torn concurrent 16-byte writes via Hyatt-Mann 64-bit XOR verification.
 @inline(always)
 pub fn TranspositionTable.probe(tt: TranspositionTable, hash: u64, ply: u64) -> TtHit {
-    let base = (hash & tt.bucket_mask) << 2
-    for off in 0..2 {
+    let base = (hash & tt.bucket_mask) << 3
+    for off in 0..4 {
         let w = base + (off << 1)
         let kx = load_word(tt.words, w)
         let data = load_word(tt.words, w + 1)
@@ -203,6 +210,7 @@ pub fn TranspositionTable.probe(tt: TranspositionTable, hash: u64, ply: u64) -> 
                 static_eval: unpack_eval(data),
                 depth: unpack_depth(data),
                 bound,
+                tt_pv: unpack_pv(data),
             }
         }
     }
@@ -213,10 +221,11 @@ pub fn TranspositionTable.probe(tt: TranspositionTable, hash: u64, ply: u64) -> 
         static_eval: regicide.core.types.SCORE_NONE,
         depth: 0,
         bound: BOUND_NONE,
+        tt_pv: false,
     }
 }
 
-/// Lockless atomic store into the 2-way bucket using depth+age replacement and preserving prior best_move.
+/// Lockless atomic store into the 4-way bucket using depth+age+pv replacement and preserving prior best_move.
 @inline(always)
 pub fn TranspositionTable.store(
     tt: TranspositionTable,
@@ -226,9 +235,10 @@ pub fn TranspositionTable.store(
     static_eval: i32,
     depth: u8,
     bound: u8,
-    ply: u64
+    ply: u64,
+    tt_pv: bool
 ) {
-    let base = (hash & tt.bucket_mask) << 2
+    let base = (hash & tt.bucket_mask) << 3
     let gen = tt.generation.load(std.sync.Ordering.Relaxed).to_u8()
     let adj_score = score_to_tt(score, ply)
     let clamped_score = if adj_score > 32000 { 32000 } else if adj_score < -32000 { -32000 } else { adj_score }
@@ -236,41 +246,46 @@ pub fn TranspositionTable.store(
 
     let replace_w = base
     let worst_priority: i32 = 1000000
+    let has_empty = false
+    let empty_w = base
 
-    for off in 0..2 {
+    for off in 0..4 {
         let w = base + (off << 1)
         let old_kx = load_word(tt.words, w)
         let old_data = load_word(tt.words, w + 1)
         let old_bound = unpack_bound(old_data)
         if old_bound == BOUND_NONE {
-            let new_data = pack_data(mv, clamped_score, depth, bound, gen, clamped_eval)
-            store_word(tt.words, w, hash ^ new_data)
-            store_word(tt.words, w + 1, new_data)
-            return
+            if !has_empty {
+                has_empty = true
+                empty_w = w
+            }
+            continue
         }
         if (old_kx ^ old_data) == hash {
             // Same position: preserve existing best_move if new move is MOVE_NONE
             let final_mv = if mv != regicide.core.types.MOVE_NONE { mv } else { unpack_move(old_data) }
             let old_depth = unpack_depth(old_data)
             let old_gen = unpack_gen(old_data)
-            if bound == BOUND_EXACT || depth.to_i32() + 3 >= old_depth.to_i32() || old_gen != gen {
-                let new_data = pack_data(final_mv, clamped_score, depth, bound, gen, clamped_eval)
+            let pv_bonus = if tt_pv { 2 } else { 0 }
+            if bound == BOUND_EXACT || depth.to_i32() + 3 + pv_bonus >= old_depth.to_i32() || old_gen != gen {
+                let new_data = pack_data(final_mv, clamped_score, depth, bound, gen, tt_pv, clamped_eval)
                 store_word(tt.words, w, hash ^ new_data)
                 store_word(tt.words, w + 1, new_data)
             }
             return
         }
         let age = age_distance(gen, unpack_gen(old_data))
-        let prio = unpack_depth(old_data).to_i32() - age * 4
+        let prio = unpack_depth(old_data).to_i32() - age * 4 + (if unpack_pv(old_data) { 2 } else { 0 })
         if prio < worst_priority {
             worst_priority = prio
             replace_w = w
         }
     }
 
-    let new_data = pack_data(mv, clamped_score, depth, bound, gen, clamped_eval)
-    store_word(tt.words, replace_w, hash ^ new_data)
-    store_word(tt.words, replace_w + 1, new_data)
+    let target_w = if has_empty { empty_w } else { replace_w }
+    let new_data = pack_data(mv, clamped_score, depth, bound, gen, tt_pv, clamped_eval)
+    store_word(tt.words, target_w, hash ^ new_data)
+    store_word(tt.words, target_w + 1, new_data)
 }
 
 /// Approximate occupancy in permille (0..1000) for UCI `hashfull`.

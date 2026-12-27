@@ -275,9 +275,26 @@ test "differential oracle 10000 seeded positions zobrist and full undo" {
             assert moves_equal(sf, so)
             assert moves_equal(sm, so)
 
+            // Verify staged tactical + quiet split is an exact disjoint partition of gen_legal whenever !in_check
+            if !b.in_check(t) {
+                let tac_l = regicide.core.types.MoveList.new()
+                let qui_l = regicide.core.types.MoveList.new()
+                gen_tactical(b, t, mut tac_l)
+                gen_quiets(b, t, mut qui_l)
+                let combined = regicide.core.types.MoveList.new()
+                for ti in 0..tac_l.count { combined.push(tac_l.moves[ti]) }
+                for qi in 0..qui_l.count { combined.push(qui_l.moves[qi]) }
+                assert combined.count == fast_list.count
+                assert moves_equal(sorted_moves(combined), so)
+            }
+
             let (rh, rph) = b.compute_hashes(t)
+            let (rwnp, rbnp, rmh) = b.compute_corr_hashes(t)
             assert b.hash == rh
             assert b.pawn_hash == rph
+            assert b.w_nonpawn_hash == rwnp
+            assert b.b_nonpawn_hash == rbnp
+            assert b.minor_hash == rmh
 
             // Spot-check FEN round-trip every 32 positions
             if (checked & 31) == 0 {
