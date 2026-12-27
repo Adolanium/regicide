@@ -15,7 +15,7 @@
 - `engine/` — Standalone `regicide` UCI executable (no `.Process`, no `.Net`).
 - `harness/` — Standalone Blood match runner, statistical SPRT/CI analyzer, and training/benchmark CLI.
 - `docs/` — [Baseline & Toolchain Probe](docs/baseline.md), [Architecture](docs/architecture.md), [NNUE Specification & Provenance](docs/nnue.md), [Experiment Ledger](docs/experiments.md).
-- `data/` — Development opening suite (`openings_dev.epd`) and default trained 100%-Blood NNUE weights (`regicide.rnue`, `RNUE0001` Gen 3 Pure, SHA-256 `f793fe295d1c...`).
+- `data/` — Development opening suite (`openings_dev.epd`) and default trained 100%-Blood NNUE weights (`regicide.rnue`, `RNUE0001` Gen 4 Pure+FT34 SWA, SHA-256 `62902a6e8a0b...`).
 
 ## Quickstart (macOS arm64)
 
@@ -64,7 +64,7 @@ rm -rf /tmp/regicide_pgo
 
 ## Current Status & Measured Results
 
-- **Stage:** M8 (High-Throughput 10-Core Zero-Alloc Blood NNUE Trainer, 4-Architecture Empirical Ablation, & Gen 2 / Gen 3 Pure NNUE Self-Play Scaling — **`+124.50 Elo` `[+66.43, +190.20]`** over M7.1, `29/28/7` with `0` double-losses and `0` incidents; `~618,000` positions/sec training throughput across 10 Apple M4 cores in 100% Blood; M9 search & Gen 4+ scaling + confirmation protocol next).
+- **Stage:** M9 (10-Core SWA Blood NNUE Trainer, Parallel Validation, Hardened CLI Validation, & Gen 4 High-Depth `40k @ 14k` Self-Play Scaling — **`+60.31 Elo` `[+16.53, +106.09]`** over M8 across 128 games, `48/54/26`, `penta=[1,12,24,18,9]`, `0` incidents; cumulative **`+184.8 Elo`** over M7.1; `~674,000` positions/sec training throughput across 10 Apple M4 cores in 100% Blood; calibrated `~2930 Elo` 1T / `~3061 Elo` 4T on Stockfish 19's `UCI_Elo` ladder; M10 next-gen search & NNUE architecture scaling next).
 - **Host:** Apple M4 (4P + 6E cores), 32 GiB RAM, macOS 27.3.1 (arm64).
 - **Toolchain:** `blood 0.0.24 (store vintage #e480e909)` pinned in `workspace.blood`.
 - **Perft Throughput (1T, M4, `BLOOD_CPU=apple-m4 --opt 3 --lto full`):**
@@ -77,7 +77,10 @@ rm -rf /tmp/regicide_pgo
   - **M7.1 1T NNUE (`--bench-smp 14 1 1`, `Hash=64`):** `6,618,699` nodes (**`-12.9%` fewer nodes** than M7 `7,601,081`) in **`1,857 ms`** (vs M7 `2,120 ms` = **`+14.2%` faster time-to-depth 14**)
   - **M7.1 4T NNUE (`--bench-smp 14 4 1`, `Hash=64`):** `12,393,674` nodes (**`-18.7%` fewer nodes** than M7 `15,250,560`) in **`1,081 ms`** (`910 ms` / `14.61 MNPS` peak)
   - **M7 8T Peak Throughput (`--bench-smp 14 8 1`, `Hash=64`):** up to **`20.82 MNPS`** (`874–884 ms`, `2.40×` TTD / `5.81×` NPS)
-- **Measured Strength Ladder (paired color-reversed openings, `0` incidents):**
+- **Measured Strength Ladder (paired color-reversed openings, `0` incidents unless noted):**
+  - **`Regicide-M9 (Gen 4 Pure+FT34 SWA)` vs `Regicide-M8 (Gen 3 Pure)` (1T)** (`1.5+0.04`, 64 pairs / 128 games, `Hash=16`): **`48/54/26`** (`58.59%` `[95% CI: 52.38%, 64.81%]`, `penta=[1,12,24,18,9]`, **`+60.31 Elo` `[95% CI: +16.53, +106.09]`**, `0` time losses, `0` incidents)
+  - **`Regicide-M9` Stockfish 19 Elo Calibration (`3+0.06`):** 1T vs `SF19-Elo3000` (`Hash=64`, 16p/32g, NNUE-PGO): `5/15/12` (`39.06%`, `46.88%` draws, `-77.25 Elo`, `0` incidents); 4T vs `SF19-Elo3150` (`Hash=128`, 12p/24g): `3/12/9` (`37.50%`, `50.00%` draws, `-88.74 Elo`, `0` incidents -> `~3061 Elo` 4T)
+  - **`Regicide-M9` vs Full-Strength `Stockfish 19` (1T & 4T)** (`5+0.1`, `Hash=256`, `--confirm`): 1T `0/0/8` (`67–139` plies, `0` incidents); 4T `0/0/6` (`67–155` plies, `0` incidents)
   - **`Regicide-M8 (Gen 3 Pure)` vs `Regicide-M7.1 (Gen 1)` (1T)** (`1.5+0.04`, 32 pairs / 64 games, `Hash=16`): **`29/28/7`** (`67.19%` `[95% CI: 59.45%, 74.93%]`, `penta=[0,3,9,15,5]`, **`+124.50 Elo` `[95% CI: +66.43, +190.20]`**, `0` time losses, `0` incidents)
   - **`Regicide-M8 (Gen 3 Pure)` vs `Regicide-M8 (Gen 2 All)` (1T)** (`1.5+0.04`, 24 pairs / 48 games, `Hash=16`): **`17/20/11`** (`56.25%` `[45.35%, 67.15%]`, `penta=[1,4,10,6,3]`, **`+43.66 Elo`**, `0` incidents)
   - **`Regicide-M8 (Gen 2 All)` vs `Regicide-M7.1 (Gen 1)` (1T)** (`1.5+0.04`, 24 pairs / 48 games, `Hash=16`): **`20/19/9`** (`61.46%` `[52.13%, 70.79%]`, `penta=[0,4,7,11,2]`, **`+81.06 Elo` `[+14.81, +153.75]`**, `0` incidents)
