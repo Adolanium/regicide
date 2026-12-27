@@ -91,6 +91,7 @@ All self-play data generation (`harness.train.run_datagen`, up to 10 cores, `max
 | `gen2_m71_24k.rdata` | M7.1 + Gen 1 NNUE, 10k nodes/mv, 2–4 plies, 8T | 24,000 | 1,889,758 | 8907 / 8101 / 6992 | 1,306s | `0ae719ab7e81` |
 | `gen3_m8_32k.rdata` | M7.1 + Gen 2 NNUE (`+81 Elo`), 12k nodes/mv, `d<=24`, 10T | 32,000 | 2,458,553 | 11824 / 10596 / 9580 | 2,112s | `01153e34f5b6` |
 | `gen4_m8_40k.rdata` | M8 + Gen 3 Pure (`+124.5 Elo`), 14k nodes/mv, `d<=24`, 10T | 40,000 | 3,003,785 | 15216 / 12741 / 12043 | 2,861s | `81617dbfc548` |
+| `gen5_m10_48k.rdata` | M10 + Gen 4 Pure+FT34 (`~3029 Elo` 1T), 16k nodes/mv, `d<=24`, 10T | 48,000 | 3,632,974 | 18219 / 15395 / 14386 | 4,003s | `5fc2325e29e5` |
 
 ### 4.2 M8 Controlled 4-Architecture Ablation (Identical `5.91M` Gen 0–2 Corpus, Apple M4 PGO)
 
@@ -126,19 +127,26 @@ Before committing to a larger network format, four complete architectures were i
 | `regicide_rnue1_gen4_pure4_swa.rnue` | Pure NNUE `gen1..gen4` (`8.86M`) | 10-core SWA trainer, `lambda=0.06`, `wd=1.5e-4`, 32 ep, 427s | `1.96e-3(SWA)` | `7.62 cp` | **`23/27/14`** (`57.03%`, `penta=[0,5,17,6,4]`, **`+49.18 Elo`**) vs M8 | Retired |
 | `regicide_rnue1_gen4_pure4_48ep_swa.rnue` | Pure NNUE `gen1..gen4` (`8.86M`) | 10-core SWA trainer, `lambda=0.06`, `wd=2.0e-4`, 48 ep, 611s | `1.97e-3(SWA)` | `5.02 cp` | `19/30/15` (`+21.74 Elo`) vs `pure4_swa` | Retired |
 | `regicide_rnue1_gen4_48ep_ft34_swa.rnue` | Pretrain `48ep_swa` -> FT `gen3+gen4` (`5.46M`) | 10 ep FT `lr=0.0003->1e-5`, `wd=2.0e-4`, 75s | `2.02e-3` | `4.11 cp` | `16/29/19` (`-16.30 Elo`) vs `pure4_ft34_swa` | Retired |
-| **`data/regicide.rnue`** (`gen4_pure4_ft34_swa`) | **Pretrain `gen1..4` (`8.86M`, 32 ep SWA) -> FT `gen3+gen4` (`5.46M`, 10 ep)** | **10-core SWA trainer, `lambda=0.06`, `lr=0.35e-3->1e-5`, `wd=1.5e-4`, 83s FT** | **`2.01e-3`** | **`5.74 cp`** | **`48/54/26`** (`58.59%`, `penta=[1,12,24,18,9]`, **`+60.31 Elo`** `[+16.53, +106.09]`, 128g, `0` incidents) vs M8 (**`+32.67 Elo`** vs `pure4_swa`) | **`62902a6e8a0b`** |
+| `regicide_rnue1_gen4_pure4_ft34_swa.rnue` | Pretrain `gen1..4` (`8.86M`, 32 ep SWA) -> FT `gen3+gen4` (`5.46M`, 10 ep) | 10-core SWA trainer, `lambda=0.06`, `lr=0.35e-3->1e-5`, `wd=1.5e-4`, 83s FT | `2.01e-3` | `5.74 cp` | **`48/54/26`** (`58.59%`, `penta=[1,12,24,18,9]`, **`+60.31 Elo`** `[+16.53, +106.09]`, 128g, `0` incidents) vs M8 | `62902a6e8a0b` |
+| `regicide_rnue1_gen5_top4_swa.rnue` | High-depth `gen2..5` (`10.91M`) | 10-core SWA trainer, `lambda=0.06`, 36 ep, 568s (`665k` pos/s) | `2.03e-3(SWA)` | `6.26 cp` | `25/22/17` (`+43.66 Elo`) vs M10-Gen4 | Retired |
+| `regicide_rnue1_gen5_pure5_swa.rnue` | Pure NNUE `gen1..5` (`12.45M`) | 10-core SWA trainer, `lambda=0.06`, `wd=1.5e-4`, 36 ep, 651s (`662k` pos/s) | `2.05e-3(SWA)` | `6.35 cp` | **`25/27/12`** (`60.16%`, `penta=[0,8,7,13,4]`, **`+71.57 Elo`** `[+7.22, +141.22]`) vs M10-Gen4 | Retired |
+| `regicide_rnue2_512_gen5_pure5_swa.rnue` | `RNUE0002` `L1=512` (4× NEON, `6.02 MiB`), `gen1..5` (`12.45M`) | 10-core SWA trainer, `lambda=0.06`, `wd=2.0e-4`, 36 ep, 1,376s | `2.08e-3` | `6.49 cp` | `15/52/29` (`-51.03 Elo` `[-95.88, -7.82]`, 96g PGO) vs `RNUE0001` `gen5_pure5_swa` | Retired |
+| **`data/regicide.rnue`** (`gen5_pure5_48ep_l05_swa`) | **Pure NNUE `gen1..5` (`12.45M`)** | **10-core SWA trainer, `lambda=0.05`, `wd=2.0e-4`, 48 ep, 865s (`664k` pos/s)** | **`1.97e-3(SWA)`** | **`5.49 cp`** | **`48/59/21`** (`60.55%`, `penta=[0,12,21,23,8]`, **`+74.40 Elo`** `[+32.61, +118.44]`, 128g, `0` double-losses) vs M10-Gen4 (**`+54.74 Elo`** `[+1.07, +111.15]` vs `gen5_pure5_swa`) | **`809501b85240`** |
 
 ### 4.4 M4 Micro-Benchmarks, Search Throughput & Stockfish 19 Diagnostics
 
 - **`./regicide --bench-nnue` (Kiwipete, M4 NEON, bit-exact match with scalar oracle):**
-  - `simd_forward_only_ns = 28 ns` (`35.7M` evals/sec, **2.1× faster than `eval_classical` at `58–59 ns`**, `ipc = 6.67`, verified ARM64 `smax.8h`/`smin.8h`/`mul.8h`/`smull`/`addp.4s`, zero inner-loop bounds traps).
-  - `inc_make_eval_unmake_ns = 74–79 ns` (4-bank zero-`_memcpy` `NnueStack`) | `cold_refresh_both_ns = 38 ns` (warm Finny hit).
-- **M10 Search Benchmarks (`./regicide`, Apple M4 NNUE-profiled PGO, `data/regicide.rnue`, 16 positions):**
-  - **1T d14 (`Hash=64`):** `6,630,231` nodes (**`-9.5%` fewer nodes** than M9) in **`1,832 ms`** (`3.62 MNPS`, **`11.7%` faster TTD-14** than M9 `2,047 ms`)
-  - **4T d14 (`Hash=64`):** `14,112,607` nodes (**`-9.9%` fewer nodes** than M9) in **`1,202 ms`** (`11.74 MNPS`, **`17.6%` faster TTD-14** than M9 `1,414 ms`)
-  - **8T d14 (`Hash=64`):** `22,542,419` nodes in `1,247 ms` (`18.07 MNPS`)
+  - `simd_forward_only_ns = 28–41 ns`, `inc_make_eval_unmake_ns = 53–79 ns` (4-bank zero-`_memcpy` `NnueStack`), `cold_refresh_both_ns = 38–42 ns` (warm Finny hit).
+- **M11 Search Benchmarks (`./regicide`, Apple M4 NNUE-profiled PGO, `data/regicide.rnue`, 16 positions):**
+  - **1T d12 (`Hash=16`):** `2,930,932` nodes in `662 ms` (**`4.42 MNPS`**)
+  - **1T d14 (`Hash=64`):** `6,724,635` nodes in **`1,690 ms`** (**`3.98 MNPS`**, all-time fastest TTD-14)
+  - **4T d14 (`Hash=64`):** `14,321,443` nodes in **`928 ms`** (**`15.42 MNPS`**, sub-1s TTD-14!)
+  - **8T d14 (`Hash=64`):** `19,950,767` nodes in **`900 ms`** (**`22.16 MNPS`** — all-time peak SMP throughput!)
 - **Stockfish 19 Calibration & Equal-Resource Diagnostics:**
-  - **M10 (1T, NNUE-PGO) vs `SF19-Elo3000`** (`3+0.06`, `Hash=64`, 24p/48g): **`19/14/15`** (`54.17%`, `penta=[2,4,8,8,2]`, **`+29.02 Elo`** → **`~3029 Elo` at 1T**, `0` incidents).
+  - **M11 (1T, NNUE-PGO) vs `SF19-Elo3000`** (`3+0.06`, `Hash=64`, 24p/48g): **`18/19/11`** (`57.29%`, `penta=[1,5,7,8,3]`, **`+51.03 Elo`** → **`~3051 Elo` at 1T**, `0` incidents).
+  - **M11 (1T, NNUE-PGO) vs `SF19-Elo3150`** (`3+0.06`, `Hash=64`, 24p/48g): **`6/19/23`** (`32.29%`, incl. a 2-0 sweep, `-128.62 Elo` → `~3021–3051 Elo` 1T, `0` incidents).
+  - **M11 vs Full-Strength `Stockfish 19`** (`5+0.1`, `Hash=256`, `--confirm`): 1T `0/0/8` (`62–143` plies), 4T `0/0/8` (`47–226` plies), `0` incidents.
+  - **M10 (1T, NNUE-PGO) vs `SF19-Elo3000`** (`3+0.06`, `Hash=64`, 24p/48g): **`19/14/15`** (`54.17%`, `penta=[2,4,8,8,2]`, **`+29.02 Elo`** → `~3029 Elo` at 1T, `0` incidents).
   - **M10 vs Full-Strength `Stockfish 19`** (`5+0.1`, `Hash=256`, `--confirm`): **1T `0/1/7`** (`6.25%`, 212-ply Black 50-move draw); **4T `0/2/4`** (**`16.67%`**, `33.33%` draws — 119-ply White draw & 255-ply Black draw to bare kings, `-279.59 Elo`), `0` incidents.
   - **M9 (1T, NNUE-PGO) vs `SF19-Elo3000`** (`3+0.06`, `Hash=64`, 16p/32g): `5/15/12` (`39.06%`, `46.88%` draws, `-77.25 Elo`, `0` incidents; `~2930 Elo` 1T across 112 games).
   - **M9 (4T) vs `SF19-Elo3150 (4T)`** (`3+0.06`, `Hash=128`, 12p/24g): `3/12/9` (`37.50%`, `50.00%` draws, `-88.74 Elo`, `0` incidents -> `~3061 Elo` 4T).
