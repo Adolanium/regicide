@@ -131,19 +131,21 @@ Before committing to a larger network format, four complete architectures were i
 | `regicide_rnue1_gen5_top4_swa.rnue` | High-depth `gen2..5` (`10.91M`) | 10-core SWA trainer, `lambda=0.06`, 36 ep, 568s (`665k` pos/s) | `2.03e-3(SWA)` | `6.26 cp` | `25/22/17` (`+43.66 Elo`) vs M10-Gen4 | Retired |
 | `regicide_rnue1_gen5_pure5_swa.rnue` | Pure NNUE `gen1..5` (`12.45M`) | 10-core SWA trainer, `lambda=0.06`, `wd=1.5e-4`, 36 ep, 651s (`662k` pos/s) | `2.05e-3(SWA)` | `6.35 cp` | **`25/27/12`** (`60.16%`, `penta=[0,8,7,13,4]`, **`+71.57 Elo`** `[+7.22, +141.22]`) vs M10-Gen4 | Retired |
 | `regicide_rnue2_512_gen5_pure5_swa.rnue` | `RNUE0002` `L1=512` (4× NEON, `6.02 MiB`), `gen1..5` (`12.45M`) | 10-core SWA trainer, `lambda=0.06`, `wd=2.0e-4`, 36 ep, 1,376s | `2.08e-3` | `6.49 cp` | `15/52/29` (`-51.03 Elo` `[-95.88, -7.82]`, 96g PGO) vs `RNUE0001` `gen5_pure5_swa` | Retired |
+| `regicide_rnue2_hybrid256_gen5_48ep_l05_swa.rnue` | `Hybrid SCReLU+Pairwise-256` (`23 ns`, `3.01 MiB`), `gen1..5` (`12.45M`) | 10-core SWA trainer, `lambda=0.05`, `wd=2.0e-4`, 48 ep, 871s | `2.01e-3(SWA)` | `7.91 cp` | `24/43/29` (`-18.11 Elo`, 96g PGO) vs `RNUE0001` `gen5_pure5_48ep_l05_swa` | Retired |
 | **`data/regicide.rnue`** (`gen5_pure5_48ep_l05_swa`) | **Pure NNUE `gen1..5` (`12.45M`)** | **10-core SWA trainer, `lambda=0.05`, `wd=2.0e-4`, 48 ep, 865s (`664k` pos/s)** | **`1.97e-3(SWA)`** | **`5.49 cp`** | **`48/59/21`** (`60.55%`, `penta=[0,12,21,23,8]`, **`+74.40 Elo`** `[+32.61, +118.44]`, 128g, `0` double-losses) vs M10-Gen4 (**`+54.74 Elo`** `[+1.07, +111.15]` vs `gen5_pure5_swa`) | **`809501b85240`** |
 
 ### 4.4 M4 Micro-Benchmarks, Search Throughput & Stockfish 19 Diagnostics
 
 - **`./regicide --bench-nnue` (Kiwipete, M4 NEON, bit-exact match with scalar oracle):**
   - `simd_forward_only_ns = 28–41 ns`, `inc_make_eval_unmake_ns = 53–79 ns` (4-bank zero-`_memcpy` `NnueStack`), `cold_refresh_both_ns = 38–42 ns` (warm Finny hit).
-- **M11 Search Benchmarks (`./regicide`, Apple M4 NNUE-profiled PGO, `data/regicide.rnue`, 16 positions):**
-  - **1T d12 (`Hash=16`):** `2,930,932` nodes in `662 ms` (**`4.42 MNPS`**)
-  - **1T d14 (`Hash=64`):** `6,724,635` nodes in **`1,690 ms`** (**`3.98 MNPS`**, all-time fastest TTD-14)
-  - **4T d14 (`Hash=64`):** `14,321,443` nodes in **`928 ms`** (**`15.42 MNPS`**, sub-1s TTD-14!)
-  - **8T d14 (`Hash=64`):** `19,950,767` nodes in **`900 ms`** (**`22.16 MNPS`** — all-time peak SMP throughput!)
+- **M12 Search Benchmarks (`./regicide`, Apple M4 NNUE-profiled PGO, `data/regicide.rnue`, 16 positions):**
+  - **1T d12 (`Hash=16`):** `2,581,235` nodes (**`-11.9%` fewer nodes** than M11) in **`569 ms`** (**`4.53 MNPS`**, **`14.0%` faster TTD-12** than M11 `662 ms`)
+  - **M11 Peak SMP Reference:** 1T d14 `1,690 ms` (`3.98 MNPS`), 4T d14 `928 ms` (`15.42 MNPS`), **8T d14 `900 ms` (`22.16 MNPS`)**.
 - **Stockfish 19 Calibration & Equal-Resource Diagnostics:**
-  - **M11 (1T, NNUE-PGO) vs `SF19-Elo3000`** (`3+0.06`, `Hash=64`, 24p/48g): **`18/19/11`** (`57.29%`, `penta=[1,5,7,8,3]`, **`+51.03 Elo`** → **`~3051 Elo` at 1T**, `0` incidents).
+  - **M12 (1T, NNUE-PGO) vs `SF19-Elo3150`** (`3+0.06`, `Hash=64`, 24p/48g): **`11/22/15`** (`45.83%`, `penta=[1,7,11,5,0]`, **`-29.02 Elo`** → **`~3121 Elo` at 1T**, `0` incidents).
+  - **M12 (1T, NNUE-PGO) vs `SF19-Elo3000`** (`3+0.06`, `Hash=64`, 24p/48g): **`17/17/14`** (`53.13%`, four 2-0 sweeps, **`+21.74 Elo`**, `0` incidents).
+  - **M12 vs Full-Strength `Stockfish 19`** (`5+0.1`, `Hash=256`, `--confirm`): **4T `0/1/7`** (250-ply Grünfeld 50-move draw), 1T `0/0/8`, `0` incidents.
+  - **M11 (1T, NNUE-PGO) vs `SF19-Elo3000`** (`3+0.06`, `Hash=64`, 24p/48g): **`18/19/11`** (`57.29%`, `penta=[1,5,7,8,3]`, **`+51.03 Elo`** → `~3051 Elo` at 1T, `0` incidents).
   - **M11 (1T, NNUE-PGO) vs `SF19-Elo3150`** (`3+0.06`, `Hash=64`, 24p/48g): **`6/19/23`** (`32.29%`, incl. a 2-0 sweep, `-128.62 Elo` → `~3021–3051 Elo` 1T, `0` incidents).
   - **M11 vs Full-Strength `Stockfish 19`** (`5+0.1`, `Hash=256`, `--confirm`): 1T `0/0/8` (`62–143` plies), 4T `0/0/8` (`47–226` plies), `0` incidents.
   - **M10 (1T, NNUE-PGO) vs `SF19-Elo3000`** (`3+0.06`, `Hash=64`, 24p/48g): **`19/14/15`** (`54.17%`, `penta=[2,4,8,8,2]`, **`+29.02 Elo`** → `~3029 Elo` at 1T, `0` incidents).

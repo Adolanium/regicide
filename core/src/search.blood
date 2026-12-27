@@ -145,7 +145,7 @@ const CONT_STRIDE: u64 = 384 // 6 piece types * 64 squares
 const CORR_SIZE: u64 = 4096  // 4 tables x 2 sides x 4096 x 2B = 64 KiB total (fits Apple M4 128 KiB L1D)
 const CORR_MASK: u64 = 4095
 const CORR_GRAIN: i32 = 128
-const CORR_MAX: i32 = 12288 // +/- 96 cp max pawn-structure eval correction
+const CORR_MAX: i32 = 16384 // +/- 128 cp max per-table eval correction
 const MAX_EXTENSIONS: u32 = 12
 
 /// Pre-allocated per-ply move & score scratch buffer (eliminates 2 KiB stack frame + zero-init in `pvs` & `qsearch`).
@@ -606,7 +606,7 @@ priv fn apply_corrhist(b: regicide.core.board.Board, st: SearchState, raw_eval: 
     let cb = st.b_nonpawn_corrhist[s_off + (b.b_nonpawn_hash & CORR_MASK)].to_i32()
     let cm = st.minor_corrhist[s_off + (b.minor_hash & CORR_MASK)].to_i32()
     let corr = (cp * 7 + cw * 6 + cb * 6 + cm * 5) / (CORR_GRAIN * 16)
-    let clamped_corr = if corr > 140 { 140 } else if corr < -140 { -140 } else { corr }
+    let clamped_corr = if corr > 180 { 180 } else if corr < -180 { -180 } else { corr }
     let adj = raw_eval + clamped_corr
     let hi = regicide.core.types.SCORE_MATE_BOUND - 100
     if adj > hi { hi } else if adj < -hi { -hi } else { adj }
@@ -624,11 +624,11 @@ priv fn corr_gravity_step(cur: i16, delta: i32) -> i16 {
 @inline(always)
 @overflow(wrap)
 priv fn update_corrhist(b: regicide.core.board.Board, mut st: SearchState, depth: u32, residual: i32) {
-    let clamped_err = if residual > 160 { 160 } else if residual < -160 { -160 } else { residual }
+    let clamped_err = if residual > 200 { 200 } else if residual < -200 { -200 } else { residual }
     let d_i = depth.to_i32()
     let w_raw = d_i * d_i + 1
     let weight = if w_raw > 128 { 128 } else { w_raw }
-    let delta = (clamped_err * CORR_GRAIN * weight) / 1024
+    let delta = (clamped_err * CORR_GRAIN * weight) / 768
     if delta == 0 {
         return
     }
@@ -718,7 +718,7 @@ priv fn score_move_full(
 }
 
 @inline(always)
-priv fn score_qmove(b: regicide.core.board.Board, mv: u32, tt_move: u32) -> i32 {
+priv fn score_qmove(b: regicide.core.board.Board, st: SearchState, mv: u32, tt_move: u32) -> i32 {
     if mv == tt_move && tt_move != regicide.core.types.MOVE_NONE {
         return 2000000
     }
@@ -729,11 +729,15 @@ priv fn score_qmove(b: regicide.core.board.Board, mv: u32, tt_move: u32) -> i32 
     } else if (flags & 4) != 0 {
         let to = regicide.core.types.move_to(mv)
         let from = regicide.core.types.move_from(mv)
+        let moving_piece = b.mailbox[from.to_u64()]
         let vic_pt = regicide.core.types.piece_type(b.mailbox[to.to_u64()])
-        let att_pt = regicide.core.types.piece_type(b.mailbox[from.to_u64()])
+        let att_pt = regicide.core.types.piece_type(moving_piece)
         let v_val = if vic_pt < 6 { regicide.core.eval.PIECE_VAL[vic_pt.to_u64()] } else { 100 }
         let a_val = if att_pt < 6 { regicide.core.eval.PIECE_VAL[att_pt.to_u64()] } else { 100 }
         sc += 10000 + v_val * 16 - a_val
+        if st.cfg.use_cap_cont_hist {
+            sc += cap_history_score(st, moving_piece, to.to_u64(), vic_pt) / 16
+        }
     }
     if (flags & 8) != 0 {
         let ppt = regicide.core.types.move_promo_pt(mv)
@@ -884,7 +888,7 @@ priv fn qsearch(
     let qcount = st.ply_slots[ply].list.count
     for i in 0..qcount {
         let qmv = st.ply_slots[ply].list.moves[i]
-        st.ply_slots[ply].scores[i] = score_qmove(b, qmv, tt_move)
+        st.ply_slots[ply].scores[i] = score_qmove(b, st, qmv, tt_move)
     }
 
     let best_move = regicide.core.types.MOVE_NONE
@@ -946,7 +950,7 @@ priv fn try_probcut(
     stop_flag: std.sync.Atomic<bool>,
     depth: u32,
     ply: u64,
-    beta: i32,
+    pc_beta: i32,
     eval: i32,
     raw_eval: i32,
     tt_move: u32,
@@ -955,7 +959,6 @@ priv fn try_probcut(
     safe_tt_cutoff: bool,
     tt_pv: bool
 ) -> Option<i32> needs { SearchClock } {
-    let pc_beta = beta + 220
     let pc_depth = depth - 4
     let pc_list = regicide.core.types.MoveList.new()
     regicide.core.movegen.gen_tactical(b, t, mut pc_list)
@@ -964,7 +967,7 @@ priv fn try_probcut(
     }
     let pc_scores: [i32; 256] = [0; 256]
     for i in 0..pc_list.count {
-        pc_scores[i] = score_qmove(b, pc_list.moves[i], tt_move)
+        pc_scores[i] = score_qmove(b, st, pc_list.moves[i], tt_move)
     }
     let raw_thresh = pc_beta - eval
     let see_thresh = if raw_thresh > 1 { raw_thresh } else { 1 }
@@ -1225,15 +1228,15 @@ priv fn pvs(
         }
 
         // 4. ProbCut: out-of-line shallow tactical verification (keeps `pvs` stack frame half-sized)
-        if st.cfg.use_probcut && !is_pv && !in_check && depth >= 6
+        if st.cfg.use_probcut && !is_pv && !in_check && depth >= 5
             && beta > -regicide.core.types.SCORE_MATE_BOUND + 300
             && beta < regicide.core.types.SCORE_MATE_BOUND - 300 {
-            let pc_beta = beta + 220
+            let pc_beta = beta + 190 - (if improving { 40 } else { 0 })
             let pc_depth = depth - 4
             let tt_blocks_pc = tt_hit_flag && tt_depth >= pc_depth && tt_score < pc_beta
                 && (tt_bound == regicide.core.tt.BOUND_UPPER || tt_bound == regicide.core.tt.BOUND_EXACT)
             if !tt_blocks_pc {
-                if try_probcut(mut b, t, tt, net_opt, mut st, stop_flag, depth, ply, beta, eval, raw_eval, tt_move, next_ext_count, cut_node, safe_tt_cutoff, tt_pv) is .Some(pc_sc) {
+                if try_probcut(mut b, t, tt, net_opt, mut st, stop_flag, depth, ply, pc_beta, eval, raw_eval, tt_move, next_ext_count, cut_node, safe_tt_cutoff, tt_pv) is .Some(pc_sc) {
                     return pc_sc
                 }
             }
@@ -1649,6 +1652,20 @@ priv fn pvs(
                 } else if is_cap && st.cfg.use_cap_cont_hist {
                     let ch_sc = cap_history_score(st, moving_piece, regicide.core.types.move_to(mv).to_u64(), vic_pt)
                     if ch_sc > 4000 { reduction -= 1 }
+                }
+                let max_red = new_depth.to_i32() - 1
+                if reduction < 0 { reduction = 0 }
+                if reduction > max_red { reduction = max_red }
+            } else if st.cfg.use_lmr && depth >= 4 && !is_pv && !gives_check && moves_searched >= 3
+                && is_cap && !is_promo && mv_score >= 0 {
+                let d_idx = if depth > 63 { 63u64 } else { depth.to_u64() }
+                let m_idx = if moves_searched > 63 { 63u64 } else { moves_searched }
+                reduction = st.lmr_table[d_idx * 64 + m_idx].to_i32() / 2
+                if tt_pv { reduction -= 1 }
+                if !improving { reduction += 1 }
+                if st.cfg.use_cap_cont_hist {
+                    let ch_sc = cap_history_score(st, moving_piece, regicide.core.types.move_to(mv).to_u64(), vic_pt)
+                    reduction -= ch_sc / 6000
                 }
                 let max_red = new_depth.to_i32() - 1
                 if reduction < 0 { reduction = 0 }
@@ -2105,9 +2122,16 @@ priv fn search_worker(
         }
 
         depth += 1
-        // Lazy SMP helper depth staggering so workers explore distinct subtrees
-        if thread_id > 0 && depth > 4 && depth < max_d && ((depth.to_u64() + thread_id) & 3) == 0 {
-            depth += 1
+        // Lazy SMP helper odd/even depth staggering so workers explore deeper & distinct subtrees
+        if thread_id > 0 && depth > 4 && depth < max_d {
+            let skip = if (thread_id & 1) == 1 {
+                ((depth.to_u64() + thread_id) & 1) == 0 && depth >= 6
+            } else {
+                ((depth.to_u64() + thread_id) & 3) == 0
+            }
+            if skip {
+                depth += 1
+            }
         }
     }
 
@@ -2241,11 +2265,7 @@ pub fn search_smp(
     }
 
     let smp_stop = std.sync.Atomic.new(false)
-    let helper_best = std.sync.Mutex.new(HelperPick {
-        depth: 0,
-        score: -regicide.core.types.SCORE_INF,
-        best_move: regicide.core.types.MOVE_NONE,
-    })
+    let helper_picks = std.sync.Mutex.new(Vec<HelperPick>.with_capacity(n_helpers))
 
     let helper_max_d = if limits.max_depth > 0 && limits.max_depth < 64 { limits.max_depth } else { 64u32 }
     let helper_limits = SearchLimits {
@@ -2282,12 +2302,12 @@ pub fn search_smp(
                         )
                     }
                     if hres.best_move != regicide.core.types.MOVE_NONE && hres.depth > 0 {
-                        helper_best.with { mut best =>
-                            if hres.depth > best.depth || (hres.depth == best.depth && hres.score > best.score) {
-                                best.depth = hres.depth
-                                best.score = hres.score
-                                best.best_move = hres.best_move
-                            }
+                        helper_picks.with { mut picks =>
+                            picks.push(HelperPick {
+                                depth: hres.depth,
+                                score: hres.score,
+                                best_move: hres.best_move,
+                            })
                         }
                     }
                 })
@@ -2307,15 +2327,66 @@ pub fn search_smp(
     let extra_nodes = helper_nodes_pub.load(std.sync.Ordering.Acquire)
     main_res.nodes += extra_nodes
 
-    let best_h = std.sync.Mutex.into_inner(move helper_best)
-    if best_h.best_move != regicide.core.types.MOVE_NONE {
-        let helper_mate = best_h.score > regicide.core.types.SCORE_MATE_BOUND && best_h.score > main_res.score
-        let helper_deeper = best_h.depth >= main_res.depth + 2 && best_h.score > main_res.score + 15
-        if helper_mate || helper_deeper {
-            main_res.best_move = best_h.best_move
-            main_res.score = best_h.score
-            main_res.depth = best_h.depth
+    // Guarded Lazy SMP best-thread selection: strictly ignore any helper with depth < main_res.depth
+    let picks = std.sync.Mutex.into_inner(move helper_picks)
+    let eligible: Vec<HelperPick> = Vec.with_capacity(picks.len() + 1)
+    if main_res.best_move != regicide.core.types.MOVE_NONE {
+        eligible.push(HelperPick {
+            depth: main_res.depth,
+            score: main_res.score,
+            best_move: main_res.best_move,
+        })
+    }
+    for i in 0..picks.len() {
+        let p = picks[i]
+        // Immediate adoption of a strictly faster winning mate
+        if p.score > regicide.core.types.SCORE_MATE_BOUND && p.score > main_res.score {
+            main_res.best_move = p.best_move
+            main_res.score = p.score
+            main_res.depth = p.depth
+            return main_res
         }
+        if p.depth >= main_res.depth {
+            eligible.push(p)
+        }
+    }
+    if eligible.len() > 1 {
+        let min_s = eligible[0].score
+        for i in 1..eligible.len() {
+            if eligible[i].score < min_s { min_s = eligible[i].score }
+        }
+        let best_idx: u64 = 0
+        let best_vote: i64 = -1
+        for i in 0..eligible.len() {
+            let mv = eligible[i].best_move
+            let vote: i64 = 0
+            for j in 0..eligible.len() {
+                if eligible[j].best_move == mv {
+                    let d_w = (eligible[j].depth - main_res.depth + 2).to_i64()
+                    let s_w = (eligible[j].score - min_s + 20).to_i64()
+                    // Slight preference for main thread (index 0) on ties
+                    let tie_b: i64 = if j == 0 { 10 } else { 0 }
+                    vote += d_w * s_w + tie_b
+                }
+            }
+            if vote > best_vote {
+                best_vote = vote
+                best_idx = i
+            }
+        }
+        let chosen = eligible[best_idx]
+        // Pick the deepest / highest-scoring thread that voted for `chosen.best_move`
+        let rep = chosen
+        for j in 0..eligible.len() {
+            if eligible[j].best_move == chosen.best_move {
+                if eligible[j].depth > rep.depth || (eligible[j].depth == rep.depth && eligible[j].score > rep.score) {
+                    rep = eligible[j]
+                }
+            }
+        }
+        main_res.best_move = rep.best_move
+        main_res.score = rep.score
+        main_res.depth = rep.depth
     }
 
     main_res
