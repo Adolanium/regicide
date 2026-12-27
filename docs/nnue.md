@@ -133,12 +133,13 @@ Before committing to a larger network format, four complete architectures were i
 - **`./regicide --bench-nnue` (Kiwipete, M4 NEON, bit-exact match with scalar oracle):**
   - `simd_forward_only_ns = 28 ns` (`35.7M` evals/sec, **2.1× faster than `eval_classical` at `58–59 ns`**, `ipc = 6.67`, verified ARM64 `smax.8h`/`smin.8h`/`mul.8h`/`smull`/`addp.4s`, zero inner-loop bounds traps).
   - `inc_make_eval_unmake_ns = 74–79 ns` (4-bank zero-`_memcpy` `NnueStack`) | `cold_refresh_both_ns = 38 ns` (warm Finny hit).
-- **M9 Search Benchmarks (`./regicide`, Apple M4 NNUE-profiled PGO, `data/regicide.rnue`, 16 positions):**
-  - **1T d12 (`Hash=16`):** `2,689,185` nodes in `645 ms` (**`4.17 MNPS`**)
-  - **1T d14 (`Hash=64`):** `7,327,262` nodes in **`2,047 ms`** (`3.58 MNPS`, faster TTD than M8 `2,269 ms`)
-  - **4T d14 (`Hash=64`):** `15,661,100` nodes in `1,414 ms` (`11.07 MNPS`)
-  - **8T d14 (`Hash=64`):** `19,256,769` nodes in **`966 ms`** (**`19.92 MNPS`**, `2.12×` TTD speedup over 1T)
+- **M10 Search Benchmarks (`./regicide`, Apple M4 NNUE-profiled PGO, `data/regicide.rnue`, 16 positions):**
+  - **1T d14 (`Hash=64`):** `6,630,231` nodes (**`-9.5%` fewer nodes** than M9) in **`1,832 ms`** (`3.62 MNPS`, **`11.7%` faster TTD-14** than M9 `2,047 ms`)
+  - **4T d14 (`Hash=64`):** `14,112,607` nodes (**`-9.9%` fewer nodes** than M9) in **`1,202 ms`** (`11.74 MNPS`, **`17.6%` faster TTD-14** than M9 `1,414 ms`)
+  - **8T d14 (`Hash=64`):** `22,542,419` nodes in `1,247 ms` (`18.07 MNPS`)
 - **Stockfish 19 Calibration & Equal-Resource Diagnostics:**
+  - **M10 (1T, NNUE-PGO) vs `SF19-Elo3000`** (`3+0.06`, `Hash=64`, 24p/48g): **`19/14/15`** (`54.17%`, `penta=[2,4,8,8,2]`, **`+29.02 Elo`** → **`~3029 Elo` at 1T**, `0` incidents).
+  - **M10 vs Full-Strength `Stockfish 19`** (`5+0.1`, `Hash=256`, `--confirm`): **1T `0/1/7`** (`6.25%`, 212-ply Black 50-move draw); **4T `0/2/4`** (**`16.67%`**, `33.33%` draws — 119-ply White draw & 255-ply Black draw to bare kings, `-279.59 Elo`), `0` incidents.
   - **M9 (1T, NNUE-PGO) vs `SF19-Elo3000`** (`3+0.06`, `Hash=64`, 16p/32g): `5/15/12` (`39.06%`, `46.88%` draws, `-77.25 Elo`, `0` incidents; `~2930 Elo` 1T across 112 games).
   - **M9 (4T) vs `SF19-Elo3150 (4T)`** (`3+0.06`, `Hash=128`, 12p/24g): `3/12/9` (`37.50%`, `50.00%` draws, `-88.74 Elo`, `0` incidents -> `~3061 Elo` 4T).
   - **M9 vs Full-Strength `Stockfish 19`** (`5+0.1`, `Hash=256`, `--confirm`): 1T `0/0/8` (`67–139` plies, `0` incidents); 4T `0/0/6` (`67–155` plies, `0` incidents).
