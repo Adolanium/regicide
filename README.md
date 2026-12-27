@@ -64,7 +64,7 @@ rm -rf /tmp/regicide_pgo
 
 ## Current Status & Measured Results
 
-- **Stage:** M11 (Gen 5 Ultra-High-Depth Corpus `48k @ 16k` with M10 Teacher → `12.45M` Pure NNUE Positions, `RNUE0002 L1=512` Equal-Time Empirical Ablation, & Gen 5 `48ep lambda=0.05 SWA` Weights — **`+74.40 Elo` `[+32.61, +118.44]`** over M10 across 128 games with `0` double-losses, **beat `Stockfish 19 (UCI_Elo=3000)` `18/19/11` (`57.29%`, `+51.03 Elo` → `~3051 Elo` at 1T!)**, scored `6/19/23` including a 2-0 sweep vs `SF19-Elo3150` at 1T, and hit new peak Apple M4 PGO speeds of **`4.42 MNPS` 1T d12 / `15.42 MNPS` 4T d14 / `22.16 MNPS` 8T d14**; `0` incidents across all 240 M11 games).
+- **Stage:** M12 (Individually-Ablated Elite Search v3 — Capture LMR + `cap_history` in `qsearch`, Higher-Ceiling CorrHist `±180 cp` + `d>=5` Improving-Aware ProbCut, Odd/Even Helper Staggering + Guarded `depth >= main_depth` SMP Voting — & Zero-Bloat `Hybrid Pairwise-256` Ablation — **`+13.58 Elo` 1T / `+43.66 Elo` 4T** over M11 with `0` 4T double-losses, **`4.53 MNPS` d12** (`-14.0%` TTD-12 vs M11), **scored `11/22/15` (`45.83%`, `-29.02 Elo`) vs `Stockfish 19 (UCI_Elo=3150)` at 1T → `~3121 Elo` on 1 thread!**, beat `SF19-Elo3000` `17/17/14`, and held 4T Full-Strength Stockfish 19 to a 250-ply draw (`0/1/7`, `0` incidents across all 288 games)).
 - **Host:** Apple M4 (4P + 6E cores), 32 GiB RAM, macOS 27.3.1 (arm64).
 - **Toolchain:** `blood 0.0.24 (store vintage #e480e909)` pinned in `workspace.blood`.
 - **Perft Throughput (1T, M4, `BLOOD_CPU=apple-m4 --opt 3 --lto full`):**
@@ -78,6 +78,11 @@ rm -rf /tmp/regicide_pgo
   - **M7.1 4T NNUE (`--bench-smp 14 4 1`, `Hash=64`):** `12,393,674` nodes (**`-18.7%` fewer nodes** than M7 `15,250,560`) in **`1,081 ms`** (`910 ms` / `14.61 MNPS` peak)
   - **M7 8T Peak Throughput (`--bench-smp 14 8 1`, `Hash=64`):** up to **`20.82 MNPS`** (`874–884 ms`, `2.40×` TTD / `5.81×` NPS)
 - **Measured Strength Ladder (paired color-reversed openings, `0` incidents unless noted):**
+  - **`Regicide-M12` vs `Regicide-M11` (1T & 4T, `1.5+0.04`):** 1T (`64p/128g`, `Hash=16`): **`35/63/30`** (`51.95%`, **`+13.58 Elo`**); 4T (`24p/48g`, `Hash=64`, `--confirm`): **`13/28/7`** (`56.25%`, `penta=[0,5,9,9,1]`, **`+43.66 Elo`**, `0` double-losses)
+  - **`Regicide-M12 (1T)` Stockfish 19 Elo Calibration (`3+0.06`, `Hash=64`, `24p/48g` each):**
+    - vs **`SF19-Elo3150`:** **`11/22/15`** (`45.83%` `[37.21%, 54.45%]`, `penta=[1,7,11,5,0]`, **`-29.02 Elo`** → **`~3121 Elo` at 1T!**, `0` incidents)
+    - vs **`SF19-Elo3000`:** **`17/17/14`** (`53.13%`, four 2-0 sweeps, **`+21.74 Elo`**, `0` incidents)
+  - **`Regicide-M12` vs Full-Strength `Stockfish 19` (`5+0.1`, `Hash=256`, `--confirm`):** 4T **`0/1/7`** (250-ply Grünfeld 50-move draw, `0` incidents); 1T `0/0/8` (`57–156` plies, `0` incidents)
   - **`Regicide-M11 (Gen 5 Pure5 48ep l=0.05 SWA)` vs `Regicide-M10 (Gen 4)` (1T)** (`1.5+0.04`, 64 pairs / 128 games, `Hash=16`): **`48/59/21`** (`60.55%` `[95% CI: 54.68%, 66.41%]`, `penta=[0,12,21,23,8]`, **`+74.40 Elo` `[95% CI: +32.61, +118.44]`**, `0` double-losses, `0` incidents)
   - **`Regicide-M11 (1T)` Stockfish 19 Elo Calibration (`3+0.06`, `Hash=64`, `24p/48g` each):**
     - vs **`SF19-Elo3000`:** **`18/19/11`** (`57.29%` `[45.86%, 68.72%]`, `penta=[1,5,7,8,3]`, **`+51.03 Elo`** → **`~3051 Elo` at 1T**, `0` incidents)
