@@ -519,15 +519,17 @@ pub struct TrainConfig {
     pub weight_decay: f32 = 0.0001
     pub threads: u64 = 4
     pub seed: u64 = 42
+    pub use_swa: bool = true
 }
 
 /// Result summary from training and quantization validation.
-@derive(Copy)
 pub struct TrainReport {
     pub train_samples: u64
     pub val_samples: u64
     pub init_val_loss: f64
     pub best_val_loss: f64
+    pub swa_val_loss: f64
+    pub swa_selected: bool
     pub final_train_loss: f64
     pub quant_mae_cp: f64
     pub checksum: u64
@@ -1152,7 +1154,43 @@ pub fn eval_dataset_loss(f: FloatNnue, samples: [TrainSample], wdl_lambda: f32) 
     total / samples.len().to_f64()
 }
 
-/// Measure quantization MAE (centipawns) between floating-point `FloatNnue` and quantized integer `RNUE0002`.
+/// Evaluate mean WDL sigmoid MSE loss over a dataset slice (parallelized across `n_threads`).
+priv fn eval_dataset_loss_mt(
+    f: FloatNnue,
+    samples: [TrainSample],
+    wdl_lambda: f32,
+    n_threads: u64
+) -> f64 needs { std.tasks.Tasks } {
+    let n = samples.len()
+    if n == 0 {
+        return 0.0
+    }
+    if n_threads <= 1 || n < 1024 {
+        return eval_dataset_loss(f, samples, wdl_lambda)
+    }
+    let workers = if n_threads < 10 { n_threads } else { 10 }
+    let chunk = (n + workers - 1) / workers
+    let partials: Vec<f64> = Vec.with_capacity(workers)
+    for _ in 0..workers { partials.push(0.0) }
+    std.tasks.par_for_chunks_mut(mut partials, 1, |wid, mut p| {
+        let s0 = wid * chunk
+        let s1 = if s0 + chunk < n { s0 + chunk } else { n }
+        let sum: f64 = 0.0
+        for i in s0..s1 {
+            let raw = eval_float_sample(f, samples[i])
+            let pred = sigmoid_f32(raw)
+            let target = sample_target_wdl(samples[i], wdl_lambda)
+            let diff = (pred - target).to_f64()
+            sum += 0.5 * diff * diff
+        }
+        p[0] = sum
+    })
+    let total: f64 = 0.0
+    for w in 0..workers { total += partials[w] }
+    total / n.to_f64()
+}
+
+/// Measure quantization MAE (centipawns) between floating-point `FloatNnue` and quantized integer `RNUE0001`.
 pub fn measure_quant_mae_cp(f: FloatNnue, q: regicide.core.nnue.NnueNetwork, samples: [TrainSample]) -> f64 {
     let n = if samples.len() > 512 { 512 } else { samples.len() }
     if n == 0 {
@@ -1201,9 +1239,9 @@ pub fn measure_quant_mae_cp(f: FloatNnue, q: regicide.core.nnue.NnueNetwork, sam
     err_sum / n.to_f64()
 }
 
-/// Train a `FloatNnue` (`RNUE0002`) on `all_samples` using strict game-ID train/val split,
+/// Train a `FloatNnue` (`RNUE0001`) on `all_samples` using strict game-ID train/val split,
 /// zero-per-batch-allocation persistent worker gradient buffers across up to 10 Apple M4 cores,
-/// cosine LR schedule, best-validation checkpointing, and quantization audit.
+/// cosine LR schedule, Stochastic Weight Averaging (SWA), best-validation checkpointing, and quantization audit.
 pub fn train_nnue(
     all_samples: [TrainSample],
     cfg: TrainConfig,
@@ -1234,7 +1272,8 @@ pub fn train_nnue(
         FloatNnue.new_seeded(cfg.seed)
     }
 
-    let init_val_loss = eval_dataset_loss(f, val_set, cfg.wdl_lambda)
+    let n_threads = if cfg.threads < 1 { 1 } else if cfg.threads > 10 { 10 } else { cfg.threads }
+    let init_val_loss = eval_dataset_loss_mt(f, val_set, cfg.wdl_lambda, n_threads)
     let best_val_loss = init_val_loss
     let best_q = quantize_float_nnue(f)
     let best_quant_mae_cp = measure_quant_mae_cp(f, best_q, val_set)
@@ -1245,7 +1284,6 @@ pub fn train_nnue(
     for i in 0..n_train { order.push(i) }
     let rng = cfg.seed ^ 0xA5A5_5A5A_1234_5678
     let bsize = if cfg.batch_size < 1 { 1 } else { cfg.batch_size }
-    let n_threads = if cfg.threads < 1 { 1 } else if cfg.threads > 10 { 10 } else { cfg.threads }
 
     let master_grad = BatchGrad.new(true)
     // Pre-allocate persistent worker gradient buffers ONCE outside epoch loop (zero per-batch allocations!)
@@ -1256,6 +1294,22 @@ pub fn train_nnue(
         }
     }
     let l1 = regicide.core.nnue.L1_SIZE
+
+    // Stochastic Weight Averaging (SWA) accumulators over final 30% cosine tail epochs
+    let swa_start = (cfg.epochs * 7) / 10
+    let swa_count: u64 = 0
+    let swa_sh: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.ft_shared.len() } else { 0 })
+    let swa_ft: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.ft_w.len() } else { 0 })
+    let swa_fb: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.ft_b.len() } else { 0 })
+    let swa_ow: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.out_w.len() } else { 0 })
+    let swa_ob: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.out_b.len() } else { 0 })
+    if cfg.use_swa {
+        for _ in 0..f.ft_shared.len() { swa_sh.push(0.0) }
+        for _ in 0..f.ft_w.len() { swa_ft.push(0.0) }
+        for _ in 0..f.ft_b.len() { swa_fb.push(0.0) }
+        for _ in 0..f.out_w.len() { swa_ow.push(0.0) }
+        for _ in 0..f.out_b.len() { swa_ob.push(0.0) }
+    }
 
     for epoch in 0..cfg.epochs {
         // Fisher-Yates shuffle of training indices per epoch
@@ -1336,11 +1390,57 @@ pub fn train_nnue(
         }
 
         final_train_loss = if n_train > 0 { epoch_loss_sum / n_train.to_f64() } else { 0.0 }
-        let vloss = eval_dataset_loss(f, val_set, cfg.wdl_lambda)
+        let vloss = eval_dataset_loss_mt(f, val_set, cfg.wdl_lambda, n_threads)
         if vloss <= best_val_loss {
             best_val_loss = vloss
             best_q = quantize_float_nnue(f)
             best_quant_mae_cp = measure_quant_mae_cp(f, best_q, val_set)
+        }
+        if cfg.use_swa && epoch >= swa_start {
+            let i0: u64 = 0
+            while i0 < f.ft_shared.len() {
+                let v = std.simd.f32x4.add(std.simd.f32x4.load_slice(swa_sh, i0), std.simd.f32x4.load_slice(f.ft_shared, i0))
+                std.simd.f32x4.store_slice(v, mut swa_sh, i0)
+                i0 += 4
+            }
+            let i1: u64 = 0
+            while i1 < f.ft_w.len() {
+                let v = std.simd.f32x4.add(std.simd.f32x4.load_slice(swa_ft, i1), std.simd.f32x4.load_slice(f.ft_w, i1))
+                std.simd.f32x4.store_slice(v, mut swa_ft, i1)
+                i1 += 4
+            }
+            for i in 0..f.ft_b.len() { swa_fb[i] += f.ft_b[i] }
+            for i in 0..f.out_w.len() { swa_ow[i] += f.out_w[i] }
+            for i in 0..f.out_b.len() { swa_ob[i] += f.out_b[i] }
+            swa_count += 1
+        }
+    }
+
+    let swa_val_loss = best_val_loss
+    let swa_selected = false
+    if cfg.use_swa && swa_count >= 2 {
+        let inv_swa = 1.0 / swa_count.to_f32()
+        let v_inv = std.simd.f32x4.splat(inv_swa)
+        let i0: u64 = 0
+        while i0 < f.ft_shared.len() {
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load_slice(swa_sh, i0), v_inv), mut f.ft_shared, i0)
+            i0 += 4
+        }
+        let i1: u64 = 0
+        while i1 < f.ft_w.len() {
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load_slice(swa_ft, i1), v_inv), mut f.ft_w, i1)
+            i1 += 4
+        }
+        for i in 0..f.ft_b.len() { f.ft_b[i] = swa_fb[i] * inv_swa }
+        for i in 0..f.out_w.len() { f.out_w[i] = swa_ow[i] * inv_swa }
+        for i in 0..f.out_b.len() { f.out_b[i] = swa_ob[i] * inv_swa }
+        refresh_eff_ft(mut f)
+        swa_val_loss = eval_dataset_loss_mt(f, val_set, cfg.wdl_lambda, n_threads)
+        if swa_val_loss <= best_val_loss {
+            best_val_loss = swa_val_loss
+            best_q = quantize_float_nnue(f)
+            best_quant_mae_cp = measure_quant_mae_cp(f, best_q, val_set)
+            swa_selected = true
         }
     }
 
@@ -1366,6 +1466,8 @@ pub fn train_nnue(
         val_samples: val_set.len(),
         init_val_loss,
         best_val_loss,
+        swa_val_loss,
+        swa_selected,
         final_train_loss,
         quant_mae_cp,
         checksum: csum,

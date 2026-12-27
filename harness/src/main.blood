@@ -234,13 +234,21 @@ priv fn run_match_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
         let flag = args[i]
         if flag == "--a" && i + 1 < args.len() { path_a = args[i + 1].clone(); i += 2 }
         else if flag == "--b" && i + 1 < args.len() { path_b = args[i + 1].clone(); i += 2 }
-        else if flag == "--a-name" && i + 1 < args.len() { name_a = args[i + 1].clone(); i += 2 }
-        else if flag == "--b-name" && i + 1 < args.len() { name_b = args[i + 1].clone(); i += 2 }
-        else if flag == "--a-opt" && i + 1 < args.len() {
+        else if (flag == "--a-name" || flag == "--name-a") && i + 1 < args.len() { name_a = args[i + 1].clone(); i += 2 }
+        else if (flag == "--b-name" || flag == "--name-b") && i + 1 < args.len() { name_b = args[i + 1].clone(); i += 2 }
+        else if (flag == "--a-opt" || flag == "--opt-a") && i + 1 < args.len() {
             if parse_opt_kv(args[i + 1]) is .Some(kv) { opts_a.push(kv) }
+            else {
+                std.sys.Stdio.eprintln("error: invalid option key=value: ${args[i + 1]}")
+                return 2
+            }
             i += 2
-        } else if flag == "--b-opt" && i + 1 < args.len() {
+        } else if (flag == "--b-opt" || flag == "--opt-b") && i + 1 < args.len() {
             if parse_opt_kv(args[i + 1]) is .Some(kv) { opts_b.push(kv) }
+            else {
+                std.sys.Stdio.eprintln("error: invalid option key=value: ${args[i + 1]}")
+                return 2
+            }
             i += 2
         } else if flag == "--pairs" && i + 1 < args.len() {
             if parse_u64_opt(args[i + 1]) is .Some(n) {
@@ -249,6 +257,10 @@ priv fn run_match_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
             i += 2
         } else if flag == "--tc" && i + 1 < args.len() {
             if parse_tc(args[i + 1]) is .Some(t) { tc = t }
+            else {
+                std.sys.Stdio.eprintln("error: invalid --tc ${args[i + 1]} (expected base_ms+inc_ms, e.g. 1500+40)")
+                return 2
+            }
             i += 2
         } else if flag == "--openings" && i + 1 < args.len() { openings_path = args[i + 1].clone(); i += 2 }
         else if flag == "--seed" && i + 1 < args.len() {
@@ -278,7 +290,8 @@ priv fn run_match_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
             }
             i += 2
         } else {
-            i += 1
+            std.sys.Stdio.eprintln("error: unknown match flag $flag")
+            return 2
         }
     }
 
@@ -353,7 +366,8 @@ priv fn run_datagen_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         } else if flag == "--out" && i + 1 < args.len() {
             out_path = args[i + 1].clone(); i += 2
         } else {
-            i += 1
+            std.sys.Stdio.eprintln("error: unknown datagen flag $flag")
+            return 2
         }
     }
 
@@ -433,7 +447,7 @@ priv fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         } else if flag == "--epochs" && i + 1 < args.len() {
             if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.epochs = v }
             i += 2
-        } else if flag == "--batch" && i + 1 < args.len() {
+        } else if (flag == "--batch" || flag == "--batch-size") && i + 1 < args.len() {
             if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.batch_size = v }
             i += 2
         } else if flag == "--threads" && i + 1 < args.len() {
@@ -442,20 +456,24 @@ priv fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         } else if flag == "--seed" && i + 1 < args.len() {
             if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.seed = v }
             i += 2
-        } else if flag == "--lr" && i + 1 < args.len() {
+        } else if (flag == "--lr" || flag == "--lr-start") && i + 1 < args.len() {
             if parse_f64_opt(args[i + 1]) is .Some(v) { cfg.lr_start = v.to_f32() }
             i += 2
         } else if flag == "--lr-end" && i + 1 < args.len() {
             if parse_f64_opt(args[i + 1]) is .Some(v) { cfg.lr_end = v.to_f32() }
             i += 2
-        } else if flag == "--lambda" && i + 1 < args.len() {
+        } else if (flag == "--lambda" || flag == "--wdl-lambda") && i + 1 < args.len() {
             if parse_f64_opt(args[i + 1]) is .Some(v) { cfg.wdl_lambda = v.to_f32() }
             i += 2
-        } else if flag == "--wd" && i + 1 < args.len() {
+        } else if (flag == "--wd" || flag == "--weight-decay") && i + 1 < args.len() {
             if parse_f64_opt(args[i + 1]) is .Some(v) { cfg.weight_decay = v.to_f32() }
             i += 2
-        } else {
+        } else if flag == "--no-swa" {
+            cfg.use_swa = false
             i += 1
+        } else {
+            std.sys.Stdio.eprintln("error: unknown train flag $flag")
+            return 2
         }
     }
 
@@ -514,8 +532,22 @@ priv fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         return 1
     }
 
-    let out = std.bytes.Bytes.with_capacity(384)
+    let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("=== Regicide NNUE Training Summary ===\n")
+    out.push_str("cfg: epochs=")
+    out.push_u64(cfg.epochs)
+    out.push_str(" batch=")
+    out.push_u64(cfg.batch_size)
+    out.push_str(" lr=")
+    out.push_str(fmt_f64_2(cfg.lr_start.to_f64() * 1000.0))
+    out.push_str("e-3->")
+    out.push_str(fmt_f64_2(cfg.lr_end.to_f64() * 1000.0))
+    out.push_str("e-3 lambda=")
+    out.push_str(fmt_f64_2(cfg.wdl_lambda.to_f64()))
+    out.push_str(" wd=")
+    out.push_str(fmt_f64_2(cfg.weight_decay.to_f64() * 10000.0))
+    out.push_str("e-4 swa=")
+    out.push_str(if cfg.use_swa { "on\n" } else { "off\n" })
     out.push_str("train=")
     out.push_u64(rep.train_samples)
     out.push_str(" val=")
@@ -524,7 +556,9 @@ priv fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     out.push_str(fmt_f64_2(rep.init_val_loss * 1000.0))
     out.push_str("e-3 best_val_loss=")
     out.push_str(fmt_f64_2(rep.best_val_loss * 1000.0))
-    out.push_str("e-3 final_train_loss=")
+    out.push_str("e-3 swa_val_loss=")
+    out.push_str(fmt_f64_2(rep.swa_val_loss * 1000.0))
+    out.push_str(if rep.swa_selected { "e-3(SWA) final_train_loss=" } else { "e-3 final_train_loss=" })
     out.push_str(fmt_f64_2(rep.final_train_loss * 1000.0))
     out.push_str("e-3\nquant_mae_cp=")
     out.push_str(fmt_f64_2(rep.quant_mae_cp))
