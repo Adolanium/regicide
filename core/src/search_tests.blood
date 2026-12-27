@@ -304,6 +304,13 @@ test "injectable clock enforces hard deadline and stability time scaling stays b
     assert adj_drop > soft
     let adj_stable = adjust_soft_deadline_ns(start, soft, hard, 9, 6, 0)
     assert adj_stable < soft
+
+    // Verify cumulative root-node-fraction TM shrinks on forced moves, expands on contested moves, and stays <= hard
+    let adj_easy = adjust_soft_deadline_node_tm_ns(start, soft, hard, 9, 6, 0, 90)
+    let adj_hard = adjust_soft_deadline_node_tm_ns(start, soft, hard, 9, 0, 0, 15)
+    assert adj_easy < adj_stable
+    assert adj_hard > soft
+    assert adj_hard <= hard
 }
 
 test "complete timed self-play game with zero illegal moves" {

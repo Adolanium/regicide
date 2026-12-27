@@ -49,7 +49,7 @@ pub struct SearchLimits {
     pub movestogo: u64 = 0
     pub infinite: bool = false
     pub has_clock: bool = false
-    pub move_overhead_ms: u64 = 15
+    pub move_overhead_ms: u64 = 20
 }
 
 /// Snapshot emitted after each completed iterative-deepening iteration.
@@ -184,6 +184,7 @@ pub struct SearchState {
     pub prev_piece: [u8; 128]        // colored piece (0..11) moved to reach ply
     pub eval_stack: [i32; 128]       // static eval per ply for `improving` detection
     pub lmr_table: Vec<u8>           // [64 * 64] Blood-derived logarithmic LMR base reductions
+    pub root_move_nodes: Vec<u64>    // [4096] cumulative nodes per root (from, to) for node-TM
     // Neural evaluation state (pre-allocated accumulator stack + optional loaded RNUE network)
     pub nnue_stack: regicide.core.nnue.NnueStack
     pub nnue_net: Option<regicide.core.nnue.NnueNetwork>
@@ -248,6 +249,10 @@ pub fn SearchState.new() -> SearchState {
             }
         }
     }
+    let root_move_nodes: Vec<u64> = Vec.with_capacity(4096)
+    for _ in 0..4096 {
+        root_move_nodes.push(0)
+    }
     SearchState {
         nodes: 0,
         seldepth: 0,
@@ -275,6 +280,7 @@ pub fn SearchState.new() -> SearchState {
         prev_piece: [regicide.core.types.EMPTY; 128],
         eval_stack: [regicide.core.types.SCORE_NONE; 128],
         lmr_table,
+        root_move_nodes,
         nnue_stack: regicide.core.nnue.NnueStack.new(),
         nnue_net: .None,
         fh_first: 0,
@@ -396,6 +402,50 @@ pub fn adjust_soft_deadline_ns(
         scale_pct = 135
     }
     let adjusted = start_ns + (base_dur * scale_pct) / 100
+    if adjusted > hard_deadline_ns { hard_deadline_ns } else { adjusted }
+}
+
+/// Cumulative root-node-fraction modulated soft deadline (clamped `[55%, 180%]` and `<= hard_deadline_ns`).
+pub fn adjust_soft_deadline_node_tm_ns(
+    start_ns: u64,
+    base_soft_ns: u64,
+    hard_deadline_ns: u64,
+    depth: u32,
+    stable_depths: u32,
+    score_drop: i32,
+    best_node_frac_pct: u64
+) -> u64 {
+    if base_soft_ns == 0 || hard_deadline_ns == 0 || base_soft_ns >= hard_deadline_ns {
+        return base_soft_ns
+    }
+    let base_dur = if base_soft_ns > start_ns { base_soft_ns - start_ns } else { 0 }
+    let scale_pct: u64 = 100
+    if depth >= 7 && stable_depths >= 5 && score_drop < 15 {
+        scale_pct = 72
+    } else if depth >= 6 && stable_depths >= 3 && score_drop < 15 {
+        scale_pct = 86
+    }
+    if score_drop >= 60 {
+        scale_pct = 175
+    } else if score_drop >= 30 {
+        scale_pct = 140
+    } else if depth >= 6 && stable_depths == 0 {
+        scale_pct = 135
+    }
+    let final_pct = if depth >= 7 && score_drop < 30 {
+        let node_pct = if best_node_frac_pct >= 85 {
+            60u64
+        } else if best_node_frac_pct <= 20 {
+            130u64
+        } else {
+            145u64 - best_node_frac_pct
+        }
+        let comb = (scale_pct * node_pct) / 100
+        if comb < 55 { 55u64 } else if comb > 180 { 180u64 } else { comb }
+    } else {
+        scale_pct
+    }
+    let adjusted = start_ns + (base_dur * final_pct) / 100
     if adjusted > hard_deadline_ns { hard_deadline_ns } else { adjusted }
 }
 
@@ -975,8 +1025,8 @@ priv fn record_cutoff_heuristics(
 ) {
     let kbase = ply * 2
     let d_i = depth.to_i32()
-    let raw_bonus = d_i * d_i * 16
-    let bonus = if raw_bonus > 2000 { 2000 } else { raw_bonus }
+    let raw_bonus = d_i * 240 - 160
+    let bonus = if raw_bonus > 2200 { 2200 } else if raw_bonus < 64 { 64 } else { raw_bonus }
     if is_quiet && st.cfg.use_ordering_heuristics {
         if st.killers[kbase] != mv {
             st.killers[kbase + 1] = st.killers[kbase]
@@ -1119,9 +1169,9 @@ priv fn pvs(
 
     if !is_singular_search {
         // 1. Reverse Futility Pruning (Static Null Move)
-        if st.cfg.use_rfp && !is_pv && !in_check && depth <= 7
+        if st.cfg.use_rfp && !is_pv && !in_check && depth <= 8
             && beta > -regicide.core.types.SCORE_MATE_BOUND && beta < regicide.core.types.SCORE_MATE_BOUND {
-            let rfp_margin = 85 * depth.to_i32() - (if improving { 20 } else { 0 })
+            let rfp_margin = 75 * depth.to_i32() - (if improving { 20 } else { 0 })
             if eval - rfp_margin >= beta {
                 return eval
             }
@@ -1146,7 +1196,7 @@ priv fn pvs(
             && b.has_non_pawn_material(b.side) {
             let bonus_r = (eval - beta) / 200
             let clamped_bonus = if bonus_r > 3 { 3 } else if bonus_r < 0 { 0 } else { bonus_r }
-            let r: u32 = 3 + depth / 4 + clamped_bonus.to_u32()
+            let r: u32 = 3 + depth / 3 + clamped_bonus.to_u32()
             let next_d: u32 = if depth > 1 + r { depth - 1 - r } else { 0 }
 
             if ply + 1 < regicide.core.types.MAX_PLY {
@@ -1253,8 +1303,8 @@ priv fn pvs(
                 st.fh_total += 1
                 st.fh_first += 1
                 let d_i = depth.to_i32()
-                let raw_bonus = d_i * d_i * 16
-                let bonus = if raw_bonus > 2000 { 2000 } else { raw_bonus }
+                let raw_bonus = d_i * 240 - 160
+                let bonus = if raw_bonus > 2200 { 2200 } else if raw_bonus < 64 { 64 } else { raw_bonus }
                 if is_quiet && st.cfg.use_ordering_heuristics {
                     if st.killers[kbase] != tt_move {
                         st.killers[kbase + 1] = st.killers[kbase]
@@ -1502,9 +1552,14 @@ priv fn pvs(
             }
             if s_sc < s_beta {
                 move_ext = 1
+                if !is_pv && s_sc < s_beta - 25 && next_ext_count + 2 <= MAX_EXTENSIONS {
+                    move_ext = 2
+                }
             } else if s_beta >= beta {
                 return s_beta
             } else if tt_score >= beta {
+                move_ext = -1
+            } else if cut_node {
                 move_ext = -1
             }
         }
@@ -1573,14 +1628,18 @@ priv fn pvs(
         } else {
             // Late Move Reductions (LMR) — `tt_pv`-aware, never reduce direct checking moves
             let reduction: i32 = 0
-            if st.cfg.use_lmr && depth >= 3 && !gives_check && moves_searched >= (if is_pv { 4 } else { 2 })
+            if st.cfg.use_lmr && depth >= 3 && !gives_check && moves_searched >= (if is_pv { 3 } else { 1 })
                 && (is_quiet || mv_score < 0) {
                 let d_idx = if depth > 63 { 63u64 } else { depth.to_u64() }
                 let m_idx = if moves_searched > 63 { 63u64 } else { moves_searched }
                 reduction = st.lmr_table[d_idx * 64 + m_idx].to_i32()
-                if is_pv { reduction -= 1 }
+                if tt_pv { reduction -= 1 }
                 if !improving { reduction += 1 }
                 if st.cfg.use_cut_node_lmr && cut_node { reduction += 1 }
+                if !tt_pv && is_quiet && tt_move != regicide.core.types.MOVE_NONE
+                    && regicide.core.types.move_is_capture(tt_move) {
+                    reduction += 1
+                }
                 if in_check { reduction -= 1 }
                 if is_special_quiet { reduction -= 1 }
                 if is_quiet {
@@ -1755,6 +1814,7 @@ priv fn search_root_window(
         st.prev_move[1] = mv
         st.prev_piece[1] = moving_piece
 
+        let nodes_before = st.nodes
         if st.cfg.use_nnue { st.nnue_stack.push_move(b, mv, 0) }
         b.make_move(t, mv)
         let sc: i32 = 0
@@ -1767,6 +1827,8 @@ priv fn search_root_window(
             }
         }
         b.unmake_move()
+        let rkey = regicide.core.types.move_from(mv).to_u64() * 64 + regicide.core.types.move_to(mv).to_u64()
+        st.root_move_nodes[rkey] += st.nodes - nodes_before
 
         if st.stopped {
             return (iter_best_score, iter_best_move, searched_any)
@@ -1838,6 +1900,11 @@ priv fn search_worker(
     }
 
     let root_moves = build_root_moves(b, t, search_moves)
+    for ri in 0..root_moves.count {
+        let rm = root_moves.moves[ri]
+        let rk = regicide.core.types.move_from(rm).to_u64() * 64 + regicide.core.types.move_to(rm).to_u64()
+        st.root_move_nodes[rk] = 0
+    }
     if root_moves.count == 0 {
         let now_end = SearchClock.now_ns()
         let elapsed_ms = if now_end >= start_ns { (now_end - start_ns) / 1_000_000 } else { 0 }
@@ -1981,10 +2048,12 @@ priv fn search_worker(
         best_score = iter_score
         completed_depth = depth
 
-        // Modulate soft deadline based on stability & score drop (main thread only; never exceeding hard deadline)
+        // Modulate soft deadline based on stability, score drop & cumulative root-move node fraction
         if thread_id == 0 && limits.has_clock && limits.movetime_ms == 0 && !limits.infinite {
-            st.soft_deadline_ns = adjust_soft_deadline_ns(
-                start_ns, st.base_soft_ns, st.hard_deadline_ns, depth, stable_depths, score_drop
+            let bkey = regicide.core.types.move_from(best_move).to_u64() * 64 + regicide.core.types.move_to(best_move).to_u64()
+            let best_frac_pct = if st.nodes > 0 { (st.root_move_nodes[bkey] * 100) / st.nodes } else { 50u64 }
+            st.soft_deadline_ns = adjust_soft_deadline_node_tm_ns(
+                start_ns, st.base_soft_ns, st.hard_deadline_ns, depth, stable_depths, score_drop, best_frac_pct
             )
         }
 
