@@ -836,12 +836,18 @@ priv fn qsearch(
     let alpha = alpha_in
     let tt_move = regicide.core.types.MOVE_NONE
     let tt_eval = regicide.core.types.SCORE_NONE
+    let tt_score: i32 = 0
+    let tt_bound = regicide.core.tt.BOUND_NONE
+    let tt_hit_flag = false
     let safe_tt_cutoff = b.halfmove < 80
     if st.cfg.use_tt {
         let hit = tt.probe(b.hash, ply)
         if hit.found {
+            tt_hit_flag = true
             tt_move = hit.best_move
             tt_eval = hit.static_eval
+            tt_score = hit.score
+            tt_bound = hit.bound
             if safe_tt_cutoff {
                 if hit.bound == regicide.core.tt.BOUND_EXACT {
                     return hit.score
@@ -868,6 +874,13 @@ priv fn qsearch(
         }
         static_eval = raw_stand
         let stand_pat = apply_corrhist(b, st, raw_stand)
+        if tt_hit_flag {
+            if tt_bound == regicide.core.tt.BOUND_EXACT
+                || (tt_bound == regicide.core.tt.BOUND_LOWER && tt_score > stand_pat)
+                || (tt_bound == regicide.core.tt.BOUND_UPPER && tt_score < stand_pat) {
+                stand_pat = tt_score
+            }
+        }
         if stand_pat >= beta {
             return stand_pat
         }
@@ -1024,11 +1037,12 @@ priv fn record_cutoff_heuristics(
     cap_tried_piece: [u8; 32],
     cap_tried_to: [u8; 32],
     cap_tried_vic: [u8; 32],
-    cap_count: u64
+    cap_count: u64,
+    bonus_boost: bool
 ) {
     let kbase = ply * 2
     let d_i = depth.to_i32()
-    let raw_bonus = d_i * 240 - 160
+    let raw_bonus = d_i * 240 - 160 + (if bonus_boost { 180 } else { 0 })
     let bonus = if raw_bonus > 2200 { 2200 } else if raw_bonus < 64 { 64 } else { raw_bonus }
     if is_quiet && st.cfg.use_ordering_heuristics {
         if st.killers[kbase] != mv {
@@ -1069,7 +1083,7 @@ priv fn pvs(
     depth_in: u32,
     ply: u64,
     alpha_in: i32,
-    beta: i32,
+    beta_in: i32,
     is_pv: bool,
     can_null: bool,
     ext_count: u32,
@@ -1101,12 +1115,23 @@ priv fn pvs(
     }
 
     if depth == 0 {
-        return qsearch(mut b, t, tt, net_opt, mut st, stop_flag, ply, alpha_in, beta)
+        return qsearch(mut b, t, tt, net_opt, mut st, stop_flag, ply, alpha_in, beta_in)
     }
 
     st.nodes += 1
     let orig_alpha = alpha_in
     let alpha = alpha_in
+    let beta = beta_in
+    // Mate-distance pruning: never search lines worse than an already-found shorter mate
+    if ply > 0 {
+        let mate_alpha = -(regicide.core.types.SCORE_MATE - ply.to_i32())
+        let mate_beta = regicide.core.types.SCORE_MATE - ply.to_i32() - 1
+        if mate_alpha > alpha { alpha = mate_alpha }
+        if mate_beta < beta { beta = mate_beta }
+        if alpha >= beta {
+            return alpha
+        }
+    }
     let tt_move = regicide.core.types.MOVE_NONE
     let tt_eval = regicide.core.types.SCORE_NONE
     let tt_score: i32 = 0
@@ -1165,16 +1190,18 @@ priv fn pvs(
         st.eval_stack[ply] = corrected
         if ply >= 2 && st.eval_stack[ply - 2] != regicide.core.types.SCORE_NONE {
             improving = corrected > st.eval_stack[ply - 2]
+        } else if ply >= 4 && st.eval_stack[ply - 4] != regicide.core.types.SCORE_NONE {
+            improving = corrected > st.eval_stack[ply - 4]
         }
     } else {
         st.eval_stack[ply] = regicide.core.types.SCORE_NONE
     }
 
     if !is_singular_search {
-        // 1. Reverse Futility Pruning (Static Null Move)
+        // 1. Reverse Futility Pruning (Depth-scaled improving margin)
         if st.cfg.use_rfp && !is_pv && !in_check && depth <= 8
             && beta > -regicide.core.types.SCORE_MATE_BOUND && beta < regicide.core.types.SCORE_MATE_BOUND {
-            let rfp_margin = 75 * depth.to_i32() - (if improving { 20 } else { 0 })
+            let rfp_margin = (if improving { 65 } else { 85 }) * depth.to_i32()
             if eval - rfp_margin >= beta {
                 return eval
             }
@@ -1193,7 +1220,7 @@ priv fn pvs(
             }
         }
 
-        // 3. Guarded Null Move Pruning (with non-pawn zugzwang protection + high-depth verification)
+        // 3. Guarded Null Move Pruning (with non-pawn zugzwang protection, TT-upper guard & high-depth verification)
         if st.cfg.use_nmp && !is_pv && !in_check && can_null && depth >= 3
             && eval >= beta && beta > -regicide.core.types.SCORE_MATE_BOUND
             && b.has_non_pawn_material(b.side) {
@@ -1201,28 +1228,31 @@ priv fn pvs(
             let clamped_bonus = if bonus_r > 3 { 3 } else if bonus_r < 0 { 0 } else { bonus_r }
             let r: u32 = 3 + depth / 3 + clamped_bonus.to_u32()
             let next_d: u32 = if depth > 1 + r { depth - 1 - r } else { 0 }
-
-            if ply + 1 < regicide.core.types.MAX_PLY {
-                st.prev_move[ply + 1] = regicide.core.types.MOVE_NONE
-                st.prev_piece[ply + 1] = regicide.core.types.EMPTY
-            }
-            if st.cfg.use_nnue { st.nnue_stack.push_null(b, ply) }
-            b.make_null_move(t)
-            let nsc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, next_d, ply + 1, -beta, -beta + 1, false, false, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
-            b.unmake_null_move()
-            if st.stopped {
-                return 0
-            }
-            if nsc >= beta {
-                let ret_sc = if nsc > regicide.core.types.SCORE_MATE_BOUND { beta } else { nsc }
-                if depth >= 12 {
-                    let vsc = pvs(mut b, t, tt, net_opt, mut st, stop_flag, next_d, ply, beta - 1, beta, false, false, next_ext_count, regicide.core.types.MOVE_NONE, false)
-                    if st.stopped { return 0 }
-                    if vsc >= beta {
+            let tt_blocks_nmp = tt_hit_flag && tt_bound == regicide.core.tt.BOUND_UPPER
+                && tt_score < beta && tt_depth >= next_d
+            if !tt_blocks_nmp {
+                if ply + 1 < regicide.core.types.MAX_PLY {
+                    st.prev_move[ply + 1] = regicide.core.types.MOVE_NONE
+                    st.prev_piece[ply + 1] = regicide.core.types.EMPTY
+                }
+                if st.cfg.use_nnue { st.nnue_stack.push_null(b, ply) }
+                b.make_null_move(t)
+                let nsc = -pvs(mut b, t, tt, net_opt, mut st, stop_flag, next_d, ply + 1, -beta, -beta + 1, false, false, next_ext_count, regicide.core.types.MOVE_NONE, !cut_node)
+                b.unmake_null_move()
+                if st.stopped {
+                    return 0
+                }
+                if nsc >= beta {
+                    let ret_sc = if nsc > regicide.core.types.SCORE_MATE_BOUND { beta } else { nsc }
+                    if depth >= 12 {
+                        let vsc = pvs(mut b, t, tt, net_opt, mut st, stop_flag, next_d, ply, beta - 1, beta, false, false, next_ext_count, regicide.core.types.MOVE_NONE, false)
+                        if st.stopped { return 0 }
+                        if vsc >= beta {
+                            return ret_sc
+                        }
+                    } else {
                         return ret_sc
                     }
-                } else {
-                    return ret_sc
                 }
             }
         }
@@ -1709,10 +1739,12 @@ priv fn pvs(
                     if moves_searched == 1 {
                         st.fh_first += 1
                     }
+                    let eval_boost = !in_check && eval <= orig_alpha
                     record_cutoff_heuristics(
                         b, mut st, mv, depth, ply, is_quiet, is_cap, moving_piece, moving_pt, vic_pt,
                         quiet_tried, quiet_pts, quiet_count,
-                        cap_tried_piece, cap_tried_to, cap_tried_vic, cap_count
+                        cap_tried_piece, cap_tried_to, cap_tried_vic, cap_count,
+                        eval_boost
                     )
                     break
                 }
@@ -1815,7 +1847,16 @@ priv fn search_root_window(
 ) -> (i32, u32, bool) needs { SearchClock } {
     let scores: [i32; 256] = [0; 256]
     for i in 0..root_moves.count {
-        scores[i] = score_move_full(b, t, st, root_moves.moves[i], prev_best, 0, regicide.core.types.MOVE_NONE)
+        let rm = root_moves.moves[i]
+        let base_sc = score_move_full(b, t, st, rm, prev_best, 0, regicide.core.types.MOVE_NONE)
+        if rm != prev_best && depth >= 4 {
+            let rk = regicide.core.types.move_from(rm).to_u64() * 64 + regicide.core.types.move_to(rm).to_u64()
+            let n_bonus = st.root_move_nodes[rk] / 64
+            let capped: i32 = if n_bonus > 400000 { 400000 } else { n_bonus.to_i32() }
+            scores[i] = base_sc + capped
+        } else {
+            scores[i] = base_sc
+        }
     }
 
     st.pv_len[0] = 0
@@ -1967,6 +2008,10 @@ priv fn search_worker(
     } else {
         limits.max_depth
     }
+    // Single legal move clock saver: stop after depth 4 in timed games to bank 100% of clock for real choices
+    if thread_id == 0 && root_moves.count == 1 && limits.has_clock && limits.movetime_ms == 0 && !limits.infinite && max_d > 4 {
+        max_d = 4u32
+    }
 
     let depth: u32 = if thread_id > 0 && max_d > 1 { 1u32 + (thread_id & 1).to_u32() } else { 1u32 }
     while depth <= max_d {
@@ -2026,7 +2071,7 @@ priv fn search_worker(
                 } else {
                     next_a
                 }
-                delta = delta * 2
+                delta = delta + delta / 2 + 5
             } else if sc >= asp_beta {
                 st.aspiration_researches += 1
                 let next_b = asp_beta + delta
@@ -2035,7 +2080,7 @@ priv fn search_worker(
                 } else {
                     next_b
                 }
-                delta = delta * 2
+                delta = delta + delta / 2 + 5
             } else {
                 break
             }
@@ -2064,6 +2109,10 @@ priv fn search_worker(
         best_move = iter_move
         best_score = iter_score
         completed_depth = depth
+        if st.cfg.use_tt && b.halfmove < 80 {
+            let d8: u8 = if depth > 255 { 255 } else { depth.to_u8() }
+            tt.store(b.hash, best_move, best_score, st.eval_stack[0], d8, regicide.core.tt.BOUND_EXACT, 0, true)
+        }
 
         // Modulate soft deadline based on stability, score drop & cumulative root-move node fraction
         if thread_id == 0 && limits.has_clock && limits.movetime_ms == 0 && !limits.infinite {
