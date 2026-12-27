@@ -81,5 +81,20 @@ test "rdata binary round trip deduplication and tiny 32-position overfit test wi
         assert ok_rnue
         assert rep.best_val_loss < rep.init_val_loss * 0.1
         assert rep.quant_mae_cp < 5.0
+
+        // Verify zero-alloc multi-threaded persistent-worker trainer path (`threads=4`) produces bit-clean loss drop
+        let cfg_mt = TrainConfig {
+            epochs: 12,
+            batch_size: 32,
+            lr_start: 0.008,
+            lr_end: 0.001,
+            wdl_lambda: 0.25,
+            weight_decay: 0.001,
+            threads: 4,
+            seed: 13,
+        }
+        let (_, rep_mt) = train_nnue(unique, cfg_mt, .None)
+        assert rep_mt.best_val_loss < rep_mt.init_val_loss * 0.4
+        assert rep_mt.quant_mae_cp < 6.0
     } }
 }

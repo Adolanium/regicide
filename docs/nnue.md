@@ -79,17 +79,32 @@ Little-endian, exact total size `3,154,528` bytes:
 
 ## 4. Training Pipeline & Provenance (100% Blood)
 
-All self-play data generation (`harness.train.run_datagen`), Zobrist deduplication, game-ID 95/5 train/val splitting, virtual feature factorization (`ft_shared[768*256] + ft_w[6144*256]`, merged losslessly on export), damped sparse-bucket `f32x4` FMA AdamW optimization, quantization MAE verification, and `.rnue` serialization are implemented in 100% pure Blood in `harness/src/train.blood`.
+All self-play data generation (`harness.train.run_datagen`, up to 10 cores, `max_depth=24` endgame search cap), Zobrist deduplication, game-ID 95/5 train/val splitting, virtual feature factorization (`ft_shared[768*256] + ft_w[6144*256]`, cached in `eff_ft` for 50% lower forward bandwidth and folded once per mini-batch via exact linearity for 50% lower backward bandwidth), persistent pre-allocated 10-core worker gradient buffers (`par_for_chunks_mut`, zero per-batch allocations, `~618,000` positions/sec on Apple M4), damped sparse-bucket `f32x4` FMA AdamW optimization, quantization MAE verification, and `.rnue` serialization are implemented in 100% pure Blood in `harness/src/train.blood`.
 
-### 4.1 Datasets Generated (Apple M4, 8 threads)
+### 4.1 Datasets Generated (Apple M4, 8–10 threads)
 
 | Dataset | Generator | Games | Unique Pos | W / D / B | Wall Time | SHA-256 (prefix) |
 |---|---|---:|---:|---|---:|---|
 | `gen0_15k.rdata` | M5.2 Classical, 5k nodes/mv, 8 random plies | 15,000 | 967,651 | — | ~210s | `c8890611b18a` |
 | `gen0_bal_20k.rdata` | M5.2 Classical, 6k nodes/mv, 2–4 plies, `\|d4\|<=250` | 20,000 | 1,515,727 | 8126 / 5290 / 6584 | 347s | `cc54dc8e4e09` |
 | `gen1_bal_20k.rdata` | M6 Gen 0 NNUE, 8k nodes/mv, 2–4 plies, `\|d4\|<=250` | 20,000 | 1,560,644 | 7340 / 6644 / 6016 | 976s | `479714fe1c33` |
+| `gen2_m71_24k.rdata` | M7.1 + Gen 1 NNUE, 10k nodes/mv, 2–4 plies, 8T | 24,000 | 1,889,758 | 8907 / 8101 / 6992 | 1,306s | `0ae719ab7e81` |
+| `gen3_m8_32k.rdata` | M7.1 + Gen 2 NNUE (`+81 Elo`), 12k nodes/mv, `d<=24`, 10T | 32,000 | 2,458,553 | 11824 / 10596 / 9580 | 2,112s | `01153e34f5b6` |
 
-### 4.2 Model Lineage & Match Validation (Apple M4, 1T, `0` incidents)
+### 4.2 M8 Controlled 4-Architecture Ablation (Identical `5.91M` Gen 0–2 Corpus, Apple M4 PGO)
+
+Before committing to a larger network format, four complete architectures were implemented in 100% Blood NEON, verified bit-exact with `i64` scalar oracles, trained on the exact same `5,912,800`-position 4-shard corpus, PGO-compiled, and matched head-to-head at equal time (`1.5+0.04`, `Hash=16`):
+
+| Architecture | Params | Size | `simd_forward_ns` | 1T M4 PGO NPS | `best_val_loss` | `final_train_loss` | Measured Elo vs M7.1 (`0` incidents) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`RNUE0001` (`8×768 -> 256 SCReLU -> 8`)** | **`1.58M`** | **`3.01 MiB`** | **`28 ns`** | **`4.54 MNPS`** | `1.81e-3` | `1.17e-3` | **`+81.06 Elo` `[+14.81, +153.75]` (`20/19/9`) — WINNER** |
+| `SCReLU-512` (`8×768 -> 512 SCReLU -> 8`) | `3.15M` | `6.02 MiB` | `65 ns` | `3.60 MNPS` | `1.84e-3` | `0.95e-3` | `~+22.6 Elo` (`6/28/14`, `-58.45` vs `RNUE0001-Gen2`) |
+| `Deep-SDOT` (`256 -> 16 -> 32 -> 1` + Skip) | `1.65M` | `3.08 MiB` | `136 ns` | `2.85 MNPS` | **`1.77e-3`** | `1.09e-3` | `~-1.9 Elo` (`12/25/27`, `-82.97` vs `RNUE0001-Gen2`) |
+| `Pairwise-768` (`12×768 -> 768 Pairwise -> 8`) | `7.08M` | `13.51 MiB` | `60 ns` | `2.75 MNPS` | `1.99e-3` | `0.90e-3` | `-10.86 Elo` (`17/28/19`, `-92` vs `RNUE0001-Gen2`) |
+
+**Key scientific finding:** At `5.91M` positions, widening the sparse input layer (`L1=256 -> 512 -> 768`) monotonically increased validation loss (`1.81e-3 -> 1.84e-3 -> 1.99e-3`) while costing `-21%` to `-39%` NPS. Adding a deep 3-layer `i8x16.sdot` MLP head broke through validation loss (`1.77e-3`), proving depth improves fit, but its `-37%` NPS cost outweighed the eval gain at equal time. Keeping `RNUE0001` (`28 ns` forward, `4.54 MNPS`) and scaling pure high-depth NNUE self-play data delivered the largest verified Elo gains (`+124.50 Elo` over M7.1).
+
+### 4.3 Model Lineage & Match Validation (Apple M4, 1T, `0` incidents)
 
 | Network | Corpus | Key Settings | Best Val Loss | Quant MAE | Match Validation (`1.5+0.04`, `Hash=16`) | SHA-256 (prefix) |
 |---|---|---|---:|---:|---|---|
@@ -100,14 +115,23 @@ All self-play data generation (`harness.train.run_datagen`), Zobrist deduplicati
 | `regicide_gen0_25m_l08.rnue` | `gen0_bal_20k + gen0_15k` (2.48M) | Calibrated `lambda=0.08`, 25 ep, 132s | `1.76e-3` | `8.41 cp` | **`26/9/5`** (`76.25%`, **`+202.63 Elo`** `[+104.23, +345.05]`) vs M5.2 | `4ca32e05169d` |
 | `regicide_gen1_pure.rnue` | `gen1_bal_20k` (1.56M) | Pure Gen 1, `lambda=0.15`, 30 ep, 100s | `3.41e-3` | `7.87 cp` | `12/10/18` (`-52.51 Elo`) vs Gen0-25M | Retired |
 | `regicide_gen1_mix.rnue` | `gen1_bal_20k + gen0_bal_20k` (3.08M) | `lambda=0.12`, 25 ep, 163s | `2.57e-3` | `7.45 cp` | `11/19/10` (`+8.69 Elo`, 47.5% draws) vs Gen0-25M | Retired |
-| **`data/regicide.rnue`** (`gen1_4m_l06`) | **All 3 shards (`4.04M`)** | **Calibrated `lambda=0.06`, 25 ep, 245s** | **`1.81e-3`** | **`4.66 cp`** | **`21/21/6`** (`65.63%`, **`+112.33 Elo`** `[+44.60, +189.61]`) vs Gen0-25M (**`~+315 Elo`** vs M5.2) | **`ee3594df9667`** |
+| `regicide_gen1_4m_l06.rnue` | Gen 0–1 (3 shards, `4.04M`) | Calibrated `lambda=0.06`, 25 ep, 245s | `1.81e-3` | `4.66 cp` | **`21/21/6`** (`65.63%`, **`+112.33 Elo`** `[+44.60, +189.61]`) vs Gen0-25M | `ee3594df9667` |
+| `regicide_rnue1_gen2_all.rnue` | Gen 0–2 (4 shards, `5.91M`) | `lambda=0.06`, 24 ep, 242s | `1.81e-3` | `5.83 cp` | **`20/19/9`** (`61.46%`, **`+81.06 Elo`** `[+14.81, +153.75]`) vs M7.1 | `a6d26c7241f7` |
+| `regicide_rnue1_gen3_all.rnue` | Gen 0–3 (5 shards, `8.35M`) | 10-core zero-alloc trainer, `lambda=0.06`, 32 ep, 415s | `1.84e-3` | `5.59 cp` | `17/18/13` (`54.17%`, `+29.02 Elo`) vs Gen2-All | Retired |
+| `regicide_rnue1_gen3_ft.rnue` | Pretrain `8.35M` -> FT `4.34M` (`gen2+gen3`) | 12 ep FT `lr=0.0006->2e-5`, 89s | `1.79e-3` | `5.56 cp` | `14/22/12` (`52.08%`, `+14.48 Elo`) vs Gen2-All | Retired |
+| `regicide_rnue1_gen3_pure_l12.rnue` | Pure NNUE `gen1+gen2+gen3` (`5.94M`) | `lambda=0.12`, 40 ep, 364s | `2.46e-3` | `5.79 cp` | `13/17/18` (`-36.32 Elo`) vs Gen3-Pure (`lambda=0.06`) | Retired |
+| **`data/regicide.rnue`** (`gen3_pure`) | **Pure NNUE `gen1+gen2+gen3` (`5.94M`)** | **10-core zero-alloc trainer, `lambda=0.06`, `wd=1.5e-4`, 28 ep, 244s** | **`1.87e-3`** | **`7.20 cp`** | **`29/28/7`** (`67.19%`, `penta=[0,3,9,15,5]`, **`+124.50 Elo`** `[+66.43, +190.20]`) vs M7.1 (**`+43.66 Elo`** vs Gen2-All) | **`f793fe295d1c`** |
 
-### 4.3 M4 Micro-Benchmarks & Search Throughput
+### 4.4 M4 Micro-Benchmarks, Search Throughput & Stockfish 19 Diagnostics
 
 - **`./regicide --bench-nnue` (Kiwipete, M4 NEON, bit-exact match with scalar oracle):**
   - `simd_forward_only_ns = 28 ns` (`35.7M` evals/sec, **2.1× faster than `eval_classical` at `59 ns`**, `ipc = 6.67`, verified ARM64 `smax.8h`/`smin.8h`/`mul.8h`/`smull`/`addp.4s`, zero inner-loop bounds traps).
-  - `inc_make_eval_unmake_ns = 93 ns` | `cold_refresh_both_ns = 339 ns` | `scalar_full_oracle_ns = 1,527 ns`.
-- **`./regicide --eval-file data/regicide.rnue --bench 10 3` (16-position multi-phase suite, 1T, `Hash=16`):**
-  - `928,343` deterministic nodes (16% fewer nodes than Classical's `1,104,639`), `median_ms = 284 ms` (`spread [284, 287]`), **`median_nps = 3,264,126`** (vs `4.61 MNPS` Classical and `1.25 MNPS` Stockfish 19).
-- **Stockfish 19 Diagnostic (`5+0.1`, 3 pairs / 6 games, 1T, `Hash=256`, `--confirm`):**
-  - **`0/1/5`** (`8.33%` `[0.00%, 44.19%]`, `penta=[2,1,0,0,0]`, `-416.56 Elo` `[-inf, -40.56]`, `0` time losses, `0` incidents). First draw against full-strength Stockfish 19 in Game 1.1 (`177` plies / `89` moves to bare kings `K vs K`).
+  - `inc_make_eval_unmake_ns = 74 ns` (4-bank zero-`_memcpy` `NnueStack`) | `cold_refresh_both_ns = 38 ns` (warm Finny hit) | `scalar_full_oracle_ns = 1,560 ns`.
+- **M8 Search Benchmarks (`./regicide`, Apple M4 PGO, `data/regicide.rnue`, 16 positions):**
+  - **1T d14 (`Hash=64`):** `7,396,888` nodes in `2,269 ms` (`3.26 MNPS`)
+  - **4T d14 (`Hash=64`):** `13,288,242` nodes in `1,218 ms` (`10.91 MNPS`)
+  - **8T d14 (`Hash=64`):** `15,647,468` nodes in **`777 ms`** (**`20.12 MNPS`**, `2.92×` TTD speedup over 1T)
+- **Stockfish 19 Diagnostics (`5+0.1`, `Hash=256`, `--confirm`):**
+  - **M6 Gen 1 (1T, 3p/6g):** **`0/1/5`** (`8.33%`, first 89-move draw to bare kings in Game 1.1, `0` incidents).
+  - **M8 Gen 3 Pure (1T, 4p/8g):** `0/0/8` (`79–145` plies, `0` time losses, `0` incidents).
+  - **M8 Gen 3 Pure (4T, 3p/6g):** `0/0/6` (`66–182` plies — two 90-move fights against 4T Stockfish 19, `0` time losses, `0` incidents).

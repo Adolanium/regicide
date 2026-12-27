@@ -15,7 +15,7 @@
 - `engine/` — Standalone `regicide` UCI executable (no `.Process`, no `.Net`).
 - `harness/` — Standalone Blood match runner, statistical SPRT/CI analyzer, and training/benchmark CLI.
 - `docs/` — [Baseline & Toolchain Probe](docs/baseline.md), [Architecture](docs/architecture.md), [NNUE Specification & Provenance](docs/nnue.md), [Experiment Ledger](docs/experiments.md).
-- `data/` — Development opening suite (`openings_dev.epd`) and default trained 100%-Blood NNUE weights (`regicide.rnue`, `RNUE0001`, SHA-256 `ee3594df9667...`).
+- `data/` — Development opening suite (`openings_dev.epd`) and default trained 100%-Blood NNUE weights (`regicide.rnue`, `RNUE0001` Gen 3 Pure, SHA-256 `f793fe295d1c...`).
 
 ## Quickstart (macOS arm64)
 
@@ -64,7 +64,7 @@ rm -rf /tmp/regicide_pgo
 
 ## Current Status & Measured Results
 
-- **Stage:** M7.1 (Giga-Optimization & Elite Search — 4-way 64-byte Lockless Atomic TT + `tt_pv`, L1D-resident `64 KiB` Multi-Term Correction History (`pawn`, `w_nonpawn`, `b_nonpawn`, `minor`), 4-ply Continuation History, History Quiet Pruning, Zero-Redundant Pre-Move Shallow SEE, True 4-Stage MoveGen (`gen_tactical -> killers/counter -> gen_quiets` with king-last quiet ordering), 4-bank zero-`_memcpy` `NnueStack`, and Apple M4 PGO — **`+49.18 Elo`** over M7 on identical weights; M8 scaled `RNUE0002` NNUE & Gen 2/Gen 3 training next).
+- **Stage:** M8 (High-Throughput 10-Core Zero-Alloc Blood NNUE Trainer, 4-Architecture Empirical Ablation, & Gen 2 / Gen 3 Pure NNUE Self-Play Scaling — **`+124.50 Elo` `[+66.43, +190.20]`** over M7.1, `29/28/7` with `0` double-losses and `0` incidents; `~618,000` positions/sec training throughput across 10 Apple M4 cores in 100% Blood; M9 search & Gen 4+ scaling + confirmation protocol next).
 - **Host:** Apple M4 (4P + 6E cores), 32 GiB RAM, macOS 27.3.1 (arm64).
 - **Toolchain:** `blood 0.0.24 (store vintage #e480e909)` pinned in `workspace.blood`.
 - **Perft Throughput (1T, M4, `BLOOD_CPU=apple-m4 --opt 3 --lto full`):**
@@ -78,6 +78,10 @@ rm -rf /tmp/regicide_pgo
   - **M7.1 4T NNUE (`--bench-smp 14 4 1`, `Hash=64`):** `12,393,674` nodes (**`-18.7%` fewer nodes** than M7 `15,250,560`) in **`1,081 ms`** (`910 ms` / `14.61 MNPS` peak)
   - **M7 8T Peak Throughput (`--bench-smp 14 8 1`, `Hash=64`):** up to **`20.82 MNPS`** (`874–884 ms`, `2.40×` TTD / `5.81×` NPS)
 - **Measured Strength Ladder (paired color-reversed openings, `0` incidents):**
+  - **`Regicide-M8 (Gen 3 Pure)` vs `Regicide-M7.1 (Gen 1)` (1T)** (`1.5+0.04`, 32 pairs / 64 games, `Hash=16`): **`29/28/7`** (`67.19%` `[95% CI: 59.45%, 74.93%]`, `penta=[0,3,9,15,5]`, **`+124.50 Elo` `[95% CI: +66.43, +190.20]`**, `0` time losses, `0` incidents)
+  - **`Regicide-M8 (Gen 3 Pure)` vs `Regicide-M8 (Gen 2 All)` (1T)** (`1.5+0.04`, 24 pairs / 48 games, `Hash=16`): **`17/20/11`** (`56.25%` `[45.35%, 67.15%]`, `penta=[1,4,10,6,3]`, **`+43.66 Elo`**, `0` incidents)
+  - **`Regicide-M8 (Gen 2 All)` vs `Regicide-M7.1 (Gen 1)` (1T)** (`1.5+0.04`, 24 pairs / 48 games, `Hash=16`): **`20/19/9`** (`61.46%` `[52.13%, 70.79%]`, `penta=[0,4,7,11,2]`, **`+81.06 Elo` `[+14.81, +153.75]`**, `0` incidents)
+  - **`Regicide-M8` vs `Stockfish 19` (1T & 4T)** (`5+0.1`, `Hash=256`, `--confirm`): 1T `0/0/8` (`79–145` plies, `0` incidents); 4T `0/0/6` (`66–182` plies, `0` incidents)
   - **`Regicide-M7.1` vs `Regicide-M7` (1T)** (`1.5+0.04`, 32 pairs / 64 games, `Hash=16`): **`16/41/7`** (`57.03%` `[95% CI: 51.32%, 62.75%]`, `penta=[0,2,20,9,1]`, **`+49.18 Elo` `[95% CI: +9.14, +90.58]`**, `0` time losses, `0` incidents)
   - **`Regicide-M7.1-4T` vs `Regicide-M7-4T`** (`1.5+0.04`, 16 pairs / 32 games, `Hash=64`, `--confirm`): **`8/18/6`** (`53.13%` `[95% CI: 42.39%, 63.86%]`, `penta=[0,4,6,6,0]`, **`+21.74 Elo` `[-53.33, +98.93]`**, `0` time losses, `0` incidents)
   - **`Regicide-M7-4T` vs `Regicide-M7-1T`** (`1.5+0.04`, 24 pairs / 48 games, `Hash=64`, `--confirm`): **`20/23/5`** (`65.63%` `[95% CI: 55.87%, 75.38%]`, `penta=[0,3,7,10,4]`, **`+112.33 Elo` `[95% CI: +41.00, +194.35]`**, `0` time losses, `0` incidents)
