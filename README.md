@@ -98,6 +98,10 @@ All deep technical specifications, benchmarks, match logs, and CLI references ar
 - [**Experiment Ledger**](docs/experiments.md) — Chronological record (`E0`–`E20`) of every merged improvement and rejected ablation across all milestones.
 - [**Baseline & Hardware Probe**](docs/baseline.md) — Reference Apple M4 host specs, Blood `0.0.24` primitive disassembly verification, and Stockfish 19 (`sf_19`) binary provenance.
 
+## License
+
+The [MIT License](LICENSE) covers Regicide’s source code, training pipeline, documentation, and pretrained neural network weights ([`data/regicide.rnue`](data/regicide.rnue)). You can use, modify, retrain, and redistribute the network, including commercially. Include the copyright and permission notices with all copies or substantial portions.
+
 ---
 
 <div align="center">
