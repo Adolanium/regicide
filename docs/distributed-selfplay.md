@@ -4,6 +4,8 @@ Generate one dataset across trusted machines, or simulate the cluster on one Mac
 
 Build [the harness](uci.md#1-building-regicide) from the same commit on every host. Use the same network file. Each worker process searches one game at a time on one CPU thread. Run as many processes as your CPU and memory budget allow.
 
+**Upgrading to 0.2.0** — Plans are version-specific. Finish and merge any 0.1.0 campaign with its original harness. Create a new plan for 0.2.0 and upgrade all workers together. Existing merged datasets and neural weights remain compatible.
+
 ## Three workers on one machine
 
 From the repository root, create a new, private directory and start a coordinator. The example uses nine games, 800 nodes per move and seed 46. The low search budget is for testing the workflow.

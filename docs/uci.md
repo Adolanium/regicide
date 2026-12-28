@@ -62,7 +62,7 @@ Point any UCI-compliant GUI (**En Croissant**, **BanksiaGUI**, **Nibbler**, **Cu
 
 | Command | Description |
 |---|---|
-| `uci` | Prints engine identity (`id name Regicide 0.1.0`, `id author Adolanium`), all supported options, and `uciok`. |
+| `uci` | Prints engine identity (`id name Regicide 0.2.0`, `id author Adolanium`), all supported options, and `uciok`. |
 | `isready` | Synchronization barrier; responds immediately with `readyok` even while searching. |
 | `setoption name <N> [value <V>]` | Updates an engine option (case-insensitive matching on option names). |
 | `ucinewgame` | Resets the internal board to startpos, clears the transposition table, and resets all search heuristic tables. |
@@ -102,7 +102,7 @@ Point any UCI-compliant GUI (**En Croissant**, **BanksiaGUI**, **Nibbler**, **Cu
 | `./regicide --perft <startpos\|kiwipete\|FEN> <DEPTH>` | Run fast legal move generation perft with timing and NPS. |
 | `./regicide --divide <startpos\|kiwipete\|FEN> <DEPTH>` | Print per-root-move perft node counts. |
 | `./regicide --probe` | Run hardware primitive verification (bitops, `alloc_delta=0`, atomics, `i16x8`/`i8x16.sdot` SIMD parity). |
-| `./regicide --version` | Print engine version (`regicide 0.1.0`). |
+| `./regicide --version` | Print engine version (`regicide 0.2.0`). |
 
 ---
 
