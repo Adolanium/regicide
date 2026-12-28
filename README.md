@@ -5,7 +5,7 @@
 ### A standalone, 3100+ Elo UCI chess engine & neural training suite written from scratch in 100% pure Blood.
 
 [![Language](https://img.shields.io/badge/Language-100%25%20Blood%200.0.24-8B1E24?style=for-the-badge)](workspace.blood)
-[![Version](https://img.shields.io/badge/Release-v0.1.0-1C1C1E?style=for-the-badge)](core/src/lib.blood)
+[![Version](https://img.shields.io/badge/Release-v0.2.0-1C1C1E?style=for-the-badge)](core/src/lib.blood)
 [![NNUE](https://img.shields.io/badge/NNUE-RNUE0002%20(L1%3D384)-B8860B?style=for-the-badge)](docs/nnue.md)
 [![Foreign Code](https://img.shields.io/badge/Foreign%20Code-0%20Lines-2E7D32?style=for-the-badge)](docs/architecture.md)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20arm64%20%C2%B7%20Windows%20%C2%B7%20Linux-3A3A3C?style=for-the-badge)](docs/uci.md)
@@ -16,9 +16,11 @@
 
 ---
 
-**Regicide** is a ground-up chess engine, quantized neural evaluator, self-play data generator, 10-core NNUE trainer, and statistical match harness — authored entirely in **pure Blood** with zero C/C++/Rust/Python dependencies, zero `unsafe` or `extern` blocks, and zero handwritten assembly.
+**Regicide** is a UCI chess engine written from scratch in **pure Blood**. Play against it in your favorite chess GUI, analyze positions, or train your own neural evaluator with the included tools.
 
-Built to prove what Blood can achieve under uncompromising systems-engineering constraints, Regicide pairs bit-exact SIMD neural evaluation (`RNUE0002`, trained from zero on CPU without PyTorch or external datasets) with a lockless multi-threaded search engineered for native speed.
+**New in 0.2.0 · [Distributed CPU self-play](docs/distributed-selfplay.md)** (experimental)
+
+Generate a dataset with several workers on one Mac or split the games across trusted machines. Workers can connect through SSH or run offline. If a worker stops, another can replay its unfinished game. Merge the results into a single dataset with duplicate positions removed.
 
 ---
 
@@ -28,7 +30,7 @@ Built to prove what Blood can achieve under uncompromising systems-engineering c
 | :---: | :---: | :---: | :---: |
 | Superhuman chess strength, trained from zero on CPU | Quantized SIMD NNUE eval — faster than classical | Single-core legal move generation on Apple M4 | Foreign code, `unsafe`, assembly, or external deps |
 
-*Measured on native Apple M4 (`macOS arm64`, Blood `0.0.24`, LTO + PGO). Full Stockfish 19 match results, multi-core SMP curves, micro-benchmarks, and the M2 → M14 Elo ladder live in [**docs/benchmarks.md**](docs/benchmarks.md).*
+*Measured with Regicide 0.1.0 on Apple M4 (`macOS arm64`, Blood `0.0.24`, LTO + PGO). Full Stockfish 19 match results, multi-core SMP curves, micro-benchmarks, and the M2 → M14 Elo ladder live in [**docs/benchmarks.md**](docs/benchmarks.md).*
 
 ---
 
@@ -83,7 +85,7 @@ Regicide ships as a three-member Blood workspace ([`workspace.blood`](workspace.
 |---|---|---|---|
 | [**`core/`**](core/package.blood) | Library | `.Fs` `.Clock` `.Scheduler` | Bitboards, Hyperbola Quintessence movegen, SEE, classical & `RNUE0002` NNUE eval, 4-way atomic TT, PVS search, Lazy SMP. |
 | [**`engine/`**](engine/package.blood) | `./regicide` | `.Fs` `.Env` `.Stdio` `.Clock` `.Scheduler` | Standalone UCI chess engine and benchmark CLI. Statically isolated from `.Process` and `.Net`. |
-| [**`harness/`**](harness/package.blood) | `./regicide_match` | `.Fs` `.Env` `.Stdio` `.Clock` `.Process` `.Random` `.Net` `.Scheduler` | Resumable paired UCI match runner, pentanomial SPRT/CI statistics, self-play datagen, and 10-core SWA NNUE trainer. |
+| [**`harness/`**](harness/package.blood) | `./regicide_match` | `.Fs` `.Env` `.Stdio` `.Clock` `.Process` `.Random` `.Net` `.Scheduler` | Resumable paired UCI match runner, pentanomial SPRT/CI statistics, distributed self-play, and 10-core SWA NNUE trainer. |
 
 ---
 
