@@ -1,25 +1,25 @@
 namespace regicide.core.nnue
 
 // ============================================================================
-// Regicide Original Neural Evaluation (RNUE0001)
-// Architecture: (HalfKA_hm 8x768=6144 -> 256)x2 SCReLU -> 8 Output Buckets
+// Regicide Original Neural Evaluation (RNUE0002 — SCReLU-384)
+// Architecture: (HalfKA_hm 8x768=6144 -> 384)x2 SCReLU -> 8 Output Buckets
 // ============================================================================
 
-pub const RNUE_VERSION: u32 = 1
+pub const RNUE_VERSION: u32 = 2
 pub const NUM_KING_BUCKETS: u64 = 8
 pub const FEATURES_PER_BUCKET: u64 = 768
 pub const NUM_FEATURES: u64 = 6144
-pub const L1_SIZE: u64 = 256
+pub const L1_SIZE: u64 = 384
 pub const NUM_OUT_BUCKETS: u64 = 8
 pub const QA: i32 = 255
 pub const QB: i32 = 64
 pub const SCALE: i32 = 400
 pub const MAX_OUT_WEIGHT: i16 = 127
 pub const RNUE_HEADER_BYTES: u64 = 64
-pub const RNUE_FT_W_COUNT: u64 = NUM_FEATURES * L1_SIZE       // 1,572,864
-pub const RNUE_OUT_W_COUNT: u64 = NUM_OUT_BUCKETS * L1_SIZE * 2 // 4,096
+pub const RNUE_FT_W_COUNT: u64 = NUM_FEATURES * L1_SIZE       // 2,359,296
+pub const RNUE_OUT_W_COUNT: u64 = NUM_OUT_BUCKETS * L1_SIZE * 2 // 6,144
 pub const RNUE_PAYLOAD_BYTES: u64 = RNUE_FT_W_COUNT * 2 + L1_SIZE * 2 + RNUE_OUT_W_COUNT * 2 + NUM_OUT_BUCKETS * 4
-pub const RNUE_TOTAL_BYTES: u64 = RNUE_HEADER_BYTES + RNUE_PAYLOAD_BYTES // 3,154,528
+pub const RNUE_TOTAL_BYTES: u64 = RNUE_HEADER_BYTES + RNUE_PAYLOAD_BYTES // 4,731,744 (4.51 MiB)
 
 /// King bucket lookup table indexed by perspective-oriented square (0..63), symmetric across a-d / e-h.
 const KING_BUCKET_LUT: [u8; 64] = [
@@ -46,11 +46,11 @@ pub enum NnueError {
     WeightOutOfRange
 }
 
-/// Quantized RNUE0001 network parameters (3.01 MiB total; fits Apple M4 L2 cache).
+/// Quantized RNUE0002 network parameters (4.51 MiB total; fits Apple M4 shared L2 cache).
 pub struct NnueNetwork {
-    pub ft_weights: Vec<i16>    // [6144 * 256]
-    pub ft_biases: Vec<i16>     // [256]
-    pub out_weights: Vec<i16>   // [8 * 512] (first 256 = us, next 256 = them), each in [-127, 127]
+    pub ft_weights: Vec<i16>    // [6144 * 384]
+    pub ft_biases: Vec<i16>     // [384]
+    pub out_weights: Vec<i16>   // [8 * 768] (first 384 = us, next 384 = them), each in [-127, 127]
     pub out_biases: Vec<i32>    // [8]
     pub checksum: u64
 }
@@ -72,11 +72,11 @@ pub struct NnueDelta {
     pub b_ksq: u8
 }
 
-/// Fixed 256-neuron (512-byte) perspective accumulator block.
-/// Compile-time length 256 allows LLVM to eliminate every inner-loop bounds check and COW trap.
+/// Fixed 384-neuron (768-byte) perspective accumulator block.
+/// Compile-time length 384 allows LLVM to eliminate every inner-loop bounds check and COW trap.
 @derive(Eq)
 pub struct AccBlock {
-    pub v: [i16; 256]
+    pub v: [i16; 384]
 }
 
 /// Pre-allocated per-search 4-bank ping-pong accumulator stack + per-thread Finny Table (king-bucket cache).
@@ -115,14 +115,14 @@ pub fn NnueStack.new() -> NnueStack {
     let w_odd: Vec<AccBlock> = Vec.with_capacity(half_plies)
     let b_odd: Vec<AccBlock> = Vec.with_capacity(half_plies)
     for _ in 0..half_plies {
-        w_even.push(AccBlock { v: [0; 256] })
-        b_even.push(AccBlock { v: [0; 256] })
-        w_odd.push(AccBlock { v: [0; 256] })
-        b_odd.push(AccBlock { v: [0; 256] })
+        w_even.push(AccBlock { v: [0; 384] })
+        b_even.push(AccBlock { v: [0; 384] })
+        w_odd.push(AccBlock { v: [0; 384] })
+        b_odd.push(AccBlock { v: [0; 384] })
     }
     let finny_acc: Vec<AccBlock> = Vec.with_capacity(32)
     for _ in 0..32 {
-        finny_acc.push(AccBlock { v: [0; 256] })
+        finny_acc.push(AccBlock { v: [0; 384] })
     }
     let finny_pieces: Vec<u64> = Vec.with_capacity(32 * 12)
     for _ in 0..(32 * 12) {
@@ -301,7 +301,7 @@ pub fn refresh_perspective_scalar(
     net: NnueNetwork,
     b: regicide.core.board.Board,
     persp: u8,
-    mut out_acc: [i16; 256]
+    mut out_acc: [i16; 384]
 ) {
     for i in 0..L1_SIZE {
         out_acc[i] = net.ft_biases[i]
@@ -324,8 +324,8 @@ pub fn refresh_perspective_scalar(
 /// Slow scalar full-recomputation evaluator (authoritative bit-exact reference oracle).
 @overflow(wrap)
 pub fn eval_nnue_scalar_full(net: NnueNetwork, b: regicide.core.board.Board) -> i32 {
-    let w_acc: [i16; 256] = [0; 256]
-    let b_acc: [i16; 256] = [0; 256]
+    let w_acc: [i16; 384] = [0; 384]
+    let b_acc: [i16; 384] = [0; 384]
     refresh_perspective_scalar(net, b, regicide.core.types.WHITE, mut w_acc)
     refresh_perspective_scalar(net, b, regicide.core.types.BLACK, mut b_acc)
 
@@ -353,8 +353,8 @@ pub fn eval_nnue_scalar_full(net: NnueNetwork, b: regicide.core.board.Board) -> 
 /// Zero-bounds-trap, zero-COW register-tiled SIMD full refresh into disjoint 256-neuron fixed arrays.
 @overflow(wrap)
 priv fn refresh_full_blk(
-    mut dst: [i16; 256],
-    mut finny: [i16; 256],
+    mut dst: [i16; 384],
+    mut finny: [i16; 384],
     biases: [i16],
     weights: [i16],
     f_bases: [u64; 32],
@@ -411,8 +411,8 @@ priv fn refresh_full_blk(
 /// Zero-bounds-trap, zero-COW register-tiled Finny Table differential refresh into fixed 256-neuron arrays.
 @overflow(wrap)
 priv fn refresh_finny_diff_blk(
-    mut dst: [i16; 256],
-    mut finny: [i16; 256],
+    mut dst: [i16; 384],
+    mut finny: [i16; 384],
     weights: [i16],
     sub_bases: [u64; 32],
     n_sub: u64,
@@ -603,7 +603,7 @@ pub fn NnueStack.refresh_root(mut st: NnueStack, net: NnueNetwork, b: regicide.c
 /// Both `mut src` and `mut dst` live in disjoint even/odd banks, so Blood passes two 8-byte pointers (0 bytes copied!).
 @inline(never)
 @overflow(wrap)
-priv fn apply_1sub_1add_blk(mut src: [i16; 256], mut dst: [i16; 256], ws0: [i16], wa0: [i16]) {
+priv fn apply_1sub_1add_blk(mut src: [i16; 384], mut dst: [i16; 384], ws0: [i16], wa0: [i16]) {
     if ws0.len() < L1_SIZE || wa0.len() < L1_SIZE {
         return
     }
@@ -642,7 +642,7 @@ priv fn apply_1sub_1add_blk(mut src: [i16; 256], mut dst: [i16; 256], ws0: [i16]
 /// Zero-bounds-trap, zero-COW, zero-memcpy 64-neuron register-tiled SIMD 2-sub 1-add delta update (captures & en passant).
 @inline(never)
 @overflow(wrap)
-priv fn apply_2sub_1add_blk(mut src: [i16; 256], mut dst: [i16; 256], ws0: [i16], ws1: [i16], wa0: [i16]) {
+priv fn apply_2sub_1add_blk(mut src: [i16; 384], mut dst: [i16; 384], ws0: [i16], ws1: [i16], wa0: [i16]) {
     if ws0.len() < L1_SIZE || ws1.len() < L1_SIZE || wa0.len() < L1_SIZE {
         return
     }
@@ -690,7 +690,7 @@ priv fn apply_2sub_1add_blk(mut src: [i16; 256], mut dst: [i16; 256], ws0: [i16]
 /// Zero-bounds-trap, zero-memcpy SIMD 2-sub 2-add delta update (castling without bucket flip).
 @inline(never)
 @overflow(wrap)
-priv fn apply_2sub_2add_blk(mut src: [i16; 256], mut dst: [i16; 256], ws0: [i16], ws1: [i16], wa0: [i16], wa1: [i16]) {
+priv fn apply_2sub_2add_blk(mut src: [i16; 384], mut dst: [i16; 384], ws0: [i16], ws1: [i16], wa0: [i16], wa1: [i16]) {
     if ws0.len() < L1_SIZE || ws1.len() < L1_SIZE || wa0.len() < L1_SIZE || wa1.len() < L1_SIZE {
         return
     }
@@ -707,7 +707,7 @@ priv fn apply_2sub_2add_blk(mut src: [i16; 256], mut dst: [i16; 256], ws0: [i16]
 /// Zero-bounds-trap, zero-memcpy SIMD accumulator copy (null moves).
 @inline(never)
 @overflow(wrap)
-priv fn copy_acc_blk(mut src: [i16; 256], mut dst: [i16; 256]) {
+priv fn copy_acc_blk(mut src: [i16; 384], mut dst: [i16; 384]) {
     let tile: u64 = 0
     while tile < L1_SIZE {
         let r0 = std.simd.i16x8.load_slice(src, tile)
@@ -736,8 +736,8 @@ priv fn copy_acc_blk(mut src: [i16; 256], mut dst: [i16; 256]) {
 @overflow(wrap)
 priv fn apply_delta_banks(
     net: NnueNetwork,
-    mut src_blk: [i16; 256],
-    mut dst_blk: [i16; 256],
+    mut src_blk: [i16; 384],
+    mut dst_blk: [i16; 384],
     d: NnueDelta,
     persp: u8
 ) {
@@ -839,8 +839,8 @@ priv fn ensure_perspective(
 @overflow(wrap)
 pub fn eval_nnue_simd_from_acc(
     net: NnueNetwork,
-    mut au: [i16; 256],
-    mut at: [i16; 256],
+    mut au: [i16; 384],
+    mut at: [i16; 384],
     ob: u64
 ) -> i32 {
     let zero = std.simd.i16x8.splat(0)
@@ -883,9 +883,9 @@ pub fn eval_nnue_simd_from_acc(
         i += 16
     }
 
-    // Sum per-perspective separately in i32 (proven overflow-free) then widen to i64
-    let sum_u = std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(acc_u0, acc_u1)).to_i64()
-    let sum_t = std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(acc_t0, acc_t1)).to_i64()
+    // Each accumulator sums 192 neurons (max 192 * 255^2 * 127 = 1.585B < i32::MAX -> proven overflow-free!)
+    let sum_u = std.simd.i32x4.reduce_add(acc_u0).to_i64() + std.simd.i32x4.reduce_add(acc_u1).to_i64()
+    let sum_t = std.simd.i32x4.reduce_add(acc_t0).to_i64() + std.simd.i32x4.reduce_add(acc_t1).to_i64()
     let sum = sum_u + sum_t
     let out_i64 = ((sum / QA.to_i64() + net.out_biases[ob].to_i64()) * SCALE.to_i64()) / (QA.to_i64() * QB.to_i64())
     out_i64.to_i32()
@@ -994,7 +994,7 @@ pub fn serialize_rnue(net: NnueNetwork) -> Vec<u8> fails { NnueError } {
 
     let out: Vec<u8> = Vec.with_capacity(RNUE_TOTAL_BYTES)
     // Header placeholder (64 bytes)
-    let magic: [u8; 8] = ['R', 'N', 'U', 'E', '0', '0', '0', '1']
+    let magic: [u8; 8] = ['R', 'N', 'U', 'E', '0', '0', '0', '2']
     for i in 0..8 { out.push(magic[i]) }
     push_u32_le(mut out, RNUE_VERSION)
     push_u32_le(mut out, NUM_KING_BUCKETS.to_u32())
@@ -1025,7 +1025,7 @@ pub fn deserialize_rnue(data: [u8]) -> NnueNetwork fails { NnueError } {
     if data.len() < RNUE_HEADER_BYTES {
         fail NnueError.Truncated
     }
-    let magic: [u8; 8] = ['R', 'N', 'U', 'E', '0', '0', '0', '1']
+    let magic: [u8; 8] = ['R', 'N', 'U', 'E', '0', '0', '0', '2']
     for i in 0..8 {
         if data[i] != magic[i] {
             fail NnueError.BadMagic

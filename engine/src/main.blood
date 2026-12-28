@@ -239,7 +239,7 @@ priv fn run_bench_nnue() -> u8 needs { std.sys.Stdio } {
     let _ = (inc_acc.black_box(), ev_acc.black_box(), sc_acc.black_box(), cl_acc.black_box())
 
     let out = std.bytes.Bytes.with_capacity(384)
-    out.push_str("=== Regicide RNUE0001 Micro-Benchmark (Kiwipete, M4 NEON) ===\n")
+    out.push_str("=== Regicide RNUE0002 Micro-Benchmark (L1=384, Kiwipete, M4 NEON) ===\n")
     out.push_str("bit_exact_match=true score=")
     out.push_i64(simd_sc.to_i64())
     out.push_str("\ncold_refresh_both_ns=")

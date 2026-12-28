@@ -745,8 +745,8 @@ pub fn eval_float_sample(f: FloatNnue, s: TrainSample) -> f32 {
     let (n_f, ob) = unpack_sample_features(s, mut w_feats, mut b_feats)
 
     let l1 = regicide.core.nnue.L1_SIZE
-    let acc_u: [f32; 256] = [0.0; 256]
-    let acc_t: [f32; 256] = [0.0; 256]
+    let acc_u: [f32; 384] = [0.0; 384]
+    let acc_t: [f32; 384] = [0.0; 384]
     let j0: u64 = 0
     while j0 < l1 {
         let vb0 = std.simd.f32x4.load_slice(f.ft_b, j0)
@@ -972,8 +972,8 @@ priv fn accum_sample_grad(f: FloatNnue, s: TrainSample, wdl_lambda: f32, mut g: 
     let (n_f, ob) = unpack_sample_features(s, mut w_feats, mut b_feats)
 
     let l1 = regicide.core.nnue.L1_SIZE
-    let acc_u: [f32; 256] = [0.0; 256]
-    let acc_t: [f32; 256] = [0.0; 256]
+    let acc_u: [f32; 384] = [0.0; 384]
+    let acc_t: [f32; 384] = [0.0; 384]
     let j0: u64 = 0
     while j0 < l1 {
         let vb = std.simd.f32x4.load_slice(f.ft_b, j0)
@@ -1020,8 +1020,8 @@ priv fn accum_sample_grad(f: FloatNnue, s: TrainSample, wdl_lambda: f32, mut g: 
     let d_raw = diff * pred * (1.0 - pred)
     g.out_bg[ob] += d_raw
 
-    let d_acc_u: [f32; 256] = [0.0; 256]
-    let d_acc_t: [f32; 256] = [0.0; 256]
+    let d_acc_u: [f32; 384] = [0.0; 384]
+    let d_acc_t: [f32; 384] = [0.0; 384]
     let v_draw = std.simd.f32x4.splat(d_raw)
     let v_2draw = std.simd.f32x4.splat(2.0 * d_raw)
     let v_zero = std.simd.f32x4.splat(0.0)
@@ -1100,9 +1100,9 @@ priv fn adamw_step(mut f: FloatNnue, g: BatchGrad, batch_count: u64, lr: f32, wd
     let v_eps = std.simd.f32x4.splat(1e-7)
     let v_eps_bk = std.simd.f32x4.splat(1e-5)
     let v_lr = std.simd.f32x4.splat(lr_eff)
-    let v_lr_bk = std.simd.f32x4.splat(lr_eff * 0.25)
+    let v_lr_bk = std.simd.f32x4.splat(lr_eff * 0.20)
     let v_wd_sh = std.simd.f32x4.splat(1.0 - lr * wd)
-    let v_wd_bk = std.simd.f32x4.splat(1.0 - lr * wd * 8.0)
+    let v_wd_bk = std.simd.f32x4.splat(1.0 - lr * wd * 10.0)
 
     // 1. King-invariant shared base features (768)
     for si in 0..g.s_touched_list.len() {
@@ -1263,8 +1263,8 @@ pub fn measure_quant_mae_cp(f: FloatNnue, q: regicide.core.nnue.NnueNetwork, sam
         let w_feats: [u16; 32] = [0; 32]
         let b_feats: [u16; 32] = [0; 32]
         let (nf, ob) = unpack_sample_features(s, mut w_feats, mut b_feats)
-        let w_acc: [i16; 256] = [0; 256]
-        let b_acc: [i16; 256] = [0; 256]
+        let w_acc: [i16; 384] = [0; 384]
+        let b_acc: [i16; 384] = [0; 384]
         for k in 0..l1 {
             w_acc[k] = q.ft_biases[k]
             b_acc[k] = q.ft_biases[k]
