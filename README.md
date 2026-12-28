@@ -10,6 +10,8 @@
 [![Foreign Code](https://img.shields.io/badge/Foreign%20Code-0%20Lines-2E7D32?style=for-the-badge)](docs/architecture.md)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20arm64%20%C2%B7%20Windows%20%C2%B7%20Linux-3A3A3C?style=for-the-badge)](docs/uci.md)
 
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Adolanium/regicide/blob/main/notebooks/Regicide.ipynb)
+
 [By the Numbers](#by-the-numbers) · [Why Regicide](#why-regicide) · [Quickstart](#quickstart) · [Ecosystem](#ecosystem) · [Documentation](#documentation)
 
 </div>
@@ -48,6 +50,14 @@ Generate a dataset with several workers on one Mac or split the games across tru
 ---
 
 ## Quickstart
+
+### Try Regicide in Google Colab
+
+[Open the CPU notebook](https://colab.research.google.com/github/Adolanium/regicide/blob/main/notebooks/Regicide.ipynb) to build Regicide in your browser. The default run checks the engine and bundled network. You can then import self-play data or generate your own, fine-tune a copy of the network, save it to Google Drive and play paired matches against the original.
+
+Training requires explicit confirmation. The [notebook](notebooks/Regicide.ipynb) uses Python to launch the Blood tools. Choose a CPU runtime. Switching to a GPU or TPU won’t accelerate this trainer.
+
+### Build locally
 
 Requires **Blood `0.0.24`** (automatically selected via [`workspace.blood`](workspace.blood)) and a standard platform C linker.
 
