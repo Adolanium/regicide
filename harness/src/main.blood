@@ -573,7 +573,7 @@ priv fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let args = std.os.args()
     if args.len() == 0 {
         let v = regicide.core.version()
@@ -587,6 +587,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
     }
     if args[0] == "match" {
         return provide { std.tasks.PoolTasks } { run_match_cli(args) }
+    }
+    if args[0] == "cluster" {
+        return harness.train.cluster(args)
     }
     if args[0] == "datagen" {
         return provide { std.tasks.PoolTasks } { run_datagen_cli(args) }
@@ -603,6 +606,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
         return 2
     }
-    std.sys.Stdio.eprintln("usage: regicide_match [match ... | datagen ... | train ... | selftest | dummy MODE | power PAIR_VAR TARGET_ELO]")
+    std.sys.Stdio.eprintln("usage: regicide_match [cluster ... | match ... | datagen ... | train ... | selftest | dummy MODE | power PAIR_VAR TARGET_ELO]")
     2
 }

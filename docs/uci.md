@@ -20,7 +20,7 @@ blood build regicide.main -o ./regicide --opt=3 --lto=full
 blood build harness.main -o ./regicide_match --opt=3 --lto=full
 ```
 
-> **Cross-platform note:** Regicide contains **zero** `extern`, `unsafe`, inline assembly, or OS-specific calls across all 31 Blood source files. On Windows and Linux, `std.simd` automatically targets native AVX2/SSE/NEON instructions via Blood's LLVM backend, and `data/regicide.rnue` is a little-endian binary loaded identically across all platforms.
+> **Cross-platform note:** Regicide contains **zero** `extern`, `unsafe`, inline assembly, or OS-specific calls across the Blood sources. On Windows and Linux, `std.simd` automatically targets native AVX2/SSE/NEON instructions via Blood's LLVM backend, and `data/regicide.rnue` is a little-endian binary loaded identically across all platforms.
 
 ### Profile-Guided Optimization (PGO) Build
 
@@ -132,6 +132,8 @@ The `harness` package compiles into a standalone 100% Blood executable (`./regic
 - Reports W/D/L, pentanomial counts `[0, 0.5, 1, 1.5, 2]`, score with 95% CI, Elo delta with 95% CI, pair variance, time losses, protocol incidents, and SPRT LLR/verdict.
 
 ### Self-Play Data Generation (`datagen`)
+
+For multiple processes or hosts, see [distributed self-play](distributed-selfplay.md) and the `regicide_match cluster` commands.
 
 ```sh
 ./regicide_match datagen \

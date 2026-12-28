@@ -1,6 +1,6 @@
 # Regicide Architecture
 
-Regicide is a clean-slate, 100% pure Blood chess engine and training suite comprising **31 source files (`14,658` lines of Blood)** with zero foreign dependencies, zero `extern` FFI blocks, zero `unsafe` blocks, and zero handwritten assembly.
+Regicide is a clean-slate, 100% pure Blood chess engine and training suite with zero foreign dependencies, zero `extern` FFI blocks, zero `unsafe` blocks, and zero handwritten assembly.
 
 ---
 
@@ -10,7 +10,7 @@ Blood's package manifest enforces compile-time capability ceilings across three 
 
 ```mermaid
 flowchart LR
-    H["harness (regicide_match)\ncaps: .Fs .Env .Stdio .Clock .Process .Random .Scheduler"] --> C["core (regicide.core)\ncaps: .Fs .Clock .Scheduler"]
+    H["harness (regicide_match)\ncaps: .Fs .Env .Stdio .Clock .Process .Random .Net .Scheduler"] --> C["core (regicide.core)\ncaps: .Fs .Clock .Scheduler"]
     E["engine (regicide)\ncaps: .Fs .Env .Stdio .Clock .Scheduler\nNO .Process · NO .Net"] --> C
 ```
 
@@ -18,7 +18,7 @@ flowchart LR
 |---|---|---|---|
 | **`core`** | [`core/package.blood`](../core/package.blood) | `.Fs`, `.Clock`, `.Scheduler` | Pure chess kernel: board, attacks, movegen, classical & NNUE eval, lockless atomic TT, search, Lazy SMP, benchmarks. |
 | **`regicide`** | [`engine/package.blood`](../engine/package.blood) | `.Fs`, `.Env`, `.Stdio`, `.Clock`, `.Scheduler` | Standalone UCI engine binary. **Statically excludes `.Process` and `.Net`** — the compiler guarantees it cannot spawn external engines or touch the network. |
-| **`harness`** | [`harness/package.blood`](../harness/package.blood) | `.Fs`, `.Env`, `.Stdio`, `.Clock`, `.Process`, `.Random`, `.Scheduler` | UCI match runner, PGN logger, pentanomial SPRT/CI statistics, fault-injection selftest, self-play datagen, and 10-core Blood NNUE trainer. |
+| **`harness`** | [`harness/package.blood`](../harness/package.blood) | `.Fs`, `.Env`, `.Stdio`, `.Clock`, `.Process`, `.Random`, `.Net`, `.Scheduler` | UCI match runner, PGN logger, pentanomial SPRT/CI statistics, fault-injection selftest, self-play datagen, and 10-core Blood NNUE trainer. |
 
 ---
 
@@ -43,6 +43,7 @@ flowchart LR
 - `uci.blood` — Concurrent stdin reader + persistent search worker loop over typed Blood channels (`std.sync.Channel`, `Atomic<bool>` cancellation, CRLF/EOF safe, `SearchReporter` effect layer).
 
 ### `harness/src/` (Testing, Matches & Training)
+- `campaign.blood` and `coordinator.blood` — [Distributed self-play](distributed-selfplay.md), offline game assignment, loopback TCP, recovery and validated dataset merge.
 - `runner.blood` — Multi-process UCI match orchestrator with independent legality adjudication, clock enforcement, PGN output, resumable `results.tsv`, concurrent dev execution, `--confirm` single-game lock, and fault-injection dummy engines.
 - `stats.blood` — Paired pentanomial variance, normal 95% confidence intervals, Elo conversion, Wald SPRT (`LLR`), and 90%-power sample-size calculator.
 - `train.blood` — 10-core self-play data generator (`max_depth=24` cap, Zobrist deduplication, `.rdata` format) and zero-allocation SIMD (`f32x4`) AdamW + virtual-factorized + 8-way parallel-reduction + tail-30% SWA NNUE trainer.

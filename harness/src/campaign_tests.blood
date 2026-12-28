@@ -1,0 +1,55 @@
+namespace harness.train
+
+test "cluster leases expire and completed games stay retired" {
+    let q = Queue { deadlines: [0, 0], cursor: 0, completed: 0 }
+    assert assign(mut q, 100, 10) == 1
+    assert assign(mut q, 101, 10) == 2
+    assert assign(mut q, 109, 10) == WAIT_JOB
+    q.deadlines[1] = COMPLETE
+    q.completed = 1
+    assert assign(mut q, 110, 10) == 1
+    assert assign(mut q, 115, 10) == WAIT_JOB
+    q.completed = 2
+    assert assign(mut q, 120, 10) == DONE_JOB
+}
+
+test "cluster rejects malformed rdata counts and trailing bytes" {
+    let bytes = encode_rdata([], 42)
+    bytes.push(0)
+    let trailing = try { let _ = decode_rdata(bytes)?; true } catch { std.Malformed { .. } => false }
+    assert !trailing
+    for i in 16..24 { bytes[i] = 255 }
+    let oversized = try { let _ = decode_rdata(bytes[0..32])?; true } catch { std.Malformed { .. } => false }
+    assert !oversized
+}
+
+test "cluster authenticates and merges games in ID order into trainer input" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("regicide_campaign_")?
+        defer tmp.close_quiet()
+        let c = Campaign { dir: tmp.path().clone(), games: 2, nodes: 100, seed: 46, network: "", key: [5; 32] }
+        let out = std.path.join(c.dir, "result.rdata")
+        let t = regicide.core.board.Tables.new()
+        let b = regicide.core.board.Board.startpos(t)
+        let first = pack_board_sample(b, 7, 1, 1)
+        let second = pack_board_sample(b, 9, 2, 2)
+        let packet = seal_job(c, 2, [second])
+        std.sys.Fs.write_atomic(job_path(c, 2), packet)?
+        let partial = try { merge_jobs(c, out)?; true } catch { std.sys.IoError { .. } => false, _ => ? }
+        assert !partial
+        assert !std.sys.Fs.exists(out)?
+        assert !std.sys.Fs.exists("$out.partial")?
+        let wrong_id = try { let _ = unpack(c, 1, packet)?; true } catch { std.Malformed { .. } => false }
+        assert !wrong_id
+        packet[50] ^= 1
+        let corrupt = try { let _ = unpack(c, 2, packet)?; true } catch { std.Malformed { .. } => false }
+        assert !corrupt
+        std.sys.Fs.write_atomic(job_path(c, 1), seal_job(c, 1, [first]))?
+        merge_jobs(c, out)?
+        let rows = load_rdata_file(out)?
+        assert rows.len() == 1
+        assert rows[0] == first
+        let overwrite = try { merge_jobs(c, out)?; true } catch { std.Malformed { .. } => false, _ => ? }
+        assert !overwrite
+    }
+}

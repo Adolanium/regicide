@@ -113,6 +113,10 @@ priv fn read_u64_le(data: [u8], off: u64) -> u64 {
 
 /// Save training samples to a compact `.rdata` binary shard (40 bytes / position).
 pub fn save_rdata_file(path: str, samples: [TrainSample], seed: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, encode_rdata(samples, seed))?
+}
+
+priv fn encode_rdata(samples: [TrainSample], seed: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(RDAT_HEADER_BYTES + samples.len() * RDAT_RECORD_BYTES)
     let magic: [u8; 8] = ['R', 'D', 'A', 'T', '0', '0', '0', '1']
     for i in 0..8 { out.push(magic[i]) }
@@ -137,12 +141,15 @@ pub fn save_rdata_file(path: str, samples: [TrainSample], seed: u64) needs { std
         push_u32_le(mut out, s.game_id)
         push_u64_le(mut out, s.hash)
     }
-    std.sys.Fs.write(path, out)?
+    out
 }
 
 /// Load a `.rdata` binary shard into memory.
 pub fn load_rdata_file(path: str) -> Vec<TrainSample> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let data = std.sys.Fs.read(path)?
+    decode_rdata(std.sys.Fs.read(path)?)?
+}
+
+priv fn decode_rdata(data: [u8]) -> Vec<TrainSample> fails { std.Malformed } {
     if data.len() < RDAT_HEADER_BYTES {
         fail std.Malformed { at: 0 }
     }
@@ -153,8 +160,9 @@ pub fn load_rdata_file(path: str) -> Vec<TrainSample> needs { std.sys.Fs } fails
         }
     }
     let count = read_u64_le(data, 16)
-    let expected_len = RDAT_HEADER_BYTES + count * RDAT_RECORD_BYTES
-    if data.len() < expected_len {
+    let payload = data.len() - RDAT_HEADER_BYTES
+    if read_u32_le(data, 8) != 1 || read_u32_le(data, 12) != 0
+        || payload % RDAT_RECORD_BYTES != 0 || count != payload / RDAT_RECORD_BYTES {
         fail std.Malformed { at: 0 }
     }
     let out: Vec<TrainSample> = Vec.with_capacity(count)
@@ -169,6 +177,12 @@ pub fn load_rdata_file(path: str) -> Vec<TrainSample> needs { std.sys.Fs } fails
         }
         let side = data[off + 24]
         let wdl_white = data[off + 25]
+        if side > 1 || wdl_white > 2 || all_occ.popcount() > 32 {
+            fail std.Malformed { at: off }
+        }
+        for j in 0..all_occ.popcount() {
+            if pieces[j] > 11 { fail std.Malformed { at: off } }
+        }
         let sc_u = data[off + 26].to_u16() | (data[off + 27].to_u16() << 8)
         let score_white = sc_u.to_i16()
         let game_id = read_u32_le(data, off + 28)

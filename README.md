@@ -16,7 +16,7 @@
 
 ---
 
-**Regicide** is a ground-up chess engine, quantized neural evaluator, self-play data generator, 10-core NNUE trainer, and statistical match harness — authored entirely in **14,658 lines of pure Blood** with zero C/C++/Rust/Python dependencies, zero `unsafe` or `extern` blocks, and zero handwritten assembly.
+**Regicide** is a ground-up chess engine, quantized neural evaluator, self-play data generator, 10-core NNUE trainer, and statistical match harness — authored entirely in **pure Blood** with zero C/C++/Rust/Python dependencies, zero `unsafe` or `extern` blocks, and zero handwritten assembly.
 
 Built to prove what Blood can achieve under uncompromising systems-engineering constraints, Regicide pairs bit-exact SIMD neural evaluation (`RNUE0002`, trained from zero on CPU without PyTorch or external datasets) with a lockless multi-threaded search engineered for native speed.
 
@@ -83,7 +83,7 @@ Regicide ships as a three-member Blood workspace ([`workspace.blood`](workspace.
 |---|---|---|---|
 | [**`core/`**](core/package.blood) | Library | `.Fs` `.Clock` `.Scheduler` | Bitboards, Hyperbola Quintessence movegen, SEE, classical & `RNUE0002` NNUE eval, 4-way atomic TT, PVS search, Lazy SMP. |
 | [**`engine/`**](engine/package.blood) | `./regicide` | `.Fs` `.Env` `.Stdio` `.Clock` `.Scheduler` | Standalone UCI chess engine and benchmark CLI. Statically isolated from `.Process` and `.Net`. |
-| [**`harness/`**](harness/package.blood) | `./regicide_match` | `.Fs` `.Env` `.Stdio` `.Clock` `.Process` `.Random` `.Scheduler` | Resumable paired UCI match runner, pentanomial SPRT/CI statistics, self-play datagen, and 10-core SWA NNUE trainer. |
+| [**`harness/`**](harness/package.blood) | `./regicide_match` | `.Fs` `.Env` `.Stdio` `.Clock` `.Process` `.Random` `.Net` `.Scheduler` | Resumable paired UCI match runner, pentanomial SPRT/CI statistics, self-play datagen, and 10-core SWA NNUE trainer. |
 
 ---
 
@@ -91,8 +91,9 @@ Regicide ships as a three-member Blood workspace ([`workspace.blood`](workspace.
 
 All deep technical specifications, benchmarks, match logs, and CLI references are organized in [`docs/`](docs/):
 
+- [**Distributed CPU Self-Play**](docs/distributed-selfplay.md) — Generate datasets with local or remote workers, recover interrupted work, and merge results offline. Experimental.
 - [**Benchmarks & Playing Strength**](docs/benchmarks.md) — Perft throughput, NNUE micro-benchmarks, M4 1T/4T/8T SMP scaling, complete M2→M14 Elo ladder, and all Stockfish 19 calibration & full-strength match tables.
-- [**Engine Architecture**](docs/architecture.md) — Capability boundaries, module map (`31` files / `14,658` LOC), search heuristics, 4-way lockless atomic TT, Lazy SMP design, and cross-platform portability.
+- [**Engine Architecture**](docs/architecture.md) — Capability boundaries, module map, search heuristics, 4-way lockless atomic TT, Lazy SMP design, and cross-platform portability.
 - [**NNUE Specification & Provenance**](docs/nnue.md) — `RNUE0002` (`L1=384`) architecture, overflow-free exact-integer SCReLU proof, binary `.rnue` format, complete 7-architecture ablation study, and 16.52M-position training lineage.
 - [**UCI Protocol, Build & CLI Guide**](docs/uci.md) — GUI setup, UCI commands & options (`Hash`, `Threads`, `EvalFile`, `UseNNUE`, `Move Overhead`), PGO build steps, engine CLI flags, and `regicide_match` manual.
 - [**Experiment Ledger**](docs/experiments.md) — Chronological record (`E0`–`E20`) of every merged improvement and rejected ablation across all milestones.

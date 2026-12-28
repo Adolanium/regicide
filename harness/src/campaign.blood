@@ -1,0 +1,213 @@
+namespace harness.train
+
+// A plan is portable. Its random nonce makes the plan a private bearer credential.
+// IDs are one-based, leaving zero for the initial work request.
+priv struct Campaign {
+    dir: str
+    games: u64
+    nodes: u64
+    seed: u64
+    network: str
+    key: [u8; 32]
+}
+
+priv fn number(s: str) -> u64 fails { std.Malformed } {
+    try { std.num.parse_u64(s)? } catch { _ => fail std.Malformed { at: 0 } }
+}
+
+priv fn check_range(games: u64, nodes: u64) fails { std.Malformed } {
+    if games == 0 || games > 1000000 || nodes == 0 || nodes > 10000000 {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+priv fn create_plan(args: [str]) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    let dir = args[2]
+    let games = number(args[3])?
+    let nodes = number(args[4])?
+    let seed = number(args[5])?
+    check_range(games, nodes)?
+    let weights = std.sys.Fs.read(args[6])?
+    let _ = try { regicide.core.nnue.deserialize_rnue(weights)? } catch { _ => fail std.Malformed { at: 0 } }
+    let digest = std.enc.hex_32(std.crypto.sha256(weights))
+    let nonce = try { std.enc.hex_str(std.sys.Random.bytes(32)?) } catch { _ => fail std.Malformed { at: 0 } }
+    let version = regicide.core.version()
+    let plan = "RSP1 $version $games $nodes $seed $digest $nonce\n"
+    if std.sys.Fs.exists(dir)? { fail std.Malformed { at: 0 } }
+    std.sys.Fs.create_dir_mode(dir, 448u32)?
+    std.sys.Fs.write_atomic("$dir/plan", plan)?
+    std.sys.Stdio.eprintln("created $dir/plan games=$games nodes=$nodes")
+}
+
+priv fn read_plan(dir: str) -> Campaign needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let plan = std.sys.Fs.read_text("$dir/plan")?
+    let fields = plan.trim().split(" ")
+    if fields.len() != 7 || fields[0] != "RSP1" || fields[1] != regicide.core.version()
+        || fields[5].len() != 64 || fields[6].len() != 64 { fail std.Malformed { at: 0 } }
+    let games = number(fields[2])?
+    let nodes = number(fields[3])?
+    check_range(games, nodes)?
+    Campaign { dir: dir.clone(), games, nodes, seed: number(fields[4])?, network: fields[5].clone(), key: std.crypto.sha256(plan) }
+}
+
+// A fresh search state and TT per game prevent previous assignments from
+// changing the result. Neither worker index nor arrival order enters the seed.
+priv fn play_job(c: Campaign, id: u64, tables: regicide.core.board.Tables,
+    net: regicide.core.nnue.NnueNetwork) -> Vec<u8> {
+    let cfg = DatagenConfig { nodes_per_move: c.nodes, random_plies: 6 }
+    let tt = regicide.core.tt.TranspositionTable.new_mb(cfg.hash_mb)
+    let state = regicide.core.search.SearchState.new()
+    state.set_nnue(net.clone())
+    let rng = c.seed ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let (_, rows) = play_selfplay_game(tables, mut tt, mut state, std.sync.Atomic.new(false), [], id.to_u32(), cfg, mut rng)
+    seal_job(c, id, rows)
+}
+
+priv fn seal_job(c: Campaign, id: u64, rows: [TrainSample]) -> Vec<u8> {
+    let packet = std.bytes.Bytes.new()
+    packet.push_u64_le(id)
+    packet.push_bytes(encode_rdata(rows, c.seed))
+    let tag = std.crypto.hmac_sha256(c.key, packet.view_of())
+    packet.push_bytes(tag)
+    packet.into_vec()
+}
+
+priv const MAX_JOB: u64 = 8 + 32 + 320 * 40 + 32
+
+priv fn unpack(c: Campaign, id: u64, packet: [u8]) -> Vec<TrainSample> fails { std.Malformed } {
+    if packet.len() < 72 || packet.len() > MAX_JOB || read_u64_le(packet, 0) != id {
+        fail std.Malformed { at: 0 }
+    }
+    let end = packet.len() - 32
+    if !std.crypto.hmac_sha256_verify(c.key, packet[0..end], packet[end..packet.len()])
+        || read_u64_le(packet, 32) != c.seed { fail std.Malformed { at: 0 } }
+    let rows = decode_rdata(packet[8..end])?
+    for i in 0..rows.len() {
+        if rows[i].game_id.to_u64() != id { fail std.Malformed { at: i } }
+    }
+    rows
+}
+
+priv fn job_path(c: Campaign, id: u64) -> str {
+    let dir = c.dir
+    "$dir/$id.job"
+}
+
+priv fn read_job(c: Campaign, id: u64) -> Vec<TrainSample> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = job_path(c, id)
+    if !std.sys.Fs.exists(path)? {
+        fail std.sys.IoError { kind: .NotFound, path }
+    }
+    if std.sys.Fs.stat(path)?.len > MAX_JOB { fail std.sys.IoError { kind: .Invalid, path } }
+    let bytes = std.sys.Fs.read(path)?
+    try { unpack(c, id, bytes)? } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path },
+    }
+}
+
+priv fn merge_jobs(c: Campaign, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(out)? { fail std.Malformed { at: 0 } }
+    let tmp = "$out.partial"
+    let fd = std.sys.Fs.open(tmp, .CreateNew)?
+    errdefer {
+        try { std.sys.Fs.remove(tmp)? } catch { _ => std.sys.Stdio.eprintln("could not remove $tmp") }
+    }
+    let counts = try { stream_jobs(c, fd)? } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    std.sys.Fs.close(move fd)?
+    if std.sys.Fs.exists(out)? { fail std.Malformed { at: 0 } }
+    std.sys.Fs.rename(tmp, out)?
+    let (raw, unique) = counts
+    std.sys.Stdio.eprintln("merged games=${c.games} raw=$raw unique=$unique out=$out")
+}
+
+// Keep only the position hashes across games. Write the count once all
+// expected jobs have passed validation, before publishing the result.
+priv fn stream_jobs(c: Campaign, fd: std.os.Fd) -> (u64, u64) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.write_all(fd, encode_rdata([], c.seed))?
+    let seen = Set.new<u64>()
+    let raw: u64 = 0
+    for id in 1..=c.games {
+        let rows = read_job(c, id)?
+        raw += rows.len()
+        let unique: Vec<TrainSample> = []
+        for j in 0..rows.len() {
+            if seen.insert(rows[j].hash) { unique.push(rows[j]) }
+        }
+        let bytes = encode_rdata(unique, c.seed)
+        std.sys.Fs.write_all(fd, bytes[RDAT_HEADER_BYTES..bytes.len()])?
+    }
+    if seen.len() == 0 { fail std.Malformed { at: 0 } }
+    let count = std.bytes.Bytes.new()
+    count.push_u64_le(seen.len())
+    if std.sys.Fs.write_at(fd, 16, count.view_of())? != 8 { fail std.Malformed { at: 16 } }
+    (raw, seen.len())
+}
+
+priv fn run_cluster(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
+    if args.len() == 7 && args[1] == "plan" {
+        create_plan(args)?
+        return 0
+    }
+    if args.len() < 4 { fail std.Malformed { at: 0 } }
+    let c = read_plan(args[2])?
+    if args[1] == "merge" && args.len() == 4 {
+        merge_jobs(c, args[3])?
+        return 0
+    }
+    if args[1] == "coordinator" && args.len() == 5 {
+        let lease = number(args[4])?
+        if lease < 1 || lease > 86400 { fail std.Malformed { at: 0 } }
+        serve(c, port_of(args[3])?, lease)?
+        return 0
+    }
+    if (args[1] == "worker" && args.len() == 5) || (args[1] == "offline" && args.len() == 6) {
+        let bytes = std.sys.Fs.read(args[3])?
+        if std.enc.hex_32(std.crypto.sha256(bytes)) != c.network {
+            std.sys.Stdio.eprintln("network differs from plan")
+            return 2
+        }
+        let net = try { regicide.core.nnue.deserialize_rnue(bytes)? } catch { _ => fail std.Malformed { at: 0 } }
+        let tables = regicide.core.board.Tables.new()
+        if args[1] == "worker" {
+            work(c, port_of(args[4])?, tables, net)?
+        } else {
+            let index = number(args[4])?
+            let total = number(args[5])?
+            if index == 0 || index > total || total > c.games { fail std.Malformed { at: 0 } }
+            let id = index
+            while id <= c.games {
+                let path = job_path(c, id)
+                if std.sys.Fs.exists(path)? {
+                    let _ = read_job(c, id)?
+                } else {
+                    std.sys.Fs.write_atomic(path, play_job(c, id, tables, net))?
+                    std.sys.Stdio.eprintln("saved game=$id")
+                }
+                id += total
+            }
+        }
+        return 0
+    }
+    fail std.Malformed { at: 0 }
+}
+
+pub fn cluster(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    try { run_cluster(args)? } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("invalid arguments, plan or shard, or output already exists\nregicide_match cluster plan NEW_DIR GAMES NODES SEED NET\n  coordinator DIR PORT LEASE_SECONDS\n  worker DIR NET PORT\n  offline DIR NET INDEX COUNT\n  merge DIR NEW_FILE")
+            2
+        },
+        e => {
+            std.sys.Stdio.eprintln("cluster I/O failed: ${e.path} (check plan, shards, permissions and coordinator)")
+            1
+        },
+    }
+}
