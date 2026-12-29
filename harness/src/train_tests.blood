@@ -59,12 +59,14 @@ test "rdata binary round trip deduplication and tiny 32-position overfit test wi
             seed: 7,
             use_swa: false,
         }
-        let (qnet, rep) = train_nnue(unique, cfg, .None)
+        let (qnet, rep) = train_nnue(unique, cfg, .None, npath)
 
+        // The best network is already on disk before the caller saves the result
         let ok_rnue = try {
+            let best = regicide.core.nnue.load_rnue_file(npath)?
             regicide.core.nnue.save_rnue_file(npath, qnet)?
             let re = regicide.core.nnue.load_rnue_file(npath)?
-            re.checksum == qnet.checksum && re.checksum != 0
+            best.checksum == qnet.checksum && re.checksum == qnet.checksum && re.checksum != 0
         } catch {
             regicide.core.nnue.NnueError.Io
             | regicide.core.nnue.NnueError.BadMagic
@@ -75,14 +77,6 @@ test "rdata binary round trip deduplication and tiny 32-position overfit test wi
             | regicide.core.nnue.NnueError.ChecksumMismatch
             | regicide.core.nnue.NnueError.WeightOutOfRange => false,
         }
-
-        let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false }
-
-        assert ok_io
-        assert ok_rnue
-        assert rep.best_val_loss < rep.init_val_loss * 0.1
-        assert rep.quant_mae_cp < 5.0
-        assert !rep.swa_selected
 
         // Verify zero-alloc multi-threaded persistent-worker trainer + SWA tail path (`threads=4`)
         let cfg_mt = TrainConfig {
@@ -96,7 +90,15 @@ test "rdata binary round trip deduplication and tiny 32-position overfit test wi
             seed: 13,
             use_swa: true,
         }
-        let (qnet_mt, rep_mt) = train_nnue(unique, cfg_mt, .None)
+        let (qnet_mt, rep_mt) = train_nnue(unique, cfg_mt, .None, npath)
+
+        let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false }
+
+        assert ok_io
+        assert ok_rnue
+        assert rep.best_val_loss < rep.init_val_loss * 0.1
+        assert rep.quant_mae_cp < 5.0
+        assert !rep.swa_selected
         assert rep_mt.best_val_loss < rep_mt.init_val_loss * 0.4
         assert rep_mt.swa_val_loss < rep_mt.init_val_loss * 0.4
         assert rep_mt.best_val_loss <= rep_mt.swa_val_loss

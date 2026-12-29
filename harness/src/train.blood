@@ -1313,14 +1313,33 @@ pub fn measure_quant_mae_cp(f: FloatNnue, q: regicide.core.nnue.NnueNetwork, sam
     err_sum / n.to_f64()
 }
 
+/// A loss in thousandths, as `2.183e-3`.
+priv fn loss_text(loss: f64) -> str {
+    let v = (loss * 1_000_000.0 + 0.5).to_u64()
+    let frac = v % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${v / 1000}.$pad${frac}e-3"
+}
+
+/// A failed write only costs the checkpoint, so training goes on.
+priv fn save_best(path: str, net: regicide.core.nnue.NnueNetwork) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        regicide.core.nnue.save_rnue_file(path, net)?
+    } catch {
+        e => { std.sys.Stdio.eprintln("warning: could not write $path ($e)") },
+    }
+}
+
 /// Train a `FloatNnue` (`RNUE0001`) on `all_samples` using strict game-ID train/val split,
 /// zero-per-batch-allocation persistent worker gradient buffers across up to 10 Apple M4 cores,
 /// cosine LR schedule, Stochastic Weight Averaging (SWA), best-validation checkpointing, and quantization audit.
+/// Prints a line per epoch and writes each new best network to `out_path`.
 pub fn train_nnue(
     all_samples: [TrainSample],
     cfg: TrainConfig,
-    init_net: Option<regicide.core.nnue.NnueNetwork>
-) -> (regicide.core.nnue.NnueNetwork, TrainReport) needs { std.tasks.Tasks } {
+    init_net: Option<regicide.core.nnue.NnueNetwork>,
+    out_path: str
+) -> (regicide.core.nnue.NnueNetwork, TrainReport) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let t0 = std.perf.now_ns()
 
     // Strict game-level split: game_id % 20 == 0 -> held-out validation (~5%), rest -> train (~95%)
@@ -1354,6 +1373,7 @@ pub fn train_nnue(
     let final_train_loss: f64 = init_val_loss
 
     let n_train = train_set.len()
+    std.sys.Stdio.eprintln("train=$n_train val=${val_set.len()} init_val_loss=${loss_text(init_val_loss)}")
     let order: Vec<u64> = Vec.with_capacity(n_train)
     for i in 0..n_train { order.push(i) }
     let rng = cfg.seed ^ 0xA5A5_5A5A_1234_5678
@@ -1459,7 +1479,9 @@ pub fn train_nnue(
             best_val_loss = vloss
             best_q = quantize_float_nnue(f)
             best_quant_mae_cp = measure_quant_mae_cp(f, best_q, val_set)
+            save_best(out_path, best_q)
         }
+        std.sys.Stdio.eprintln("epoch=${epoch + 1}/${cfg.epochs} train_loss=${loss_text(final_train_loss)} val_loss=${loss_text(vloss)} best=${loss_text(best_val_loss)} elapsed_s=${(std.perf.now_ns() - t0) / 1_000_000_000}")
         if cfg.use_swa && epoch >= swa_start {
             let i0: u64 = 0
             while i0 < f.ft_shared.len() {

@@ -518,7 +518,7 @@ priv fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         }
     }
 
-    let (qnet, rep) = harness.train.train_nnue(unique, cfg, init_opt)
+    let (qnet, rep) = harness.train.train_nnue(unique, cfg, init_opt, out_path)
     let saved = try {
         regicide.core.nnue.save_rnue_file(out_path, qnet)?
         true
