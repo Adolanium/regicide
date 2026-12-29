@@ -15,7 +15,7 @@ Regicide uses a 100% original neural evaluation pipeline (**Route A**) designed,
 `HalfKA_hm(8 king buckets × 768 = 6,144 features) → L1 = 384 (per perspective, i16) → SCReLU → 8 Output Buckets`
 
 - **Parameters:** `2,365,832` quantized parameters (`4,731,744` bytes / `4.51 MiB`) — fits inside Apple M4's shared L2 cache.
-- **Shipped Weights:** [`data/regicide.rnue`](../data/regicide.rnue) (`regicide_rnue2_384_gen6_pure6_56ep_l05_swa.rnue`, SHA-256 `88fad9588729fd1a688a76db5db791b18a2a763eb09f666ba3505ccb8d79b5ef`).
+- **Shipped Weights:** [`data/regicide.rnue`](../data/regicide.rnue) (`gen7_all_56ep.rnue`, SHA-256 `e723215e796f15505bdf72b76ac70c4e68b44807863c47a67dd42e609527e2eb`).
 
 ### 2.1 Feature Indexing & Horizontal Mirroring
 
@@ -92,7 +92,7 @@ Implemented entirely in [`harness/src/train.blood`](../harness/src/train.blood):
 - **Stronger Bucket Regularization (M14):** Bucket-specific residual weights receive `10×` weight decay (`wd_bk = 10 * wd`) and `0.20×` learning rate (`lr_bk = 0.20 * lr`) relative to `ft_shared`, preventing sparse king-bucket overfitting at wider `L1 = 384`.
 - **10-Core Zero-Allocation SIMD Reduction:** Persistent per-worker `BatchGrad` buffers + 8-way parallel `par_for_chunks_mut` worker gradient reduction (`8 × 768` feature chunks, bit-identical deterministic checksum, `+35.4%` wall-time speedup over serial reduction) + `f32x4` FMA AdamW + tail-30% Cosine Stochastic Weight Averaging (`SWA`) with automatic validation-loss safeguarding.
 
-### 4.1 Self-Play Corpora Generated (`16.52M` Deduplicated Pure-NNUE Positions)
+### 4.1 Self-Play Corpora Generated (`36.78M` Deduplicated Pure-NNUE Positions)
 
 | Dataset | Teacher Engine | Games | Unique Pos | W / D / B | Wall Time | SHA-256 (prefix) |
 |---|---|---:|---:|---|---:|---|
@@ -104,6 +104,7 @@ Implemented entirely in [`harness/src/train.blood`](../harness/src/train.blood):
 | `gen4_m8_40k.rdata` | M8 + Gen 3 Pure, 14k nodes/mv, `d<=24`, 10T | `40,000` | `3,003,785` | `15216 / 12741 / 12043` | `2,861s` | `81617dbfc548` |
 | `gen5_m10_48k.rdata` | M10 + Gen 4 Pure (`~3029 Elo` 1T), 16k nodes/mv, 10T | `48,000` | `3,632,974` | `18219 / 15395 / 14386` | `4,003s` | `5fc2325e29e5` |
 | `gen6_m12_56k.rdata` | M12 + Gen 5 Pure5 (`~3121 Elo` 1T), 18k nodes/mv, 6 plies, 10T | `56,000` | `4,119,362` | `21817 / 16917 / 17266` | `4,712s` | `897bf5eac1b9` |
+| `gen7_m14_5k_274k.games` | 0.2.0 + `gen6_pure6` NNUE, 5k nodes/mv, 8–9 random plies, 32 vCPU Linux | `274,323` | `20,365,871` | `104512 / 65656 / 104155` | `3,600s` | `b4045d883ece` |
 
 ---
 
@@ -135,6 +136,7 @@ Every architecture below was fully implemented in 100% Blood SIMD, verified bit-
 | `gen3_pure` (`RNUE0001`) | Pure `gen1..3` (`5.94M`) | `lambda=0.06`, `wd=1.5e-4`, 28 ep | `1.87e-3` | `7.20 cp` | **`+124.50 Elo`** (`29/28/7`) vs M7.1 (`+43.66` vs Gen2) | `f793fe295d1c` |
 | `gen4_pure4_ft34_swa` (`RNUE0001`) | Pure `gen1..4` (`8.86M`) → FT `gen3..4` | 32 ep SWA + 10 ep FT | `2.01e-3` | `5.74 cp` | **`+60.31 Elo`** (`48/54/26`, 128g) vs M8 | `62902a6e8a0b` |
 | `gen5_pure5_48ep_l05_swa` (`RNUE0001`) | Pure `gen1..5` (`12.45M`) | 48 ep SWA, `lambda=0.05`, `wd=2e-4` | `1.97e-3` | `5.49 cp` | **`+74.40 Elo`** (`48/59/21`, 128g, `0` double-losses) vs M10 | `809501b85240` |
-| **`data/regicide.rnue` (`RNUE0002`, `L1=384`)** | **Pure `gen6..1` newest-first (`16.52M`)** | **56 ep SWA, `lambda=0.05`, `wd=2.5e-4`, `wd_bk=10x`, `lr_bk=0.20`** | **`2.18e-3` (`gen5`) / `2.30e-3` (`gen6`)** | **`~5 cp`** | **`+8.14 Elo` (1T 128g) & `+36.32 Elo` (4T 48g, `0` double-losses) vs M13** | **`88fad9588729`** |
+| `gen6_pure6_56ep_l05_swa` (`RNUE0002`, `L1=384`) | **Pure `gen6..1` newest-first (`16.52M`)** | **56 ep SWA, `lambda=0.05`, `wd=2.5e-4`, `wd_bk=10x`, `lr_bk=0.20`** | **`2.18e-3` (`gen5`) / `2.30e-3` (`gen6`)** | **`~5 cp`** | **`+8.14 Elo` (1T 128g) & `+36.32 Elo` (4T 48g, `0` double-losses) vs M13** | **`88fad9588729`** |
+| **`data/regicide.rnue` (`gen7_all_56ep`, `RNUE0002`, `L1=384`)** | **`gen6..1`, then `gen7` (`36.78M`)** | **Same settings as `gen6_pure6`, seed 42** | **`2.01e-3` (`gen6`) / `2.13e-3` (all)** | **`7.26 cp`** | **`+53.22 Elo` `[+37.16, +69.51]` (1T, 1,000g, ordinary openings) and `+72.25 Elo` `[+56.96, +87.81]` (1T, 1,000g, `6+0.06`) vs `gen6_pure6`** | **`e723215e796f`** |
 
 *(Full per-match Elo progression and Stockfish 19 benchmarks live in [docs/benchmarks.md](benchmarks.md).)*
