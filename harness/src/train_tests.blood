@@ -41,7 +41,7 @@ test "rdata binary round trip deduplication and tiny 32-position overfit test wi
         let npath = std.path.join(tmp.path(), "tiny.rnue")
         let ok_io = try {
             save_rdata_file(rpath, unique, 99)?
-            let loaded = load_rdata_file(rpath)?
+            let loaded = load_samples(rpath)?
             loaded.len() == unique.len() && loaded[0].hash == unique[0].hash && loaded[0].score_white == unique[0].score_white
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } => false,

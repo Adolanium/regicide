@@ -7,29 +7,41 @@ priv fn port_of(s: str) -> u16 fails { std.Malformed } {
 }
 
 // One bounded request per connection. The next assignment acknowledges
-// the previous result only after the coordinator has published it on disk.
-priv const WAIT_JOB: u64 = 1000001
-priv const DONE_JOB: u64 = 1000002
-priv const COMPLETE: u64 = std.u64.MAX
+// the previous result only after the coordinator has written it to its shard.
+priv const WAIT_JOB: u64 = std.u64.MAX - 1
+priv const DONE_JOB: u64 = std.u64.MAX
 
 priv struct Queue {
-    deadlines: Vec<u64>
-    cursor: u64
+    done: Vec<bool>
     completed: u64
+    next: u64                  // games before this one have all been handed out
+    leases: Vec<(u64, u64)>    // game and deadline for everything in progress
 }
 
+// Overdue games come first, then the next one nobody has had.
 priv fn assign(mut q: Queue, now: u64, duration: u64) -> u64 {
-    let count = q.deadlines.len()
-    if q.completed == count { return DONE_JOB }
-    for _ in 0..count {
-        let slot = q.cursor
-        q.cursor = (slot + 1) % count
-        if q.deadlines[slot] <= now {
-            q.deadlines[slot] = now + duration
-            return slot + 1
+    if q.completed == q.done.len() { return DONE_JOB }
+    for i in 0..q.leases.len() {
+        let (id, deadline) = q.leases[i]
+        if deadline <= now {
+            q.leases[i] = (id, now + duration)
+            return id
+        }
+    }
+    while q.next < q.done.len() {
+        q.next += 1
+        if !q.done[q.next - 1] {
+            q.leases.push((q.next, now + duration))
+            return q.next
         }
     }
     WAIT_JOB
+}
+
+priv fn retire(mut q: Queue, id: u64) {
+    q.done[id - 1] = true
+    q.completed += 1
+    q.leases = q.leases.filter { lease => lease.0 != id }
 }
 
 priv fn receive(fd: std.os.Fd, count: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Clock }
@@ -76,6 +88,8 @@ priv fn work(c: Campaign, port: u16, tables: regicide.core.board.Tables, net: re
     empty.push_bytes(tag)
     let packet = empty.view_of().clone()
     let retries: u64 = 0
+    let played: u64 = 0
+    let reported = std.sys.Clock.now()
     loop {
         let id = try { exchange(c, port, packet)? } catch {
             e => {
@@ -93,32 +107,31 @@ priv fn work(c: Campaign, port: u16, tables: regicide.core.board.Tables, net: re
             continue
         }
         if id == 0 || id > c.games { fail std.Malformed { at: 0 } }
-        std.sys.Stdio.eprintln("playing game=$id")
         packet = play_job(c, id, tables, net)
+        played += 1
+        if std.sys.Clock.now() - reported >= REPORT_NS {
+            reported = std.sys.Clock.now()
+            std.sys.Stdio.eprintln("played=$played last=$id")
+        }
     }
 }
 
-priv fn handle_job(c: Campaign, fd: std.os.Fd, mut q: Queue, duration: u64)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+// Only the shard and the queue change, and the queue only after the game is saved.
+priv fn handle_job(c: Campaign, tables: regicide.core.board.Tables, fd: std.os.Fd, shard: std.os.Fd, mut end: u64, mut q: Queue, duration: u64)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let size = read_u64_le(receive(fd, 8)?, 0)
-    if size < 40 || size > MAX_JOB { fail std.Malformed { at: 0 } }
+    if size < 40 || size > MAX_PACKET { fail std.Malformed { at: 0 } }
     let packet = receive(fd, size)?
-    let id = read_u64_le(packet, 0)
-    if id == 0 {
-        if size != 40 || !std.crypto.hmac_sha256_verify(c.key, packet[0..8], packet[8..40]) {
+    if size == 40 {
+        if read_u64_le(packet, 0) != 0 || !std.crypto.hmac_sha256_verify(c.key, packet[0..8], packet[8..40]) {
             fail std.Malformed { at: 0 }
         }
     } else {
-        if id > c.games { fail std.Malformed { at: 0 } }
-        let rows = unpack(c, id, packet)?
-        let path = job_path(c, id)
-        if q.deadlines[id - 1] == COMPLETE {
-            if std.sys.Fs.read(path)? != packet { fail std.Malformed { at: 0 } }
-        } else {
-            std.sys.Fs.write_atomic(path, packet)?
-            q.deadlines[id - 1] = COMPLETE
-            q.completed += 1
-            std.sys.Stdio.eprintln("saved game=$id rows=${rows.len()} completed=${q.completed}/${c.games}")
+        let id = packet_id(c, packet)?
+        let _ = game_samples(tables, packet[8..size - 32], 0)?
+        if !q.done[id - 1] {
+            append_packet(shard, mut end, packet)?
+            retire(mut q, id)
         }
     }
     let next = assign(mut q, std.sys.Clock.now(), duration)
@@ -129,25 +142,33 @@ priv fn handle_job(c: Campaign, fd: std.os.Fd, mut q: Queue, duration: u64)
     std.sys.Net.send(fd, response.view_of())?
 }
 
-priv fn serve(c: Campaign, port: u16, lease: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed } {
-    let lock = std.sys.Fs.try_lock_path("${c.dir}/coordinator.lock")?
-    let .Some(guard) = lock else { fail std.Malformed { at: 0 } }
-    defer guard.release()
-    let q = Queue { deadlines: [], cursor: 0, completed: 0 }
-    for id in 1..=c.games {
-        if std.sys.Fs.exists(job_path(c, id))? {
-            let _ = read_job(c, id)?
-            q.completed += 1
-            q.deadlines.push(COMPLETE)
-        } else { q.deadlines.push(0) }
+priv fn serve(c: Campaign, port: u16, lease: u64, tables: regicide.core.board.Tables)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = std.path.join(c.dir, "coordinator.shard")
+    let .Some(guard) = std.sys.Fs.try_lock_path(path)? else {
+        std.sys.Stdio.eprintln("another coordinator is running for ${c.dir}")
+        fail std.sys.IoError { kind: .WouldBlock, path }
     }
+    defer guard.release()
+    let saved = scan_shards(c)?
+    let q = Queue { done: saved.at.map { at => at != 0 }, completed: saved.found, next: 0, leases: [] }
+    let shard = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move shard)
+    let end = std.sys.Fs.size(shard)?
     let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move server)
     std.sys.Net.set_nonblocking(server, true)?
     std.sys.Stdio.eprintln("listening 127.0.0.1:$port recovered=${q.completed}/${c.games}")
     let finished: u64 = 0
+    let reported = std.sys.Clock.now()
+    let announced = q.completed
     loop {
+        if q.completed != announced && (std.sys.Clock.now() - reported >= REPORT_NS || q.completed == c.games) {
+            reported = std.sys.Clock.now()
+            announced = q.completed
+            std.sys.Fs.sync(shard, .Ordered)?
+            std.sys.Stdio.eprintln("completed=$announced/${c.games}")
+        }
         if q.completed == c.games {
             if finished == 0 { finished = std.sys.Clock.now() }
             if std.sys.Clock.now() - finished >= 1500000000 { break }
@@ -162,8 +183,8 @@ priv fn serve(c: Campaign, port: u16, lease: u64) needs { std.sys.Fs, std.sys.Ne
             },
         }
         defer std.sys.Net.close_quiet(move fd)
-        try { handle_job(c, fd, mut q, lease * 1000000000)? } catch {
-            std.Malformed { .. } => std.sys.Stdio.eprintln("rejected invalid or conflicting submission"),
+        try { handle_job(c, tables, fd, shard, mut end, mut q, lease * 1000000000)? } catch {
+            std.Malformed { .. } => std.sys.Stdio.eprintln("rejected an invalid submission"),
             std.sys.IoError { .. } => std.sys.Stdio.eprintln("request I/O error, check storage and connection"),
         }
     }

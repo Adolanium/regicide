@@ -1,0 +1,166 @@
+namespace harness.train
+
+// One self-play game, stored as moves instead of positions. A body is
+//   result (0 Black won, 1 draw, 2 White won)
+//   start FEN length and text, length 0 for the standard start
+//   opening move count, then that many move numbers
+//   for every later ply, a move number and the change in score
+// A move number counts the legal moves with a smaller 16-bit code (from, to,
+// then flags, low bits first), so it doesn't depend on generation order. Scores
+// are centipawns for White, clamped to 10,000, as zigzag varint differences.
+priv const MAX_PLIES: u64 = 320
+priv const MAX_OPENING: u64 = 200
+priv const MAX_SCORE: i32 = 10000
+priv const MAX_BODY: u64 = 3 + 255 + MAX_OPENING + MAX_PLIES * 4
+
+priv fn move_number(list: regicide.core.types.MoveList, mv: u32) -> u8 {
+    let n: u64 = 0
+    for i in 0..list.count {
+        if list.moves[i] < mv { n += 1 }
+    }
+    n.to_u8()
+}
+
+priv fn numbered_move(list: regicide.core.types.MoveList, n: u8) -> u32 fails { std.Malformed } {
+    for i in 0..list.count {
+        if move_number(list, list.moves[i]) == n { return list.moves[i] }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn push_score(mut out: Vec<u8>, change: i32) {
+    let z = if change < 0 { (-change).to_u32() * 2 - 1 } else { change.to_u32() * 2 }
+    while z >= 128 {
+        out.push((z & 127).to_u8() | 128)
+        z = z >> 7
+    }
+    out.push(z.to_u8())
+}
+
+// Three bytes hold any change between two clamped scores.
+priv fn read_score(body: [u8], mut at: u64) -> i32 fails { std.Malformed } {
+    let z: u32 = 0
+    for i in 0..3 {
+        if at >= body.len() { break }
+        let b = body[at]
+        at += 1
+        z = z | ((b & 127).to_u32() << (i * 7).to_u32())
+        if b < 128 {
+            return if (z & 1) == 1 { -((z >> 1).to_i32()) - 1 } else { (z >> 1).to_i32() }
+        }
+    }
+    fail std.Malformed { at }
+}
+
+/// Replay a stored game and keep the quiet positions worth training on: past the
+/// second ply, not in check, no capture or promotion chosen, no decided score.
+priv fn game_samples(t: regicide.core.board.Tables, body: [u8], id: u32) -> Vec<TrainSample> fails { std.Malformed } {
+    if body.len() < 3 || body.len() > MAX_BODY || body[0] > 2 { fail std.Malformed { at: 0 } }
+    let fen_end = 2 + body[1].to_u64()
+    if fen_end >= body.len() { fail std.Malformed { at: 1 } }
+    let b = if fen_end == 2 {
+        regicide.core.board.Board.startpos(t)
+    } else {
+        let fen = std.text.from_utf8_slice(body[2..fen_end])?
+        try { regicide.core.board.Board.from_fen(fen, t)? } catch { _ => fail std.Malformed { at: 2 } }
+    }
+    let at = fen_end + 1
+    let play = at + body[fen_end].to_u64()
+    if play > body.len() { fail std.Malformed { at: fen_end } }
+    let list = regicide.core.types.MoveList.new()
+    while at < play {
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        b.make_move(t, numbered_move(list, body[at])?)
+        at += 1
+    }
+    let rows: Vec<TrainSample> = Vec.with_capacity(96)
+    let score: i32 = 0
+    let ply: u64 = 0
+    while at < body.len() {
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        let mv = numbered_move(list, body[at])?
+        at += 1
+        score += read_score(body, mut at)?
+        if ply >= MAX_PLIES || score < -MAX_SCORE || score > MAX_SCORE { fail std.Malformed { at } }
+        let tactical = regicide.core.types.move_is_capture(mv) || regicide.core.types.move_is_promo(mv)
+        if ply >= 2 && !tactical && score > -3000 && score < 3000 && !b.in_check(t) {
+            rows.push(pack_board_sample(b, score.to_i16(), body[0], id))
+        }
+        b.make_move(t, mv)
+        ply += 1
+    }
+    rows
+}
+
+// Finished games in one file: a 32-byte header (magic, games, nodes per move,
+// seed), each body behind its 16-bit length, then the SHA-256 of all of it.
+priv const GAMES_MAGIC: str = "RGAM0001"
+priv const GAMES_HEADER: u64 = 32
+
+priv fn games_header(games: u64, nodes: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(GAMES_HEADER)
+    out.push_str(GAMES_MAGIC)
+    out.push_u64_le(games)
+    out.push_u64_le(nodes)
+    out.push_u64_le(seed)
+    out.into_vec()
+}
+
+priv fn is_games(data: [u8]) -> bool {
+    data.len() >= 8 && data[0..8] == std.bytes.of_str(GAMES_MAGIC)
+}
+
+// Where each body starts and ends, once the length and checksum hold up.
+priv fn game_spans(data: [u8]) -> Vec<(u64, u64)> fails { std.Malformed } {
+    if !is_games(data) || data.len() < GAMES_HEADER + 32 { fail std.Malformed { at: 0 } }
+    let end = data.len() - 32
+    if std.crypto.sha256(data[0..end]) != data[end..data.len()] { fail std.Malformed { at: end } }
+    let spans: Vec<(u64, u64)> = []
+    let at = GAMES_HEADER
+    while at + 2 <= end {
+        let from = at + 2
+        let to = from + data[at].to_u64() + (data[at + 1].to_u64() << 8)
+        if to > end { break }
+        spans.push((from, to))
+        at = to
+    }
+    if at != end || spans.len() != read_u64_le(data, 8) { fail std.Malformed { at } }
+    spans
+}
+
+/// Load training positions from stored games or from an RDAT0001 file.
+pub fn load_samples(path: str) -> Vec<TrainSample> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let data = std.sys.Fs.read(path)?
+    if !is_games(data) { return decode_rdata(data)? }
+    let t = regicide.core.board.Tables.new()
+    let spans = game_spans(data)?
+    let out: Vec<TrainSample> = []
+    for i in 0..spans.len() {
+        let (from, to) = spans[i]
+        let rows = game_samples(t, data[from..to], (i + 1).to_u32())?
+        for j in 0..rows.len() { out.push(rows[j]) }
+    }
+    out
+}
+
+priv fn print_stats(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let data = std.sys.Fs.read(path)?
+    let spans = game_spans(data)?
+    let t = regicide.core.board.Tables.new()
+    let games = Set.new<u64>()
+    let seen = Set.new<u64>()
+    let positions: u64 = 0
+    let empty: u64 = 0
+    for i in 0..spans.len() {
+        let (from, to) = spans[i]
+        let body = data[from..to]
+        let _ = games.insert(read_u64_le(std.crypto.sha256(body), 0))
+        let rows = game_samples(t, body, 0)?
+        if rows.len() == 0 { empty += 1 }
+        positions += rows.len()
+        for j in 0..rows.len() { let _ = seen.insert(rows[j].hash) }
+    }
+    let per = if positions == 0 { 0 } else { data.len() * 100 / positions }
+    let cents = if per % 100 < 10 { "0${per % 100}" } else { "${per % 100}" }
+    std.sys.Stdio.write_out("games=${spans.len()} distinct_games=${games.len()} games_without_positions=$empty\npositions=$positions distinct_positions=${seen.len()}\nbytes=${data.len()} bytes_per_position=${per / 100}.$cents\n")?
+}

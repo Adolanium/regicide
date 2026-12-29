@@ -401,7 +401,7 @@ priv fn run_datagen_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     let sum = try {
         harness.train.run_datagen(cfg, openings, net_opt, out_path)?
     } catch {
-        std.sys.IoError { .. } => {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
             std.sys.Stdio.eprintln("error: datagen write failed")
             return 1
         },
@@ -486,7 +486,7 @@ priv fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     let game_offset: u32 = 0
     for d in 0..data_paths.len() {
         let loaded = try {
-            harness.train.load_rdata_file(data_paths[d])?
+            harness.train.load_samples(data_paths[d])?
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } => {
                 std.sys.Stdio.eprintln("error: failed to load training shard ${data_paths[d]}")
