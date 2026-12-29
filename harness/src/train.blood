@@ -258,7 +258,7 @@ priv fn splitmix64(mut state: u64) -> u64 {
 pub struct DatagenConfig {
     pub num_games: u64 = 1000
     pub nodes_per_move: u64 = 6000
-    pub random_plies: u64 = 4
+    pub random_plies: u64 = 8
     pub threads: u64 = 4
     pub seed: u64 = 1
     pub hash_mb: u64 = 4
@@ -290,6 +290,76 @@ priv fn clone_net_opt(net_opt: Option<regicide.core.nnue.NnueNetwork>) -> Option
     }
 }
 
+// Hash the seed and the game ID together, so no two games share a stretch of
+// random numbers. Stepping the seed by ID would hand neighbours the same stream.
+priv fn game_rng(seed: u64, id: u64) -> u64 {
+    let state = seed
+    let mixed = splitmix64(mut state) ^ id
+    splitmix64(mut mixed)
+}
+
+// A supplied opening three times in four, otherwise the standard start, then
+// `plies` random moves or one more. The odd move gives both sides the first turn.
+priv fn random_opening(t: regicide.core.board.Tables, openings: [str], plies: u64, mut rng: u64) -> regicide.core.board.Board {
+    let b = regicide.core.board.Board.startpos(t)
+    if openings.len() > 0 && (splitmix64(mut rng) & 3) != 0 {
+        let fen = openings[splitmix64(mut rng) % openings.len()]
+        b = try {
+            regicide.core.board.Board.from_fen(fen, t)?
+        } catch {
+            regicide.core.board.FenError.BadFieldCount
+            | regicide.core.board.FenError.BadRankCount
+            | regicide.core.board.FenError.BadRankWidth
+            | regicide.core.board.FenError.BadPieceChar
+            | regicide.core.board.FenError.BadKingCount
+            | regicide.core.board.FenError.PawnOnBackRank
+            | regicide.core.board.FenError.BadSide
+            | regicide.core.board.FenError.BadCastling
+            | regicide.core.board.FenError.BadEnPassant
+            | regicide.core.board.FenError.BadHalfmove
+            | regicide.core.board.FenError.BadFullmove
+            | regicide.core.board.FenError.OpponentInCheck => {
+                regicide.core.board.Board.startpos(t)
+            },
+        }
+    }
+    let count = if plies == 0 { 0 } else { plies + (splitmix64(mut rng) & 1) }
+    let list = regicide.core.types.MoveList.new()
+    for _ in 0..count {
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        if list.count == 0 { break }
+        b.make_move(t, list.moves[splitmix64(mut rng) % list.count])
+    }
+    b
+}
+
+// Redraw until a shallow search calls the opening playable, within 250 cp. The
+// cap only matters when the caller's own openings are all lopsided.
+priv fn pick_opening(
+    t: regicide.core.board.Tables,
+    mut tt: regicide.core.tt.TranspositionTable,
+    mut st: regicide.core.search.SearchState,
+    stop_flag: std.sync.Atomic<bool>,
+    openings: [str],
+    plies: u64,
+    mut rng: u64
+) -> regicide.core.board.Board {
+    let lim = regicide.core.search.SearchLimits { max_depth: 4, max_nodes: 800 }
+    let b = random_opening(t, openings, plies, mut rng)
+    for _ in 0..200 {
+        if regicide.core.movegen.game_status(b, t) == regicide.core.board.GameStatus.Ongoing {
+            tt.clear()
+            st.clear_heuristics()
+            let res = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
+                regicide.core.search.search(mut b, t, mut tt, lim, [], stop_flag, mut st)
+            }
+            if res.score >= -250 && res.score <= 250 { break }
+        }
+        b = random_opening(t, openings, plies, mut rng)
+    }
+    b
+}
+
 priv fn play_selfplay_game(
     t: regicide.core.board.Tables,
     mut tt: regicide.core.tt.TranspositionTable,
@@ -300,61 +370,7 @@ priv fn play_selfplay_game(
     cfg: DatagenConfig,
     mut rng: u64
 ) -> (u8, Vec<TrainSample>) {
-    let list = regicide.core.types.MoveList.new()
-    let b = regicide.core.board.Board.startpos(t)
-
-    // Pick opening + bounded random legal plies, rejecting unbalanced hung-piece starts (|eval| > 250 cp)
-    let start_check_lim = regicide.core.search.SearchLimits { max_depth: 4, max_nodes: 800 }
-    for attempt in 0..12 {
-        if openings.len() > 0 && (splitmix64(mut rng) & 3) != 0 {
-            let ofen = openings[splitmix64(mut rng) % openings.len()]
-            b = try {
-                regicide.core.board.Board.from_fen(ofen, t)?
-            } catch {
-                regicide.core.board.FenError.BadFieldCount
-                | regicide.core.board.FenError.BadRankCount
-                | regicide.core.board.FenError.BadRankWidth
-                | regicide.core.board.FenError.BadPieceChar
-                | regicide.core.board.FenError.BadKingCount
-                | regicide.core.board.FenError.PawnOnBackRank
-                | regicide.core.board.FenError.BadSide
-                | regicide.core.board.FenError.BadCastling
-                | regicide.core.board.FenError.BadEnPassant
-                | regicide.core.board.FenError.BadHalfmove
-                | regicide.core.board.FenError.BadFullmove
-                | regicide.core.board.FenError.OpponentInCheck => {
-                    regicide.core.board.Board.startpos(t)
-                },
-            }
-        } else {
-            b = regicide.core.board.Board.startpos(t)
-        }
-        // Mix 2-ply (crisp opening structure) and `cfg.random_plies` (rich diversity)
-        let rplies = if (game_id & 3) == 0 && cfg.random_plies > 2 { 2u64 } else { cfg.random_plies }
-        let ok = for _ in 0..rplies {
-            regicide.core.movegen.gen_legal(b, t, mut list)
-            if list.count == 0 {
-                break false
-            }
-            let mv = list.moves[splitmix64(mut rng) % list.count]
-            b.make_move(t, mv)
-        } else {
-            true
-        }
-        if ok && regicide.core.movegen.game_status(b, t) == regicide.core.board.GameStatus.Ongoing {
-            if attempt >= 10 {
-                break
-            }
-            tt.clear()
-            let check_res = provide { regicide.core.search.SearchReporter.Null, regicide.core.search.SearchClock.Live } {
-                regicide.core.search.search(mut b, t, mut tt, start_check_lim, [], stop_flag, mut st)
-            }
-            let abs_start = if check_res.score < 0 { -check_res.score } else { check_res.score }
-            if abs_start <= 250 {
-                break
-            }
-        }
-    }
+    let b = pick_opening(t, mut tt, mut st, stop_flag, openings, cfg.random_plies, mut rng)
 
     tt.clear()
     st.clear_heuristics()
@@ -464,7 +480,7 @@ pub fn run_datagen(
         black_wins: 0,
     })
 
-    let _ = std.tasks.for_n_bounded(n_workers, n_workers, |wid| {
+    let _ = std.tasks.for_n_bounded(n_workers, n_workers, |_| {
         let tt = regicide.core.tt.TranspositionTable.new_mb(cfg.hash_mb)
         let st = regicide.core.search.SearchState.new()
         let local_net = clone_net_opt(net_opt)
@@ -482,7 +498,7 @@ pub fn run_datagen(
             if gid >= cfg.num_games {
                 break
             }
-            let rng = cfg.seed ^ (gid + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ wid.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            let rng = game_rng(cfg.seed, gid)
             let (wdl, g_samples) = play_selfplay_game(tables, mut tt, mut st, stop_flag, openings, gid.to_u32(), cfg, mut rng)
             if wdl == 2 { lw += 1 } else if wdl == 1 { ld += 1 } else { lb += 1 }
             for i in 0..g_samples.len() {

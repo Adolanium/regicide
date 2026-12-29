@@ -86,7 +86,7 @@ Little-endian, exact total size **`4,731,744` bytes** (`RNUE0002`, `L1 = 384`). 
 
 Implemented entirely in [`harness/src/train.blood`](../harness/src/train.blood):
 
-- **Self-Play Data Generation (`run_datagen`):** Multi-core (10T) self-play with `max_depth=24` endgame cap, randomized opening plies, quiet-position filtering, and `.rdata` serialization.
+- **Self-Play Data Generation (`run_datagen`):** Multi-core (10T) self-play with `max_depth=24` endgame cap, eight or nine random opening moves per game, quiet-position filtering, and `.rdata` serialization.
 - **Newest-First Zobrist Deduplication:** Loading shards newest-first (`gen6 .. gen1`) retains the strongest teacher's evaluation label whenever early-game positions collide across generations.
 - **Virtual Feature Factorization:** Factorizes `ft_shared[768 × L1] + ft_bucket[6144 × L1]` cached into `eff_ft` per batch (50% lower forward memory traffic) and folded once per mini-batch by exact linearity (50% lower backward traffic).
 - **Stronger Bucket Regularization (M14):** Bucket-specific residual weights receive `10×` weight decay (`wd_bk = 10 * wd`) and `0.20×` learning rate (`lr_bk = 0.20 * lr`) relative to `ft_shared`, preventing sparse king-bucket overfitting at wider `L1 = 384`.
