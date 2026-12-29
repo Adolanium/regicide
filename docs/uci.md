@@ -155,7 +155,7 @@ For multiple processes or hosts, see [distributed self-play](distributed-selfpla
   --out /tmp/regicide.rnue
 ```
 
-- Flags: `--data` (repeatable; newest-first retains freshest teacher label on Zobrist hash collisions), `--init` (fine-tuning checkpoint), `--epochs`, `--batch`, `--lr-start`, `--lr-end`, `--lambda` (WDL outcome vs search eval blend), `--wd`, `--no-swa`, `--threads`, `--seed`, `--out`.
+- Flags: `--data` (repeatable, `.rdata` or merged `.games` files; newest-first retains freshest teacher label on Zobrist hash collisions), `--init` (fine-tuning checkpoint), `--epochs`, `--batch`, `--lr-start`, `--lr-end`, `--lambda` (WDL outcome vs search eval blend), `--wd`, `--no-swa`, `--threads`, `--seed`, `--out`.
 
 ### Self-Test & Statistical Power (`selftest`, `power`)
 

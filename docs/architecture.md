@@ -43,7 +43,8 @@ flowchart LR
 - `uci.blood` — Concurrent stdin reader + persistent search worker loop over typed Blood channels (`std.sync.Channel`, `Atomic<bool>` cancellation, CRLF/EOF safe, `SearchReporter` effect layer).
 
 ### `harness/src/` (Testing, Matches & Training)
-- `campaign.blood` and `coordinator.blood` — [Distributed self-play](distributed-selfplay.md), offline game assignment, loopback TCP, recovery and validated dataset merge.
+- `campaign.blood` and `coordinator.blood` — [Distributed self-play](distributed-selfplay.md), offline game assignment, loopback TCP, recovery and merging.
+- `games.blood` — Compact [game records](distributed-selfplay.md#file-format), replayed into training positions.
 - `runner.blood` — Multi-process UCI match orchestrator with independent legality adjudication, clock enforcement, PGN output, resumable `results.tsv`, concurrent dev execution, `--confirm` single-game lock, and fault-injection dummy engines.
 - `stats.blood` — Paired pentanomial variance, normal 95% confidence intervals, Elo conversion, Wald SPRT (`LLR`), and 90%-power sample-size calculator.
 - `train.blood` — 10-core self-play data generator (`max_depth=24` cap, Zobrist deduplication, `.rdata` format) and zero-allocation SIMD (`f32x4`) AdamW + virtual-factorized + 8-way parallel-reduction + tail-30% SWA NNUE trainer.
@@ -88,4 +89,4 @@ Regicide's search (`core/src/search.blood`) combines classical alpha-beta rigor 
 Although Regicide was tuned and benchmarked on Apple Silicon (M4), **zero lines of code depend on macOS or ARM64**:
 - SIMD kernels use Blood's portable `std.simd` vectors (`i16x8`, `f32x4`, `i8x16`), lowered by LLVM to ARM64 NEON on Apple Silicon or AVX2/SSE on Windows/Linux x86_64.
 - Concurrency uses `std.sync.Atomic`, `std.sync.Channel`, and `std.tasks.PoolTasks`.
-- Binary artifacts (`.rnue` weights and `.rdata` training shards) use explicit little-endian encoding with FNV-1a integrity verification.
+- Binary artifacts (`.rnue` weights and `.rdata` training shards) use explicit little-endian encoding with FNV-1a integrity verification. Merged `.games` files are little-endian with a SHA-256 checksum.

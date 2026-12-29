@@ -1,0 +1,80 @@
+namespace harness.train
+
+test "stored games replay to the positions that were played" {
+    let t = regicide.core.board.Tables.new()
+    let fens: [str; 4] = ["", regicide.core.types.KIWIPETE_FEN, "8/PPPk4/8/8/8/8/4Kppp/8 b - - 0 1", "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3"]
+    let list = regicide.core.types.MoveList.new()
+    let rng = game_rng(9, 9)
+    let total: u64 = 0
+    for g in 0..200 {
+        let fen = fens[g % 4]
+        let body: Vec<u8> = [(g % 3).to_u8(), fen.len().to_u8()]
+        for i in 0..fen.len() { body.push(fen.byte(i)) }
+        let b = if fen.is_empty() { regicide.core.board.Board.startpos(t) } else { regicide.core.board.Board.from_fen(fen, t)? }
+        body.push(3)
+        let want: Vec<TrainSample> = []
+        let last: i32 = 0
+        for ply in 0..83 {
+            regicide.core.movegen.gen_legal(b, t, mut list)
+            if list.count == 0 { break }
+            let mv = list.moves[splitmix64(mut rng) % list.count]
+            body.push(move_number(list, mv))
+            if ply >= 3 {
+                let score = if ply % 7 == 0 { 10000 } else if ply % 11 == 0 { -10000 } else { (splitmix64(mut rng) % 6400).to_i32() - 3200 }
+                push_score(mut body, score - last)
+                last = score
+                let quiet = !regicide.core.types.move_is_capture(mv) && !regicide.core.types.move_is_promo(mv) && !b.in_check(t)
+                if ply >= 5 && quiet && score > -3000 && score < 3000 { want.push(pack_board_sample(b, score.to_i16(), body[0], 77)) }
+            }
+            b.make_move(t, mv)
+        }
+        assert game_samples(t, body, 77)? == want
+        total += want.len()
+    }
+    assert total > 5000
+}
+
+test "damaged game bodies fail instead of crashing" {
+    let t = regicide.core.board.Tables.new()
+    let good: Vec<u8> = [2, 0, 0, 5, 20, 5, 0, 5, 0, 5, 0]
+    let rows = game_samples(t, good, 1)?
+    assert rows.len() == 2 && rows[0].score_white == 10
+    let bad: [Vec<u8>; 8] = [
+        [], [2, 0], [3, 0, 0, 5, 20], [2, 0, 9, 5], [2, 0, 0, 20, 0], [2, 0, 0, 5], [2, 0, 0, 5, 255, 255, 255], [2, 0, 0, 5, 255, 255, 127],
+    ]
+    for i in 0..8 {
+        let ok = try { let _ = game_samples(t, bad[i], 1)?; true } catch { std.Malformed { .. } => false }
+        assert !ok
+    }
+    // Any other single-byte change either fails or replays as some legal game.
+    let failed: u64 = 0
+    for i in 0..good.len() {
+        for v in 0..256 {
+            let body = good.clone()
+            body[i] = v.to_u8()
+            let ok = try { let _ = game_samples(t, body, 1)?; true } catch { std.Malformed { .. } => false }
+            if !ok { failed += 1 }
+        }
+    }
+    assert failed > 1000
+}
+
+test "stored game files detect any changed or missing byte" {
+    let data = games_header(1, 100, 7)
+    let body: [u8; 7] = [1, 0, 0, 5, 20, 5, 0]
+    data.push(7)
+    data.push(0)
+    for i in 0..7 { data.push(body[i]) }
+    let sum = std.crypto.sha256(data)
+    for i in 0..32 { data.push(sum[i]) }
+    let spans = game_spans(data)?
+    assert spans.len() == 1 && data[spans[0].0..spans[0].1] == body
+    for i in 0..data.len() {
+        data[i] ^= 4
+        let changed = try { let _ = game_spans(data)?; true } catch { std.Malformed { .. } => false }
+        assert !changed
+        data[i] ^= 4
+        let short = try { let _ = game_spans(data[0..i])?; true } catch { std.Malformed { .. } => false }
+        assert !short
+    }
+}

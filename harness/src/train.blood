@@ -144,11 +144,6 @@ priv fn encode_rdata(samples: [TrainSample], seed: u64) -> Vec<u8> {
     out
 }
 
-/// Load a `.rdata` binary shard into memory.
-pub fn load_rdata_file(path: str) -> Vec<TrainSample> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    decode_rdata(std.sys.Fs.read(path)?)?
-}
-
 priv fn decode_rdata(data: [u8]) -> Vec<TrainSample> fails { std.Malformed } {
     if data.len() < RDAT_HEADER_BYTES {
         fail std.Malformed { at: 0 }
@@ -300,7 +295,10 @@ priv fn game_rng(seed: u64, id: u64) -> u64 {
 
 // A supplied opening three times in four, otherwise the standard start, then
 // `plies` random moves or one more. The odd move gives both sides the first turn.
-priv fn random_opening(t: regicide.core.board.Tables, openings: [str], plies: u64, mut rng: u64) -> regicide.core.board.Board {
+// `out` becomes the start of the game's stored body.
+priv fn random_opening(t: regicide.core.board.Tables, openings: [str], plies: u64, mut rng: u64, mut out: Vec<u8>) -> regicide.core.board.Board {
+    out.clear()
+    out.push(1)
     let b = regicide.core.board.Board.startpos(t)
     if openings.len() > 0 && (splitmix64(mut rng) & 3) != 0 {
         let fen = openings[splitmix64(mut rng) % openings.len()]
@@ -322,13 +320,23 @@ priv fn random_opening(t: regicide.core.board.Tables, openings: [str], plies: u6
                 regicide.core.board.Board.startpos(t)
             },
         }
+        let start = std.bytes.of_str(b.to_fen())
+        out.push(start.len().to_u8())
+        for i in 0..start.len() { out.push(start[i]) }
+    } else {
+        out.push(0)
     }
-    let count = if plies == 0 { 0 } else { plies + (splitmix64(mut rng) & 1) }
+    let count = if plies == 0 { 0 } else { std.num.min(plies + (splitmix64(mut rng) & 1), MAX_OPENING) }
+    let count_at = out.len()
+    out.push(0)
     let list = regicide.core.types.MoveList.new()
     for _ in 0..count {
         regicide.core.movegen.gen_legal(b, t, mut list)
         if list.count == 0 { break }
-        b.make_move(t, list.moves[splitmix64(mut rng) % list.count])
+        let mv = list.moves[splitmix64(mut rng) % list.count]
+        out.push(move_number(list, mv))
+        out[count_at] += 1
+        b.make_move(t, mv)
     }
     b
 }
@@ -342,10 +350,11 @@ priv fn pick_opening(
     stop_flag: std.sync.Atomic<bool>,
     openings: [str],
     plies: u64,
-    mut rng: u64
+    mut rng: u64,
+    mut out: Vec<u8>
 ) -> regicide.core.board.Board {
     let lim = regicide.core.search.SearchLimits { max_depth: 4, max_nodes: 800 }
-    let b = random_opening(t, openings, plies, mut rng)
+    let b = random_opening(t, openings, plies, mut rng, mut out)
     for _ in 0..200 {
         if regicide.core.movegen.game_status(b, t) == regicide.core.board.GameStatus.Ongoing {
             tt.clear()
@@ -355,27 +364,29 @@ priv fn pick_opening(
             }
             if res.score >= -250 && res.score <= 250 { break }
         }
-        b = random_opening(t, openings, plies, mut rng)
+        b = random_opening(t, openings, plies, mut rng, mut out)
     }
     b
 }
 
+// Plays one game and returns its stored body.
 priv fn play_selfplay_game(
     t: regicide.core.board.Tables,
     mut tt: regicide.core.tt.TranspositionTable,
     mut st: regicide.core.search.SearchState,
     stop_flag: std.sync.Atomic<bool>,
     openings: [str],
-    game_id: u32,
     cfg: DatagenConfig,
     mut rng: u64
-) -> (u8, Vec<TrainSample>) {
-    let b = pick_opening(t, mut tt, mut st, stop_flag, openings, cfg.random_plies, mut rng)
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(400)
+    let b = pick_opening(t, mut tt, mut st, stop_flag, openings, cfg.random_plies, mut rng, mut out)
 
     tt.clear()
     st.clear_heuristics()
 
-    let buf: Vec<TrainSample> = Vec.with_capacity(96)
+    let list = regicide.core.types.MoveList.new()
+    let last: i32 = 0
     let wdl_white: u8 = 1 // draw default
     let win_streak: u32 = 0
     let win_side: u8 = 0
@@ -383,7 +394,7 @@ priv fn play_selfplay_game(
     let lim = regicide.core.search.SearchLimits { max_depth: 24, max_nodes: cfg.nodes_per_move }
 
     let ply: u64 = 0
-    while ply < 320 {
+    while ply < MAX_PLIES {
         let gs = regicide.core.movegen.game_status(b, t)
         if gs != regicide.core.board.GameStatus.Ongoing {
             match gs {
@@ -435,29 +446,18 @@ priv fn play_selfplay_game(
             }
         }
 
-        // Filter: keep quiet, non-check, non-mate positions past initial ply 2
-        let is_tactical = regicide.core.types.move_is_capture(mv) || regicide.core.types.move_is_promo(mv)
-        if ply >= 2 && !is_tactical && !b.in_check(t) && abs_sc < 3000 {
-            let clamped = if sc_white > 10000 { 10000i16 } else if sc_white < -10000 { -10000i16 } else { sc_white.to_i16() }
-            buf.push(pack_board_sample(b, clamped, 1, game_id))
-        }
+        let score = std.num.clamp(sc_white, -MAX_SCORE, MAX_SCORE)
+        regicide.core.movegen.gen_legal(b, t, mut list)
+        out.push(move_number(list, mv))
+        push_score(mut out, score - last)
+        last = score
 
         b.make_move(t, mv)
         ply += 1
     }
 
-    // Backfill final game WDL outcome onto every recorded position from this game
-    for i in 0..buf.len() {
-        buf[i].wdl_white = wdl_white
-    }
-    (wdl_white, buf)
-}
-
-priv struct DatagenCollector {
-    pub samples: Vec<TrainSample>
-    pub white_wins: u64
-    pub draws: u64
-    pub black_wins: u64
+    out[0] = wdl_white
+    out
 }
 
 /// Generate deduplicated self-play training samples in parallel across `cfg.threads` Apple M4 cores.
@@ -466,19 +466,16 @@ pub fn run_datagen(
     openings: [str],
     net_opt: Option<regicide.core.nnue.NnueNetwork>,
     out_path: str
-) -> DatagenSummary needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> DatagenSummary needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let t0 = std.perf.now_ns()
     let tables = regicide.core.board.Tables.new()
     let n_threads = if cfg.threads < 1 { 1 } else if cfg.threads > 10 { 10 } else { cfg.threads }
     let n_workers = if n_threads < cfg.num_games { n_threads } else if cfg.num_games > 0 { cfg.num_games } else { 1 }
 
     let next_game = std.sync.Atomic.new(0u64)
-    let mtx = std.sync.Mutex.new(DatagenCollector {
-        samples: Vec.with_capacity(cfg.num_games * 40),
-        white_wins: 0,
-        draws: 0,
-        black_wins: 0,
-    })
+    let games: Vec<Vec<u8>> = Vec.with_capacity(cfg.num_games)
+    for _ in 0..cfg.num_games { games.push([]) }
+    let mtx = std.sync.Mutex.new(move games)
 
     let _ = std.tasks.for_n_bounded(n_workers, n_workers, |_| {
         let tt = regicide.core.tt.TranspositionTable.new_mb(cfg.hash_mb)
@@ -488,38 +485,28 @@ pub fn run_datagen(
             st.set_nnue(move n)
         }
         let stop_flag = std.sync.Atomic.new(false)
-        let local_buf: Vec<TrainSample> = Vec.with_capacity(4096)
-        let lw: u64 = 0
-        let ld: u64 = 0
-        let lb: u64 = 0
-
         loop {
             let gid = next_game.fetch_add(1, std.sync.Ordering.Relaxed)
             if gid >= cfg.num_games {
                 break
             }
             let rng = game_rng(cfg.seed, gid)
-            let (wdl, g_samples) = play_selfplay_game(tables, mut tt, mut st, stop_flag, openings, gid.to_u32(), cfg, mut rng)
-            if wdl == 2 { lw += 1 } else if wdl == 1 { ld += 1 } else { lb += 1 }
-            for i in 0..g_samples.len() {
-                local_buf.push(g_samples[i])
-            }
-        }
-
-        mtx.with { mut col =>
-            col.white_wins += lw
-            col.draws += ld
-            col.black_wins += lb
-            for i in 0..local_buf.len() {
-                col.samples.push(local_buf[i])
-            }
+            let body = play_selfplay_game(tables, mut tt, mut st, stop_flag, openings, cfg, mut rng)
+            mtx.with { mut all => all[gid] = body.clone() }
         }
         0u64
     })
 
-    let col = std.sync.Mutex.into_inner(move mtx)
-    let raw_count = col.samples.len()
-    let unique = deduplicate_samples(col.samples)
+    let bodies = std.sync.Mutex.into_inner(move mtx)
+    let samples: Vec<TrainSample> = Vec.with_capacity(cfg.num_games * 90)
+    let results: [u64; 3] = [0; 3]
+    for gid in 0..bodies.len() {
+        results[bodies[gid][0].to_u64()] += 1
+        let rows = game_samples(tables, bodies[gid], gid.to_u32())?
+        for i in 0..rows.len() { samples.push(rows[i]) }
+    }
+    let raw_count = samples.len()
+    let unique = deduplicate_samples(samples)
     save_rdata_file(out_path, unique, cfg.seed)?
     let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
 
@@ -527,9 +514,9 @@ pub fn run_datagen(
         games_played: cfg.num_games,
         raw_positions: raw_count,
         unique_positions: unique.len(),
-        white_wins: col.white_wins,
-        draws: col.draws,
-        black_wins: col.black_wins,
+        white_wins: results[2],
+        draws: results[1],
+        black_wins: results[0],
         elapsed_ms,
     }
 }

@@ -16,7 +16,7 @@ priv fn number(s: str) -> u64 fails { std.Malformed } {
 }
 
 priv fn check_range(games: u64, nodes: u64) fails { std.Malformed } {
-    if games == 0 || games > 1000000 || nodes == 0 || nodes > 10000000 {
+    if games == 0 || games > 100000000 || nodes == 0 || nodes > 10000000 {
         fail std.Malformed { at: 0 }
     }
 }
@@ -33,7 +33,7 @@ priv fn create_plan(args: [str]) needs { std.sys.Fs, std.sys.Random, std.sys.Std
     let digest = std.enc.hex_32(std.crypto.sha256(weights))
     let nonce = try { std.enc.hex_str(std.sys.Random.bytes(32)?) } catch { _ => fail std.Malformed { at: 0 } }
     let version = regicide.core.version()
-    let plan = "RSP2 $version $games $nodes $seed $digest $nonce\n"
+    let plan = "RSP3 $version $games $nodes $seed $digest $nonce\n"
     if std.sys.Fs.exists(dir)? { fail std.Malformed { at: 0 } }
     std.sys.Fs.create_dir_mode(dir, 448u32)?
     std.sys.Fs.write_atomic("$dir/plan", plan)?
@@ -43,7 +43,7 @@ priv fn create_plan(args: [str]) needs { std.sys.Fs, std.sys.Random, std.sys.Std
 priv fn read_plan(dir: str) -> Campaign needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let plan = std.sys.Fs.read_text("$dir/plan")?
     let fields = plan.trim().split(" ")
-    if fields.len() != 7 || fields[0] != "RSP2" || fields[1] != regicide.core.version()
+    if fields.len() != 7 || fields[0] != "RSP3" || fields[1] != regicide.core.version()
         || fields[5].len() != 64 || fields[6].len() != 64 { fail std.Malformed { at: 0 } }
     let games = number(fields[2])?
     let nodes = number(fields[3])?
@@ -60,60 +60,164 @@ priv fn play_job(c: Campaign, id: u64, tables: regicide.core.board.Tables,
     let state = regicide.core.search.SearchState.new()
     state.set_nnue(net.clone())
     let rng = game_rng(c.seed, id)
-    let (_, rows) = play_selfplay_game(tables, mut tt, mut state, std.sync.Atomic.new(false), [], id.to_u32(), cfg, mut rng)
-    seal_job(c, id, rows)
+    seal_job(c, id, play_selfplay_game(tables, mut tt, mut state, std.sync.Atomic.new(false), [], cfg, mut rng))
 }
 
-priv fn seal_job(c: Campaign, id: u64, rows: [TrainSample]) -> Vec<u8> {
+// A packet is the game ID, the stored body and an HMAC over both.
+priv const MAX_PACKET: u64 = 8 + MAX_BODY + 32
+
+priv fn seal_job(c: Campaign, id: u64, body: [u8]) -> Vec<u8> {
     let packet = std.bytes.Bytes.new()
     packet.push_u64_le(id)
-    packet.push_bytes(encode_rdata(rows, c.seed))
+    packet.push_bytes(body)
     let tag = std.crypto.hmac_sha256(c.key, packet.view_of())
     packet.push_bytes(tag)
     packet.into_vec()
 }
 
-priv const MAX_JOB: u64 = 8 + 32 + 320 * 40 + 32
-
-priv fn unpack(c: Campaign, id: u64, packet: [u8]) -> Vec<TrainSample> fails { std.Malformed } {
-    if packet.len() < 72 || packet.len() > MAX_JOB || read_u64_le(packet, 0) != id {
+priv fn packet_id(c: Campaign, packet: [u8]) -> u64 fails { std.Malformed } {
+    if packet.len() < 43 || packet.len() > MAX_PACKET { fail std.Malformed { at: 0 } }
+    let id = read_u64_le(packet, 0)
+    let end = packet.len() - 32
+    if id == 0 || id > c.games || !std.crypto.hmac_sha256_verify(c.key, packet[0..end], packet[end..packet.len()]) {
         fail std.Malformed { at: 0 }
     }
-    let end = packet.len() - 32
-    if !std.crypto.hmac_sha256_verify(c.key, packet[0..end], packet[end..packet.len()])
-        || read_u64_le(packet, 32) != c.seed { fail std.Malformed { at: 0 } }
-    let rows = decode_rdata(packet[8..end])?
-    for i in 0..rows.len() {
-        if rows[i].game_id.to_u64() != id { fail std.Malformed { at: i } }
-    }
-    rows
+    id
 }
 
-priv fn job_path(c: Campaign, id: u64) -> str {
-    let dir = c.dir
-    "$dir/$id.job"
+// Shards are append-only runs of packets, each behind its 32-bit length. Every
+// offline worker writes its own, and the coordinator writes one for its workers.
+priv struct Shards {
+    paths: Vec<str>
+    at: Vec<u64>     // for each game, its shard number from 1 in the top 16 bits, then its offset
+    found: u64
+    skipped: u64     // bytes that belong to no intact packet
 }
 
-priv fn read_job(c: Campaign, id: u64) -> Vec<TrainSample> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = job_path(c, id)
-    if !std.sys.Fs.exists(path)? {
-        fail std.sys.IoError { kind: .NotFound, path }
+priv const SHARD_CHUNK: u64 = 1 << 20
+
+priv fn scan_shards(c: Campaign) -> Shards needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Shards { paths: [], at: Vec.with_capacity(c.games), found: 0, skipped: 0 }
+    for _ in 0..c.games { s.at.push(0) }
+    let entries = std.sys.Fs.list(c.dir)?
+    for i in 0..entries.len() {
+        if entries[i].name.ends_with(".shard") { s.paths.push(std.path.join(c.dir, entries[i].name)) }
     }
-    if std.sys.Fs.stat(path)?.len > MAX_JOB { fail std.sys.IoError { kind: .Invalid, path } }
-    let bytes = std.sys.Fs.read(path)?
-    try { unpack(c, id, bytes)? } catch {
-        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path },
+    s.paths.sort()
+    if s.paths.len() > 65535 { fail std.sys.IoError { kind: .Invalid, path: c.dir.clone() } }
+    for i in 0..s.paths.len() {
+        let fd = std.sys.Fs.open(s.paths[i], .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        scan_shard(c, fd, i + 1, mut s)?
+    }
+    s
+}
+
+// A crash or a bad disk can leave bytes that don't authenticate. Step past them
+// one at a time until a packet does, so damage never costs the games around it.
+priv fn scan_shard(c: Campaign, fd: std.os.Fd, number: u64, mut s: Shards) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let base: u64 = 0
+    let buf: Vec<u8> = []
+    let pos: u64 = 0
+    loop {
+        if buf.len() - pos < 4 + MAX_PACKET && base + buf.len() < size {
+            base += pos
+            pos = 0
+            buf = std.sys.Fs.read_exact_at(fd, base, std.num.min(SHARD_CHUNK, size - base))?
+        }
+        let left = buf.len() - pos
+        if left < 4 {
+            s.skipped += left
+            break
+        }
+        let len = read_u32_le(buf, pos).to_u64()
+        let id = if len > left - 4 { 0 } else {
+            try { packet_id(c, buf[pos + 4..pos + 4 + len])? } catch { std.Malformed { .. } => 0 }
+        }
+        if id == 0 {
+            s.skipped += 1
+            pos += 1
+            continue
+        }
+        // A game played twice is the same game. Keep the first copy.
+        if s.at[id - 1] == 0 {
+            s.at[id - 1] = (number << 48) | (base + pos)
+            s.found += 1
+        }
+        pos += 4 + len
     }
 }
 
-priv fn merge_jobs(c: Campaign, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+// Write past everything already there. `end` moves only once the whole record is
+// down, so a failed write is overwritten by the next one.
+priv fn append_packet(fd: std.os.Fd, mut end: u64, packet: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rec = std.bytes.Bytes.with_capacity(4 + packet.len())
+    rec.push_u32_le(packet.len().to_u32())
+    rec.push_bytes(packet)
+    let done: u64 = 0
+    while done < rec.len() {
+        let n = std.sys.Fs.write_at(fd, end + done, rec.view_of()[done..rec.len()])?
+        if n == 0 { fail std.sys.IoError { kind: .Invalid, path: "" } }
+        done += n
+    }
+    end += rec.len()
+}
+
+// Say how far along we are and flush, at most every five seconds.
+priv const REPORT_NS: u64 = 5000000000
+
+priv fn play_offline(c: Campaign, index: u64, total: u64, tables: regicide.core.board.Tables,
+    net: regicide.core.nnue.NnueNetwork) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let path = std.path.join(c.dir, "offline-$index-of-$total.shard")
+    let .Some(guard) = std.sys.Fs.try_lock_path(path)? else {
+        std.sys.Stdio.eprintln("another process is writing $path")
+        fail std.sys.IoError { kind: .WouldBlock, path }
+    }
+    defer guard.release()
+    let todo = unplayed(c, index, total)?
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let end = std.sys.Fs.size(fd)?
+    std.sys.Stdio.eprintln("worker $index of $total has ${todo.len()} games to play")
+    let reported = std.sys.Clock.now()
+    for i in 0..todo.len() {
+        append_packet(fd, mut end, play_job(c, todo[i], tables, net))?
+        if std.sys.Clock.now() - reported >= REPORT_NS || i + 1 == todo.len() {
+            reported = std.sys.Clock.now()
+            std.sys.Fs.sync(fd, .Ordered)?
+            std.sys.Stdio.eprintln("worker $index of $total played=${i + 1}/${todo.len()}")
+        }
+    }
+}
+
+priv fn unplayed(c: Campaign, index: u64, total: u64) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = scan_shards(c)?
+    let todo: Vec<u64> = []
+    let id = index
+    while id <= c.games {
+        if s.at[id - 1] == 0 { todo.push(id) }
+        id += total
+    }
+    todo
+}
+
+priv fn merge_jobs(c: Campaign, out: str, partial: bool) -> bool needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed } {
     if std.sys.Fs.exists(out)? { fail std.Malformed { at: 0 } }
+    let s = scan_shards(c)?
+    if s.skipped > 0 { std.sys.Stdio.eprintln("skipped ${s.skipped} unreadable bytes") }
+    if s.found == 0 || (s.found < c.games && !partial) {
+        std.sys.Stdio.eprintln("found ${s.found} of ${c.games} games. Finish the campaign, or add 'partial' to merge what is there")
+        return false
+    }
     let tmp = "$out.partial"
     let fd = std.sys.Fs.open(tmp, .CreateNew)?
     errdefer {
         try { std.sys.Fs.remove(tmp)? } catch { _ => std.sys.Stdio.eprintln("could not remove $tmp") }
     }
-    let counts = try { stream_jobs(c, fd)? } catch {
+    let bytes = try { write_games(c, s, fd)? } catch {
         e => {
             std.sys.Fs.close_quiet(move fd)
             fail e
@@ -122,32 +226,42 @@ priv fn merge_jobs(c: Campaign, out: str) needs { std.sys.Fs, std.sys.Stdio } fa
     std.sys.Fs.close(move fd)?
     if std.sys.Fs.exists(out)? { fail std.Malformed { at: 0 } }
     std.sys.Fs.rename(tmp, out)?
-    let (raw, unique) = counts
-    std.sys.Stdio.eprintln("merged games=${c.games} raw=$raw unique=$unique out=$out")
+    std.sys.Stdio.eprintln("merged games=${s.found}/${c.games} bytes=$bytes out=$out")
+    true
 }
 
-// Keep only the position hashes across games. Write the count once all
-// expected jobs have passed validation, before publishing the result.
-priv fn stream_jobs(c: Campaign, fd: std.os.Fd) -> (u64, u64) needs { std.sys.Fs }
+// Copy bodies in ID order, whichever shard they are in.
+priv fn write_games(c: Campaign, s: Shards, out: std.os.Fd) -> u64 needs { std.sys.Fs }
     fails { std.sys.IoError, std.Malformed } {
-    std.sys.Fs.write_all(fd, encode_rdata([], c.seed))?
-    let seen = Set.new<u64>()
-    let raw: u64 = 0
+    let fds = Vec.new_linear<std.os.Fd>()
+    defer { fds.drain_with { move fd => std.sys.Fs.close_quiet(move fd) } }
+    for i in 0..s.paths.len() { fds.push_linear(std.sys.Fs.open(s.paths[i], .Read)?) }
+    let sum = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(SHARD_CHUNK + 2 + MAX_BODY)
+    buf.push_bytes(games_header(s.found, c.nodes, c.seed))
+    let rec = std.bytes.Bytes.with_capacity(4 + MAX_PACKET)
+    let written: u64 = 0
     for id in 1..=c.games {
-        let rows = read_job(c, id)?
-        raw += rows.len()
-        let unique: Vec<TrainSample> = []
-        for j in 0..rows.len() {
-            if seen.insert(rows[j].hash) { unique.push(rows[j]) }
+        let at = s.at[id - 1]
+        if at == 0 { continue }
+        rec.clear()
+        let got = std.sys.Fs.read_at(fds.view_linear()[(at >> 48) - 1], at & 0xFFFF_FFFF_FFFF, 4 + MAX_PACKET, mut rec)?
+        let len = if got < 4 { 0 } else { read_u32_le(rec.view_of(), 0).to_u64() }
+        if len > got - 4 || packet_id(c, rec.view_of()[4..4 + len])? != id { fail std.Malformed { at: id } }
+        let body = rec.view_of()[12..4 + len - 32]
+        buf.push_u16_le(body.len().to_u16())
+        buf.push_bytes(body)
+        if buf.len() >= SHARD_CHUNK {
+            sum.update(buf.view_of())
+            std.sys.Fs.write_all(out, buf.view_of())?
+            written += buf.len()
+            buf.clear()
         }
-        let bytes = encode_rdata(unique, c.seed)
-        std.sys.Fs.write_all(fd, bytes[RDAT_HEADER_BYTES..bytes.len()])?
     }
-    if seen.len() == 0 { fail std.Malformed { at: 0 } }
-    let count = std.bytes.Bytes.new()
-    count.push_u64_le(seen.len())
-    if std.sys.Fs.write_at(fd, 16, count.view_of())? != 8 { fail std.Malformed { at: 16 } }
-    (raw, seen.len())
+    sum.update(buf.view_of())
+    buf.push_bytes(sum.finish())
+    std.sys.Fs.write_all(out, buf.view_of())?
+    written + buf.len()
 }
 
 priv fn run_cluster(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio }
@@ -156,16 +270,19 @@ priv fn run_cluster(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         create_plan(args)?
         return 0
     }
+    if args.len() == 3 && args[1] == "stats" {
+        print_stats(args[2])?
+        return 0
+    }
     if args.len() < 4 { fail std.Malformed { at: 0 } }
     let c = read_plan(args[2])?
-    if args[1] == "merge" && args.len() == 4 {
-        merge_jobs(c, args[3])?
-        return 0
+    if args[1] == "merge" && (args.len() == 4 || (args.len() == 5 && args[4] == "partial")) {
+        return if merge_jobs(c, args[3], args.len() == 5)? { 0 } else { 1 }
     }
     if args[1] == "coordinator" && args.len() == 5 {
         let lease = number(args[4])?
         if lease < 1 || lease > 86400 { fail std.Malformed { at: 0 } }
-        serve(c, port_of(args[3])?, lease)?
+        serve(c, port_of(args[3])?, lease, regicide.core.board.Tables.new())?
         return 0
     }
     if (args[1] == "worker" && args.len() == 5) || (args[1] == "offline" && args.len() == 6) {
@@ -182,17 +299,7 @@ priv fn run_cluster(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
             let index = number(args[4])?
             let total = number(args[5])?
             if index == 0 || index > total || total > c.games { fail std.Malformed { at: 0 } }
-            let id = index
-            while id <= c.games {
-                let path = job_path(c, id)
-                if std.sys.Fs.exists(path)? {
-                    let _ = read_job(c, id)?
-                } else {
-                    std.sys.Fs.write_atomic(path, play_job(c, id, tables, net))?
-                    std.sys.Stdio.eprintln("saved game=$id")
-                }
-                id += total
-            }
+            play_offline(c, index, total, tables, net)?
         }
         return 0
     }
@@ -202,7 +309,7 @@ priv fn run_cluster(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
 pub fn cluster(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     try { run_cluster(args)? } catch {
         std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("invalid arguments, plan or shard, or output already exists\nregicide_match cluster plan NEW_DIR GAMES NODES SEED NET\n  coordinator DIR PORT LEASE_SECONDS\n  worker DIR NET PORT\n  offline DIR NET INDEX COUNT\n  merge DIR NEW_FILE")
+            std.sys.Stdio.eprintln("invalid arguments, plan or shard, or output already exists\nregicide_match cluster plan NEW_DIR GAMES NODES SEED NET\n  coordinator DIR PORT LEASE_SECONDS\n  worker DIR NET PORT\n  offline DIR NET INDEX COUNT\n  merge DIR NEW_FILE [partial]\n  stats FILE")
             2
         },
         e => {
