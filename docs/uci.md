@@ -156,6 +156,7 @@ For multiple processes or hosts, see [distributed self-play](distributed-selfpla
 ```
 
 - Flags: `--data` (repeatable, `.rdata` or merged `.games` files; newest-first retains freshest teacher label on Zobrist hash collisions), `--init` (fine-tuning checkpoint), `--epochs`, `--batch`, `--lr-start`, `--lr-end`, `--lambda` (WDL outcome vs search eval blend), `--wd`, `--no-swa`, `--threads`, `--seed`, `--out`.
+- Each epoch prints a line to stderr with its losses and the elapsed time, and every new best network is written to `--out` right away. The averaged network replaces it at the end if it scores better.
 
 ### Self-Test & Statistical Power (`selftest`, `power`)
 
