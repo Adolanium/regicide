@@ -53,3 +53,45 @@ test "cluster authenticates and merges games in ID order into trainer input" {
         assert !overwrite
     }
 }
+
+test "self-play random streams never overlap between games" {
+    let seen = Set.new<u64>()
+    for id in 1..=2000 {
+        let rng = game_rng(1, id)
+        for _ in 0..16 { assert seen.insert(splitmix64(mut rng)) }
+    }
+}
+
+test "self-play openings almost never repeat" {
+    let t = regicide.core.board.Tables.new()
+    let seen = Set.new<u64>()
+    let black_first: u64 = 0
+    for id in 1..=20000 {
+        let rng = game_rng(1, id)
+        let b = random_opening(t, [], DatagenConfig {}.random_plies, mut rng)
+        if b.side == regicide.core.types.BLACK { black_first += 1 }
+        let _ = seen.insert(b.hash)
+    }
+    assert seen.len() >= 19998
+    assert black_first > 9000 && black_first < 11000
+}
+
+test "self-play games are all different" {
+    let t = regicide.core.board.Tables.new()
+    let cfg = DatagenConfig { nodes_per_move: 40 }
+    let tt = regicide.core.tt.TranspositionTable.new_mb(1)
+    let st = regicide.core.search.SearchState.new()
+    let seen = Set.new<u64>()
+    for id in 1..=100 {
+        let rng = game_rng(1, id)
+        let (_, rows) = play_selfplay_game(t, mut tt, mut st, std.sync.Atomic.new(false), [], id.to_u32(), cfg, mut rng)
+        if rows.len() == 0 { continue }
+        let key: u64 = 0
+        for i in 0..rows.len() {
+            key ^= rows[i].hash
+            key = splitmix64(mut key)
+        }
+        assert seen.insert(key)
+    }
+    assert seen.len() > 95
+}

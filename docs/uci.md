@@ -137,10 +137,12 @@ For multiple processes or hosts, see [distributed self-play](distributed-selfpla
 
 ```sh
 ./regicide_match datagen \
-  --games 20000 --nodes 16000 --random-plies 6 --threads 10 --hash 8 --seed 100 \
+  --games 20000 --nodes 16000 --random-plies 8 --threads 10 --hash 8 --seed 100 \
   --openings data/openings_dev.epd --eval-file data/regicide.rnue \
   --out /tmp/selfplay.rdata
 ```
+
+- `--random-plies N` plays `N` or `N + 1` random opening moves (default 8), so either side can move first. `0` keeps the supplied openings as they are.
 
 ### 100% Blood NNUE Training (`train`)
 

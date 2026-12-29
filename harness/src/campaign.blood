@@ -33,7 +33,7 @@ priv fn create_plan(args: [str]) needs { std.sys.Fs, std.sys.Random, std.sys.Std
     let digest = std.enc.hex_32(std.crypto.sha256(weights))
     let nonce = try { std.enc.hex_str(std.sys.Random.bytes(32)?) } catch { _ => fail std.Malformed { at: 0 } }
     let version = regicide.core.version()
-    let plan = "RSP1 $version $games $nodes $seed $digest $nonce\n"
+    let plan = "RSP2 $version $games $nodes $seed $digest $nonce\n"
     if std.sys.Fs.exists(dir)? { fail std.Malformed { at: 0 } }
     std.sys.Fs.create_dir_mode(dir, 448u32)?
     std.sys.Fs.write_atomic("$dir/plan", plan)?
@@ -43,7 +43,7 @@ priv fn create_plan(args: [str]) needs { std.sys.Fs, std.sys.Random, std.sys.Std
 priv fn read_plan(dir: str) -> Campaign needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let plan = std.sys.Fs.read_text("$dir/plan")?
     let fields = plan.trim().split(" ")
-    if fields.len() != 7 || fields[0] != "RSP1" || fields[1] != regicide.core.version()
+    if fields.len() != 7 || fields[0] != "RSP2" || fields[1] != regicide.core.version()
         || fields[5].len() != 64 || fields[6].len() != 64 { fail std.Malformed { at: 0 } }
     let games = number(fields[2])?
     let nodes = number(fields[3])?
@@ -55,11 +55,11 @@ priv fn read_plan(dir: str) -> Campaign needs { std.sys.Fs } fails { std.sys.IoE
 // changing the result. Neither worker index nor arrival order enters the seed.
 priv fn play_job(c: Campaign, id: u64, tables: regicide.core.board.Tables,
     net: regicide.core.nnue.NnueNetwork) -> Vec<u8> {
-    let cfg = DatagenConfig { nodes_per_move: c.nodes, random_plies: 6 }
+    let cfg = DatagenConfig { nodes_per_move: c.nodes }
     let tt = regicide.core.tt.TranspositionTable.new_mb(cfg.hash_mb)
     let state = regicide.core.search.SearchState.new()
     state.set_nnue(net.clone())
-    let rng = c.seed ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let rng = game_rng(c.seed, id)
     let (_, rows) = play_selfplay_game(tables, mut tt, mut state, std.sync.Atomic.new(false), [], id.to_u32(), cfg, mut rng)
     seal_job(c, id, rows)
 }

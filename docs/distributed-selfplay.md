@@ -4,7 +4,7 @@ Generate one dataset across trusted machines, or simulate the cluster on one Mac
 
 Build [the harness](uci.md#1-building-regicide) from the same commit on every host. Use the same network file. Each worker process searches one game at a time on one CPU thread. Run as many processes as your CPU and memory budget allow.
 
-**Upgrading to 0.2.0** — Plans are version-specific. Finish and merge any 0.1.0 campaign with its original harness. Create a new plan for 0.2.0 and upgrade all workers together. Existing merged datasets and neural weights remain compatible.
+**Upgrading to 0.2.0** — Plans are version-specific. Finish and merge any 0.1.0 campaign with its original harness. Create a new plan for 0.2.0 and upgrade all workers together. Existing merged datasets and neural weights remain compatible. A plan file starts with `RSP2`. Older `RSP1` plans are refused, because their workers would play different games for the same ID.
 
 ## Three workers on one machine
 
@@ -56,7 +56,7 @@ Worker 1 gets games 1, 4, 7 and so on. Collect the numbered `.job` files alongsi
 ## Recovery and limits
 
 - Plan arguments are `NEW_DIR GAMES NODES_PER_MOVE SEED NETWORK`. The parent must exist. Allowed ranges are 1–1,000,000 games, 1–10,000,000 nodes, and an unsigned 64-bit seed. The plan pins the engine version and network SHA-256. Use identical builds where practical. Cross-platform identity hasn't been measured.
-- Each game starts with a fresh search state and transposition table. The game ID and seed determine randomized opening play from the standard starting position. Use distinct seeds for independent campaigns.
+- Each game starts with a fresh search state and transposition table. The seed and game ID are hashed together to pick eight or nine random opening moves from the standard starting position, redrawn until a shallow search scores the position within 250 centipawns. Use distinct seeds for independent campaigns.
 - Coordinator arguments are `DIR PORT LEASE_SECONDS`. Choose 1–86,400 seconds, comfortably longer than a game on the slowest machine. A lost worker's lease expires and another polling worker can take the game. Late identical submissions are harmless. Conflicting submissions are rejected. There is no mid-game checkpoint.
 - Restart a stopped coordinator with the original command. It checks saved jobs, then reissues unfinished work. Workers retry transient errors 20 times at 250 ms intervals. Restart any workers that exit. After completion the coordinator serves final replies for 1.5 seconds and exits.
 - Merge requires all expected IDs, validates each job and keeps the first sample per Zobrist hash in ascending game order. It streams records and holds the unique hash set in RAM. Budget for one file per game and memory proportional to unique positions. Split large workloads into smaller plans. The trainer still loads data into memory.
