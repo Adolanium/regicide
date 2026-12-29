@@ -55,3 +55,20 @@ test "dev openings file parses strictly as valid chess FENs" {
         }
     }
 }
+
+test "appending creates the file and keeps earlier rows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("regicide_append_")?
+        let path = std.path.join(tmp.path(), "results.tsv")
+        let ok = try {
+            append_text_file(path, "one\n")?
+            append_text_file(path, "two\n")?
+            append_text_file(path, "three\n")?
+            std.sys.Fs.read_text(path)? == "one\ntwo\nthree\n"
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+        let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false }
+        assert ok
+    }
+}
