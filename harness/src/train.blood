@@ -144,7 +144,8 @@ priv fn encode_rdata(samples: [TrainSample], seed: u64) -> Vec<u8> {
     out
 }
 
-priv fn decode_rdata(data: [u8]) -> Vec<TrainSample> fails { std.Malformed } {
+// How many positions an RDAT0001 file holds, once its header and size hold up.
+priv fn rdata_count(data: [u8]) -> u64 fails { std.Malformed } {
     if data.len() < RDAT_HEADER_BYTES {
         fail std.Malformed { at: 0 }
     }
@@ -160,79 +161,71 @@ priv fn decode_rdata(data: [u8]) -> Vec<TrainSample> fails { std.Malformed } {
         || payload % RDAT_RECORD_BYTES != 0 || count != payload / RDAT_RECORD_BYTES {
         fail std.Malformed { at: 0 }
     }
-    let out: Vec<TrainSample> = Vec.with_capacity(count)
-    let off = RDAT_HEADER_BYTES
-    for _ in 0..count {
-        let all_occ = read_u64_le(data, off)
-        let pieces: [u8; 32] = [0; 32]
-        for j in 0..16 {
-            let b = data[off + 8 + j]
-            pieces[j * 2] = b & 15
-            pieces[j * 2 + 1] = (b >> 4) & 15
-        }
-        let side = data[off + 24]
-        let wdl_white = data[off + 25]
-        if side > 1 || wdl_white > 2 || all_occ.popcount() > 32 {
-            fail std.Malformed { at: off }
-        }
-        for j in 0..all_occ.popcount() {
-            if pieces[j] > 11 { fail std.Malformed { at: off } }
-        }
-        let sc_u = data[off + 26].to_u16() | (data[off + 27].to_u16() << 8)
-        let score_white = sc_u.to_i16()
-        let game_id = read_u32_le(data, off + 28)
-        let hash = read_u64_le(data, off + 32)
-        out.push(TrainSample {
-            all_occ,
-            pieces,
-            piece_count: all_occ.popcount().to_u8(),
-            side,
-            wdl_white,
-            score_white,
-            game_id,
-            hash,
-        })
-        off += RDAT_RECORD_BYTES
-    }
-    out
+    count
 }
 
-/// Deduplicate samples by 64-bit Zobrist hash using an open-addressed hash table in pure Blood.
+priv fn rdata_sample(data: [u8], off: u64) -> TrainSample fails { std.Malformed } {
+    let all_occ = read_u64_le(data, off)
+    let pieces: [u8; 32] = [0; 32]
+    for j in 0..16 {
+        let b = data[off + 8 + j]
+        pieces[j * 2] = b & 15
+        pieces[j * 2 + 1] = (b >> 4) & 15
+    }
+    let side = data[off + 24]
+    let wdl_white = data[off + 25]
+    if side > 1 || wdl_white > 2 || all_occ.popcount() > 32 {
+        fail std.Malformed { at: off }
+    }
+    for j in 0..all_occ.popcount() {
+        if pieces[j] > 11 { fail std.Malformed { at: off } }
+    }
+    let sc_u = data[off + 26].to_u16() | (data[off + 27].to_u16() << 8)
+    TrainSample {
+        all_occ,
+        pieces,
+        piece_count: all_occ.popcount().to_u8(),
+        side,
+        wdl_white,
+        score_white: sc_u.to_i16(),
+        game_id: read_u32_le(data, off + 28),
+        hash: read_u64_le(data, off + 32),
+    }
+}
+
+/// Keep the first of any samples with the same 64-bit Zobrist hash, and none that are in `seen`.
 @overflow(wrap)
-pub fn deduplicate_samples(samples: [TrainSample]) -> Vec<TrainSample> {
+pub fn deduplicate_samples(mut samples: Vec<TrainSample>, seen: [TrainSample]) {
     let cap: u64 = 1024
-    let target = samples.len() * 2 + 16
+    let target = (samples.len() + seen.len()) * 2 + 16
     while cap < target {
         cap = cap << 1
     }
-    let mask = cap - 1
-    let keys: Vec<u64> = Vec.with_capacity(cap)
-    for _ in 0..cap {
-        keys.push(0)
-    }
-    let out: Vec<TrainSample> = Vec.with_capacity(samples.len())
+    let keys: Vec<u64> = Vec.filled(cap, 0u64)
+    for i in 0..seen.len() { let _ = mark_seen(mut keys, seen[i].hash) }
+    let kept: u64 = 0
     for i in 0..samples.len() {
-        let h = samples[i].hash
-        let k = if h == 0 { 1u64 } else { h }
-        let slot = k & mask
-        let dup = false
-        loop {
-            let cur = keys[slot]
-            if cur == 0 {
-                keys[slot] = k
-                break
-            }
-            if cur == k {
-                dup = true
-                break
-            }
-            slot = (slot + 1) & mask
-        }
-        if !dup {
-            out.push(samples[i])
+        if mark_seen(mut keys, samples[i].hash) {
+            samples[kept] = samples[i]
+            kept += 1
         }
     }
-    out
+    samples.truncate(kept)
+}
+
+// Add a hash to an open-addressed table, and say whether it was new.
+@inline(always)
+@overflow(wrap)
+priv fn mark_seen(mut keys: Vec<u64>, hash: u64) -> bool {
+    let mask = keys.len() - 1
+    let k = if hash == 0 { 1u64 } else { hash }
+    let slot = k & mask
+    while keys[slot] != 0 {
+        if keys[slot] == k { return false }
+        slot = (slot + 1) & mask
+    }
+    keys[slot] = k
+    true
 }
 
 // ============================================================================
@@ -506,14 +499,14 @@ pub fn run_datagen(
         for i in 0..rows.len() { samples.push(rows[i]) }
     }
     let raw_count = samples.len()
-    let unique = deduplicate_samples(samples)
-    save_rdata_file(out_path, unique, cfg.seed)?
+    deduplicate_samples(mut samples, [])
+    save_rdata_file(out_path, samples, cfg.seed)?
     let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
 
     DatagenSummary {
         games_played: cfg.num_games,
         raw_positions: raw_count,
-        unique_positions: unique.len(),
+        unique_positions: samples.len(),
         white_wins: results[2],
         draws: results[1],
         black_wins: results[0],
@@ -537,6 +530,7 @@ pub struct TrainConfig {
     pub threads: u64 = 4
     pub seed: u64 = 42
     pub use_swa: bool = true
+    pub part_games: u64 = 500000
 }
 
 /// Result summary from training and quantization validation.
@@ -1330,34 +1324,97 @@ priv fn save_best(path: str, net: regicide.core.nnue.NnueNetwork) needs { std.sy
     }
 }
 
-/// Train a `FloatNnue` (`RNUE0001`) on `all_samples` using strict game-ID train/val split,
-/// zero-per-batch-allocation persistent worker gradient buffers across up to 10 Apple M4 cores,
-/// cosine LR schedule, Stochastic Weight Averaging (SWA), best-validation checkpointing, and quantization audit.
-/// Prints a line per epoch and writes each new best network to `out_path`.
+// Held-out games are the ones whose ID is a multiple of 20. A very large file only
+// gives up its first 25,000 of them, about two million positions.
+priv const HELD_OUT_GAMES: u64 = 25000
+
+/// Split the games by number into those to train on and those held out.
+priv fn split_games(store: GameStore, held_per_file: u64) -> (Vec<u64>, Vec<u64>) {
+    let train: Vec<u64> = Vec.with_capacity(store.games.len())
+    let held: Vec<u64> = []
+    let file: u64 = 0
+    let from_file: u64 = 0
+    for n in 0..store.games.len() {
+        let g = store.games[n]
+        if g.at >> 48 != file {
+            file = g.at >> 48
+            from_file = 0
+        }
+        if g.id % 20 == 0 && from_file < held_per_file {
+            held.push(n)
+            from_file += 1
+        } else {
+            train.push(n)
+        }
+    }
+    (train, held)
+}
+
+/// Fisher-Yates shuffle.
+@overflow(wrap)
+priv fn shuffle(mut order: Vec<u64>, mut rng: u64) {
+    if order.len() < 2 { return }
+    let idx = order.len() - 1
+    while idx > 0 {
+        let j = splitmix64(mut rng) % (idx + 1)
+        let tmp = order[idx]
+        order[idx] = order[j]
+        order[j] = tmp
+        idx -= 1
+    }
+}
+
+/// Train a `FloatNnue` on the stored games with a game-level train/held-out split,
+/// persistent per-worker gradient buffers across up to 10 cores, a cosine learning rate,
+/// weight averaging over the last 30%, best-network checkpoints and a quantization check.
+///
+/// Up to `part_games` games are unpacked once and shuffled whole every epoch. More than that
+/// go through memory in parts, each a random draw of games, and everything that happens once
+/// per epoch happens once per part instead.
+/// Prints a line per part and writes each new best network to `out_path`.
 pub fn train_nnue(
-    all_samples: [TrainSample],
+    store: GameStore,
     cfg: TrainConfig,
     init_net: Option<regicide.core.nnue.NnueNetwork>,
     out_path: str
-) -> (regicide.core.nnue.NnueNetwork, TrainReport) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+) -> (regicide.core.nnue.NnueNetwork, TrainReport) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.Malformed } {
     let t0 = std.perf.now_ns()
+    let tables = regicide.core.board.Tables.new()
 
-    // Strict game-level split: game_id % 20 == 0 -> held-out validation (~5%), rest -> train (~95%)
-    let train_set: Vec<TrainSample> = Vec.with_capacity(all_samples.len())
-    let val_set: Vec<TrainSample> = Vec.with_capacity(all_samples.len() / 16 + 16)
-    for i in 0..all_samples.len() {
-        let s = all_samples[i]
-        if (s.game_id % 20) == 0 && all_samples.len() >= 100 {
-            val_set.push(s)
-        } else {
-            train_set.push(s)
+    let train_set: Vec<TrainSample> = []
+    let val_set: Vec<TrainSample> = []
+    let turn: Vec<u64> = []
+    let parts: u64 = 1
+    if store.games.len() <= cfg.part_games {
+        for n in 0..store.games.len() { turn.push(n) }
+        train_set = store.unpack_all(tables, turn)?
+        deduplicate_samples(mut train_set, [])
+        if train_set.len() >= 100 {
+            let kept: u64 = 0
+            for i in 0..train_set.len() {
+                if train_set[i].game_id % 20 == 0 {
+                    val_set.push(train_set[i])
+                } else {
+                    train_set[kept] = train_set[i]
+                    kept += 1
+                }
+            }
+            train_set.truncate(kept)
+        }
+        if val_set.len() == 0 { val_set = train_set.clone() }
+    } else {
+        let (train_games, held) = split_games(store, HELD_OUT_GAMES)
+        turn = train_games
+        val_set = store.unpack_all(tables, held)?
+        deduplicate_samples(mut val_set, [])
+        let size = if cfg.part_games < 1 { 1 } else { cfg.part_games }
+        parts = (turn.len() + size - 1) / size
+        if parts == 1 {
+            train_set = store.unpack_all(tables, turn)?
+            deduplicate_samples(mut train_set, val_set)
         }
     }
-    if val_set.len() == 0 && train_set.len() > 0 {
-        for i in 0..train_set.len() {
-            val_set.push(train_set[i])
-        }
-    }
+    let steps = cfg.epochs * parts
 
     let f = if init_net is .Some(q) {
         FloatNnue.from_quantized(q)
@@ -1373,7 +1430,9 @@ pub fn train_nnue(
     let final_train_loss: f64 = init_val_loss
 
     let n_train = train_set.len()
-    std.sys.Stdio.eprintln("train=$n_train val=${val_set.len()} init_val_loss=${loss_text(init_val_loss)}")
+    let first_epoch = n_train
+    let size = if parts == 1 { "train=$n_train" } else { "train_games=${turn.len()} parts=$parts" }
+    std.sys.Stdio.eprintln("$size val=${val_set.len()} init_val_loss=${loss_text(init_val_loss)}")
     let order: Vec<u64> = Vec.with_capacity(n_train)
     for i in 0..n_train { order.push(i) }
     let rng = cfg.seed ^ 0xA5A5_5A5A_1234_5678
@@ -1388,8 +1447,8 @@ pub fn train_nnue(
         }
     }
 
-    // Stochastic Weight Averaging (SWA) accumulators over final 30% cosine tail epochs
-    let swa_start = (cfg.epochs * 7) / 10
+    // Stochastic Weight Averaging (SWA) accumulators over the last 30% of the cosine tail
+    let swa_start = (steps * 7) / 10
     let swa_count: u64 = 0
     let swa_sh: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.ft_shared.len() } else { 0 })
     let swa_ft: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.ft_w.len() } else { 0 })
@@ -1404,21 +1463,22 @@ pub fn train_nnue(
         for _ in 0..f.out_b.len() { swa_ob.push(0.0) }
     }
 
-    for epoch in 0..cfg.epochs {
-        // Fisher-Yates shuffle of training indices per epoch
-        if n_train > 1 {
-            let idx = n_train - 1
-            while idx > 0 {
-                let j = splitmix64(mut rng) % (idx + 1)
-                let tmp = order[idx]
-                order[idx] = order[j]
-                order[j] = tmp
-                idx -= 1
-            }
+    for step in 0..steps {
+        if parts > 1 {
+            let part = step % parts
+            if part == 0 { shuffle(mut turn, mut rng) }
+            train_set = []
+            train_set = store.unpack_all(tables, turn[turn.len() * part / parts..turn.len() * (part + 1) / parts])?
+            deduplicate_samples(mut train_set, val_set)
+            n_train = train_set.len()
+            if step < parts { first_epoch += n_train }
+            order.clear()
+            for i in 0..n_train { order.push(i) }
         }
+        shuffle(mut order, mut rng)
 
         // Cosine annealing learning rate
-        let progress = if cfg.epochs > 1 { epoch.to_f64() / (cfg.epochs - 1).to_f64() } else { 1.0 }
+        let progress = if steps > 1 { step.to_f64() / (steps - 1).to_f64() } else { 1.0 }
         let cos_w = 0.5 * (1.0 + std.f64.cos(3.141592653589793 * progress))
         let lr = (cfg.lr_end.to_f64() + (cfg.lr_start.to_f64() - cfg.lr_end.to_f64()) * cos_w).to_f32()
 
@@ -1481,8 +1541,9 @@ pub fn train_nnue(
             best_quant_mae_cp = measure_quant_mae_cp(f, best_q, val_set)
             save_best(out_path, best_q)
         }
-        std.sys.Stdio.eprintln("epoch=${epoch + 1}/${cfg.epochs} train_loss=${loss_text(final_train_loss)} val_loss=${loss_text(vloss)} best=${loss_text(best_val_loss)} elapsed_s=${(std.perf.now_ns() - t0) / 1_000_000_000}")
-        if cfg.use_swa && epoch >= swa_start {
+        let which = if parts == 1 { "" } else { " part=${step % parts + 1}/$parts" }
+        std.sys.Stdio.eprintln("epoch=${step / parts + 1}/${cfg.epochs}$which train_loss=${loss_text(final_train_loss)} val_loss=${loss_text(vloss)} best=${loss_text(best_val_loss)} elapsed_s=${(std.perf.now_ns() - t0) / 1_000_000_000}")
+        if cfg.use_swa && step >= swa_start {
             let i0: u64 = 0
             while i0 < f.ft_shared.len() {
                 let v = std.simd.f32x4.add(std.simd.f32x4.load_slice(swa_sh, i0), std.simd.f32x4.load_slice(f.ft_shared, i0))
@@ -1548,7 +1609,7 @@ pub fn train_nnue(
     best_q.checksum = csum
 
     let rep = TrainReport {
-        train_samples: train_set.len(),
+        train_samples: first_epoch,
         val_samples: val_set.len(),
         init_val_loss,
         best_val_loss,

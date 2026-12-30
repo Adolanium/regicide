@@ -32,17 +32,25 @@ test "rdata binary round trip deduplication and tiny 32-position overfit test wi
         }
         // Add an intentional duplicate to verify deduplication
         samples.push(samples[0])
-        let unique = deduplicate_samples(samples)
-        assert unique.len() == samples.len() - 1
+        let unique = samples.clone()
+        deduplicate_samples(mut unique, [])
+        assert unique == samples[0..samples.len() - 1].to_vec()
+        let rest = samples.clone()
+        deduplicate_samples(mut rest, unique[3..8])
+        assert rest.len() == unique.len() - 5 && rest[2] == unique[2] && rest[3] == unique[8]
 
         // Binary .rdata save/load round-trip in temp dir
         let tmp = std.r#test.TempDir.with_prefix("regicide_train_")?
+        defer tmp.close_quiet()
         let rpath = std.path.join(tmp.path(), "tiny.rdata")
         let npath = std.path.join(tmp.path(), "tiny.rnue")
+        let store = GameStore.new()
         let ok_io = try {
             save_rdata_file(rpath, unique, 99)?
-            let loaded = load_samples(rpath)?
-            loaded.len() == unique.len() && loaded[0].hash == unique[0].hash && loaded[0].score_white == unique[0].score_white
+            store.add(rpath)?
+            let every: Vec<u64> = []
+            for n in 0..store.games.len() { every.push(n) }
+            store.unpack_all(t, every)? == unique
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } => false,
         }
@@ -59,7 +67,7 @@ test "rdata binary round trip deduplication and tiny 32-position overfit test wi
             seed: 7,
             use_swa: false,
         }
-        let (qnet, rep) = train_nnue(unique, cfg, .None, npath)
+        let (qnet, rep) = train_nnue(store, cfg, .None, npath)?
 
         // The best network is already on disk before the caller saves the result
         let ok_rnue = try {
@@ -90,9 +98,14 @@ test "rdata binary round trip deduplication and tiny 32-position overfit test wi
             seed: 13,
             use_swa: true,
         }
-        let (qnet_mt, rep_mt) = train_nnue(unique, cfg_mt, .None, npath)
+        let (qnet_mt, rep_mt) = train_nnue(store, cfg_mt, .None, npath)?
 
-        let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false }
+        // The same games in four parts per epoch, with one of them held out
+        cfg_mt.part_games = 8
+        let (_, rep_parts) = train_nnue(store, cfg_mt, .None, npath)?
+        // Too many for one part until the held-out game is taken away
+        cfg_mt.part_games = 31
+        let (_, rep_one) = train_nnue(store, cfg_mt, .None, npath)?
 
         assert ok_io
         assert ok_rnue
@@ -104,5 +117,59 @@ test "rdata binary round trip deduplication and tiny 32-position overfit test wi
         assert rep_mt.best_val_loss <= rep_mt.swa_val_loss
         assert rep_mt.quant_mae_cp < 6.0
         assert qnet_mt.checksum != 0
+        assert rep_parts.train_samples == 31 && rep_parts.val_samples == 1
+        assert rep_parts.final_train_loss < rep_mt.init_val_loss * 0.4
+        assert rep_one.train_samples == 31 && rep_one.val_samples == 1
+        assert rep_one.final_train_loss < rep_mt.init_val_loss * 0.4
     } }
+}
+
+test "stored games keep separate IDs across files and split into every game once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("regicide_store_")?
+        defer tmp.close_quiet()
+        let t = regicide.core.board.Tables.new()
+        let b = regicide.core.board.Board.startpos(t)
+        // 130 games of one to three positions, with every tenth ID missing
+        let rows: Vec<TrainSample> = []
+        for id in 0..130 {
+            if id % 10 == 9 { continue }
+            for k in 0..id % 3 + 1 { rows.push(pack_board_sample(b, (id * 3 + k).to_i16(), 1, id.to_u32())) }
+        }
+        let path = std.path.join(tmp.path(), "a.rdata")
+        save_rdata_file(path, rows, 1)?
+        let store = GameStore.new()
+        store.add(path)?
+        store.add(path)?
+        assert store.games.len() == 234
+        let every: Vec<u64> = []
+        for n in 0..234 { every.push(n) }
+        let got = store.unpack_all(t, every)?
+        assert got.len() == rows.len() * 2
+        for i in 0..rows.len() {
+            assert got[i] == rows[i]
+            assert got[rows.len() + i].game_id == rows[i].game_id + 129 && got[rows.len() + i].score_white == rows[i].score_white
+        }
+
+        // IDs 0, 20 .. 120 in the first file and 140 .. 240 in the second, four of each at most
+        let (train, held) = split_games(store, 4)
+        assert held.len() == 8 && train.len() == 226
+        for i in 0..8 { assert store.games[held[i]].id % 20 == 0 }
+        let seen: Vec<u64> = Vec.filled(234, 0u64)
+        for i in 0..held.len() { seen[held[i]] += 1 }
+        let rng: u64 = 5
+        shuffle(mut train, mut rng)
+        for part in 0..7 {
+            let numbers = train[train.len() * part / 7..train.len() * (part + 1) / 7]
+            assert numbers.len() == 32 || numbers.len() == 33
+            for i in 0..numbers.len() { seen[numbers[i]] += 1 }
+        }
+        for n in 0..234 { assert seen[n] == 1 }
+        assert train[0..8] != every[0..8]
+
+        rows[3].side = 7
+        save_rdata_file(path, rows, 1)?
+        let damaged = try { store.add(path)?; false } catch { std.Malformed { .. } => true, _ => ? }
+        assert damaged
+    }
 }

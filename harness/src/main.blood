@@ -468,6 +468,9 @@ priv fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         } else if (flag == "--wd" || flag == "--weight-decay") && i + 1 < args.len() {
             if parse_f64_opt(args[i + 1]) is .Some(v) { cfg.weight_decay = v.to_f32() }
             i += 2
+        } else if flag == "--part-games" && i + 1 < args.len() {
+            if parse_u64_opt(args[i + 1]) is .Some(v) { cfg.part_games = v }
+            i += 2
         } else if flag == "--no-swa" {
             cfg.use_swa = false
             i += 1
@@ -482,28 +485,18 @@ priv fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         return 2
     }
 
-    let all: Vec<harness.train.TrainSample> = Vec.with_capacity(65536)
-    let game_offset: u32 = 0
+    let store = harness.train.GameStore.new()
     for d in 0..data_paths.len() {
-        let loaded = try {
-            harness.train.load_samples(data_paths[d])?
+        try {
+            store.add(data_paths[d])?
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } => {
                 std.sys.Stdio.eprintln("error: failed to load training shard ${data_paths[d]}")
                 return 2
             },
         }
-        let max_g: u32 = 0
-        for k in 0..loaded.len() {
-            let s = loaded[k]
-            if s.game_id > max_g { max_g = s.game_id }
-            s.game_id += game_offset
-            all.push(s)
-        }
-        game_offset += max_g + 1
     }
 
-    let unique = harness.train.deduplicate_samples(all)
     let init_opt: Option<regicide.core.nnue.NnueNetwork> = if init_path.is_empty() {
         .None
     } else {
@@ -518,7 +511,14 @@ priv fn run_train_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         }
     }
 
-    let (qnet, rep) = harness.train.train_nnue(unique, cfg, init_opt, out_path)
+    let (qnet, rep) = try {
+        harness.train.train_nnue(store, cfg, init_opt, out_path)?
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: a stored game does not replay")
+            return 1
+        },
+    }
     let saved = try {
         regicide.core.nnue.save_rnue_file(out_path, qnet)?
         true

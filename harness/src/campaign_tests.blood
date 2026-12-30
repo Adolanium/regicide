@@ -19,10 +19,10 @@ test "cluster leases expire and completed games stay retired" {
 test "cluster rejects malformed rdata counts and trailing bytes" {
     let bytes = encode_rdata([], 42)
     bytes.push(0)
-    let trailing = try { let _ = decode_rdata(bytes)?; true } catch { std.Malformed { .. } => false }
+    let trailing = try { let _ = rdata_count(bytes)?; true } catch { std.Malformed { .. } => false }
     assert !trailing
     for i in 16..24 { bytes[i] = 255 }
-    let oversized = try { let _ = decode_rdata(bytes[0..32])?; true } catch { std.Malformed { .. } => false }
+    let oversized = try { let _ = rdata_count(bytes[0..32])?; true } catch { std.Malformed { .. } => false }
     assert !oversized
 }
 
@@ -40,7 +40,7 @@ priv fn push_packet(mut shard: Vec<u8>, c: Campaign, id: u64) {
 }
 
 test "cluster merges shards in ID order and never overwrites" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("regicide_campaign_")?
         defer tmp.close_quiet()
         let c = Campaign { dir: tmp.path().clone(), games: 3, nodes: 100, seed: 46, network: "", key: [5; 32] }
@@ -68,7 +68,9 @@ test "cluster merges shards in ID order and never overwrites" {
             let (from, to) = spans[i]
             assert data[from..to] == test_body(i + 1)
         }
-        let rows = load_samples(out)?
+        let store = GameStore.new()
+        store.add(out)?
+        let rows = store.unpack_all(regicide.core.board.Tables.new(), [0, 1, 2])?
         assert rows.len() == 3
         assert rows[1].game_id == 2 && rows[1].wdl_white == 2 && rows[1].score_white == 10
         let overwrite = try { merge_jobs(c, out, false)? } catch { std.Malformed { .. } => false, _ => ? }
