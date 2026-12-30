@@ -158,8 +158,9 @@ For multiple processes or hosts, see [distributed self-play](distributed-selfpla
   --out /tmp/regicide.rnue
 ```
 
-- Flags: `--data` (repeatable, `.rdata` or merged `.games` files; newest-first retains freshest teacher label on Zobrist hash collisions), `--init` (fine-tuning checkpoint), `--epochs`, `--batch`, `--lr-start`, `--lr-end`, `--lambda` (WDL outcome vs search eval blend), `--wd`, `--no-swa`, `--threads`, `--seed`, `--out`.
+- Flags: `--data` (repeatable, `.rdata` or merged `.games` files; newest-first retains freshest teacher label on Zobrist hash collisions), `--init` (fine-tuning checkpoint), `--epochs`, `--batch`, `--lr-start`, `--lr-end`, `--lambda` (WDL outcome vs search eval blend), `--wd`, `--no-swa`, `--threads`, `--seed`, `--part-games`, `--out`.
 - Each epoch prints a line to stderr with its losses and the elapsed time, and every new best network is written to `--out` right away. The averaged network replaces it at the end if it scores better.
+- Up to `--part-games` games (default 500,000, about 38 million positions) are unpacked once and shuffled whole every epoch. Larger sets stay in memory as stored and are trained on in parts, each a fresh random draw of games, with a progress line, a learning rate step and a held-out check per part. Repeated positions are removed within a part, and positions from held-out games are never trained on. One billion positions take about 9 GB of memory.
 
 ### Self-Test & Statistical Power (`selftest`, `power`)
 

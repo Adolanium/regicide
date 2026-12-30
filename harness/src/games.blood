@@ -128,17 +128,93 @@ priv fn game_spans(data: [u8]) -> Vec<(u64, u64)> fails { std.Malformed } {
     spans
 }
 
-/// Load training positions from stored games or from an RDAT0001 file.
-pub fn load_samples(path: str) -> Vec<TrainSample> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+// Where one game lies. IDs keep counting across files, so no two games share one.
+@derive(Copy)
+priv struct StoredGame {
+    at: u64      // file number in the top 16 bits, then the offset in that file
+    len: u32
+    id: u32
+}
+
+/// Games kept in memory as they are on disk, about three bytes per position, and
+/// unpacked only when they are needed.
+pub struct GameStore {
+    priv files: Vec<Vec<u8>>
+    priv games: Vec<StoredGame>
+    priv next_id: u32
+}
+
+pub fn GameStore.new() -> GameStore {
+    GameStore { files: [], games: [], next_id: 0 }
+}
+
+/// Add a file of stored games or an RDAT0001 file.
+pub fn GameStore.add(mut s: GameStore, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let data = std.sys.Fs.read(path)?
-    if !is_games(data) { return decode_rdata(data)? }
-    let t = regicide.core.board.Tables.new()
-    let spans = game_spans(data)?
-    let out: Vec<TrainSample> = []
-    for i in 0..spans.len() {
-        let (from, to) = spans[i]
-        let rows = game_samples(t, data[from..to], (i + 1).to_u32())?
-        for j in 0..rows.len() { out.push(rows[j]) }
+    let file = s.files.len() << 48
+    let last: u32 = 0
+    if is_games(data) {
+        let spans = game_spans(data)?
+        last = spans.len().to_u32()
+        for i in 0..spans.len() {
+            let (from, to) = spans[i]
+            s.games.push(StoredGame { at: file | from, len: (to - from).to_u32(), id: s.next_id + (i + 1).to_u32() })
+        }
+    } else {
+        // The positions of one game are neighbours. Check them all now, since
+        // these files have no checksum.
+        let end = RDAT_HEADER_BYTES + rdata_count(data)? * RDAT_RECORD_BYTES
+        let from = RDAT_HEADER_BYTES
+        let at = from
+        while at < end {
+            let id = rdata_sample(data, at)?.game_id
+            if id > last { last = id }
+            at += RDAT_RECORD_BYTES
+            if at == end || read_u32_le(data, at + 28) != id {
+                s.games.push(StoredGame { at: file | from, len: (at - from).to_u32(), id: s.next_id + id })
+                from = at
+            }
+        }
+    }
+    s.next_id += last + 1
+    s.files.push(move data)
+}
+
+priv fn GameStore.unpack(s: GameStore, t: regicide.core.board.Tables, n: u64, mut out: Vec<TrainSample>) fails { std.Malformed } {
+    let g = s.games[n]
+    let data: [u8] = s.files[g.at >> 48]
+    let from = g.at & 0xFFFF_FFFF_FFFF
+    let body = data[from..from + g.len.to_u64()]
+    if is_games(data) {
+        out.append_copy(game_samples(t, body, g.id)?)
+        return
+    }
+    for i in 0..body.len() / RDAT_RECORD_BYTES {
+        let row = rdata_sample(body, i * RDAT_RECORD_BYTES)?
+        row.game_id = g.id
+        out.push(row)
+    }
+}
+
+/// Unpack the numbered games, in the order given, on every core.
+pub fn GameStore.unpack_all(s: GameStore, t: regicide.core.board.Tables, numbers: [u64]) -> Vec<TrainSample>
+    needs { std.tasks.Tasks } fails { std.Malformed } {
+    let each: u64 = 256
+    let groups: Vec<Vec<TrainSample>> = []
+    for _ in 0..(numbers.len() + each - 1) / each { groups.push([]) }
+    let damaged = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut(mut groups, 1, |g, mut out| {
+        for k in g * each..std.num.min((g + 1) * each, numbers.len()) {
+            try { s.unpack(t, numbers[k], mut out[0])? } catch { std.Malformed { .. } => damaged.store(true, std.sync.Ordering.Relaxed) }
+        }
+    })
+    if damaged.load(std.sync.Ordering.Relaxed) { fail std.Malformed { at: 0 } }
+    let total: u64 = 0
+    for g in 0..groups.len() { total += groups[g].len() }
+    let out: Vec<TrainSample> = Vec.with_capacity(total)
+    for g in 0..groups.len() {
+        out.append_copy(groups[g])
+        groups[g] = []
     }
     out
 }
