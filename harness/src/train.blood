@@ -547,21 +547,24 @@ pub struct TrainReport {
     pub elapsed_ms: u64
 }
 
-/// Floating-point mirror of `RNUE0001` SCReLU-256 weights with virtual feature factorization
-/// (`eff_ft[bucket, rel] = ft_shared[rel] + ft_w[bucket, rel]`, cached per batch & merged losslessly on export)
-/// plus AdamW first/second moments.
+/// Everything the trainer keeps for one of the 768 piece-and-square features: the weights every king bucket
+/// shares, each bucket's difference from them, and the AdamW averages of both. One core updates a whole row.
+pub struct FeatureRow {
+    pub shared: Vec<f32>   // [384]
+    pub shared_m: Vec<f32>
+    pub shared_v: Vec<f32>
+    pub delta: Vec<f32>    // [8 * 384]
+    pub delta_m: Vec<f32>
+    pub delta_v: Vec<f32>
+    pub sum: Vec<f32>      // [8 * 384] `shared + delta`, which is what the forward pass reads
+}
+
+/// The network in floating point, with the AdamW averages of every weight.
 pub struct FloatNnue {
-    pub ft_shared: Vec<f32> // [768 * 256]
-    pub ft_w: Vec<f32>      // [6144 * 256]
-    pub eff_ft: Vec<f32>    // [6144 * 256] cached materialized `ft_shared + ft_w` (50% faster forward pass!)
-    pub ft_b: Vec<f32>      // [256]
-    pub out_w: Vec<f32>     // [8 * 512] (256 us SCReLU + 256 them SCReLU)
-    pub out_b: Vec<f32>     // [8]
-    // AdamW moments
-    pub ft_sm: Vec<f32>
-    pub ft_sv: Vec<f32>
-    pub ft_wm: Vec<f32>
-    pub ft_wv: Vec<f32>
+    pub rows: Vec<FeatureRow> // [768]
+    pub ft_b: Vec<f32>        // [384]
+    pub out_w: Vec<f32>       // [8 * 768], 384 for the side to move and 384 for the other side
+    pub out_b: Vec<f32>       // [8]
     pub ft_bm: Vec<f32>
     pub ft_bv: Vec<f32>
     pub out_wm: Vec<f32>
@@ -576,92 +579,95 @@ priv fn rand_uniform_signed(mut rng: u64) -> f32 {
     (r.to_f32() / 32768.0) - 1.0
 }
 
-/// Refresh materialized `eff_ft[b, rel] = ft_shared[rel] + ft_w[b, rel]` across all king buckets using NEON `f32x4`.
-priv fn refresh_eff_ft(mut f: FloatNnue) {
-    let kb = regicide.core.nnue.NUM_KING_BUCKETS
-    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
+/// Add `src` to `dst`, `L1_SIZE` numbers from each offset.
+@inline(always)
+priv fn add_l1(mut dst: [f32], dst_off: u64, src: [f32], src_off: u64) {
+    let j: u64 = 0
+    while j < regicide.core.nnue.L1_SIZE {
+        let v = std.simd.f32x4.add(std.simd.f32x4.load_slice(dst, dst_off + j), std.simd.f32x4.load_slice(src, src_off + j))
+        std.simd.f32x4.store_slice(v, mut dst, dst_off + j)
+        j += 4
+    }
+}
+
+/// Add four rows of `L1_SIZE` numbers to `dst`, in order, so the result is the same as adding them one by one.
+@inline(always)
+priv fn add_four(mut dst: [f32; 384], a: [f32], b: [f32], c: [f32], d: [f32]) {
+    let j: u64 = 0
+    while j < regicide.core.nnue.L1_SIZE {
+        let v = std.simd.f32x4.add(std.simd.f32x4.load_slice(dst, j), std.simd.f32x4.load_slice(a, j))
+        v = std.simd.f32x4.add(v, std.simd.f32x4.load_slice(b, j))
+        v = std.simd.f32x4.add(v, std.simd.f32x4.load_slice(c, j))
+        v = std.simd.f32x4.add(v, std.simd.f32x4.load_slice(d, j))
+        std.simd.f32x4.store_slice(v, mut dst, j)
+        j += 4
+    }
+}
+
+/// Bring `sum` up to date with `shared` and `delta` in every king bucket.
+priv fn FeatureRow.refresh(mut r: FeatureRow) {
     let l1 = regicide.core.nnue.L1_SIZE
-    for b in 0..kb {
-        for rel in 0..fpb {
-            let s_base = rel * l1
-            let f_base = (b * fpb + rel) * l1
-            let j: u64 = 0
-            while j < l1 {
-                let v = std.simd.f32x4.add(
-                    std.simd.f32x4.load_slice(f.ft_shared, s_base + j),
-                    std.simd.f32x4.load_slice(f.ft_w, f_base + j)
-                )
-                std.simd.f32x4.store_slice(v, mut f.eff_ft, f_base + j)
-                j += 4
-            }
+    for b in 0..regicide.core.nnue.NUM_KING_BUCKETS {
+        let base = b * l1
+        let j: u64 = 0
+        while j < l1 {
+            let v = std.simd.f32x4.add(std.simd.f32x4.load_slice(r.shared, j), std.simd.f32x4.load_slice(r.delta, base + j))
+            std.simd.f32x4.store_slice(v, mut r.sum, base + j)
+            j += 4
         }
     }
+}
+
+priv fn zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
 }
 
 pub fn FloatNnue.new_seeded(seed: u64) -> FloatNnue {
     let rng = seed ^ 0x5245_4749_4E4E_5545
     let l1 = regicide.core.nnue.L1_SIZE
-    let sh_n = regicide.core.nnue.FEATURES_PER_BUCKET * l1
-    let ft_n = regicide.core.nnue.RNUE_FT_W_COUNT
+    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
+    let ft_n = regicide.core.nnue.NUM_KING_BUCKETS * l1
     let out_n = regicide.core.nnue.RNUE_OUT_W_COUNT
     let ob_n = regicide.core.nnue.NUM_OUT_BUCKETS
 
-    let ft_shared: Vec<f32> = Vec.with_capacity(sh_n)
-    let ft_sm: Vec<f32> = Vec.with_capacity(sh_n)
-    let ft_sv: Vec<f32> = Vec.with_capacity(sh_n)
-    for _ in 0..sh_n {
-        ft_shared.push(rand_uniform_signed(mut rng) * 0.03)
-        ft_sm.push(0.0)
-        ft_sv.push(0.0)
-    }
-
-    // King-bucket residual deltas start at zero and only move off zero when backed by data
-    let ft_w: Vec<f32> = Vec.with_capacity(ft_n)
-    let eff_ft: Vec<f32> = Vec.with_capacity(ft_n)
-    let ft_wm: Vec<f32> = Vec.with_capacity(ft_n)
-    let ft_wv: Vec<f32> = Vec.with_capacity(ft_n)
-    for _ in 0..ft_n {
-        ft_w.push(0.0)
-        eff_ft.push(0.0)
-        ft_wm.push(0.0)
-        ft_wv.push(0.0)
+    // King-bucket deltas start at zero and only move off zero when backed by data
+    let rows: Vec<FeatureRow> = Vec.with_capacity(fpb)
+    for _ in 0..fpb {
+        let shared: Vec<f32> = Vec.with_capacity(l1)
+        for _ in 0..l1 { shared.push(rand_uniform_signed(mut rng) * 0.03) }
+        let row = FeatureRow {
+            shared,
+            shared_m: zeros(l1),
+            shared_v: zeros(l1),
+            delta: zeros(ft_n),
+            delta_m: zeros(ft_n),
+            delta_v: zeros(ft_n),
+            sum: zeros(ft_n),
+        }
+        row.refresh()
+        rows.push(row)
     }
 
     let ft_b: Vec<f32> = Vec.with_capacity(l1)
-    let ft_bm: Vec<f32> = Vec.with_capacity(l1)
-    let ft_bv: Vec<f32> = Vec.with_capacity(l1)
-    for _ in 0..l1 {
-        ft_b.push(0.10)
-        ft_bm.push(0.0)
-        ft_bv.push(0.0)
-    }
-
+    for _ in 0..l1 { ft_b.push(0.10) }
     let out_w: Vec<f32> = Vec.with_capacity(out_n)
-    let out_wm: Vec<f32> = Vec.with_capacity(out_n)
-    let out_wv: Vec<f32> = Vec.with_capacity(out_n)
-    for _ in 0..out_n {
-        out_w.push(rand_uniform_signed(mut rng) * 0.06)
-        out_wm.push(0.0)
-        out_wv.push(0.0)
-    }
+    for _ in 0..out_n { out_w.push(rand_uniform_signed(mut rng) * 0.06) }
 
-    let out_b: Vec<f32> = Vec.with_capacity(ob_n)
-    let out_bm: Vec<f32> = Vec.with_capacity(ob_n)
-    let out_bv: Vec<f32> = Vec.with_capacity(ob_n)
-    for _ in 0..ob_n {
-        out_b.push(0.0)
-        out_bm.push(0.0)
-        out_bv.push(0.0)
-    }
-
-    let f = FloatNnue {
-        ft_shared, ft_w, eff_ft, ft_b, out_w, out_b,
-        ft_sm, ft_sv, ft_wm, ft_wv, ft_bm, ft_bv,
-        out_wm, out_wv, out_bm, out_bv,
+    FloatNnue {
+        rows,
+        ft_b,
+        out_w,
+        out_b: zeros(ob_n),
+        ft_bm: zeros(l1),
+        ft_bv: zeros(l1),
+        out_wm: zeros(out_n),
+        out_wv: zeros(out_n),
+        out_bm: zeros(ob_n),
+        out_bv: zeros(ob_n),
         step: 0,
     }
-    refresh_eff_ft(mut f)
-    f
 }
 
 /// Warm-start a `FloatNnue` from an existing quantized `RNUE0001` network by factoring out the bucket mean.
@@ -675,28 +681,32 @@ pub fn FloatNnue.from_quantized(q: regicide.core.nnue.NnueNetwork) -> FloatNnue 
     let inv_kb = 1.0 / kb.to_f32()
     for rel in 0..fpb {
         for j in 0..l1 {
-            let s_idx = rel * l1 + j
             let sum: f32 = 0.0
             for b in 0..kb {
                 let f_idx = (b * fpb + rel) * l1 + j
                 sum += q.ft_weights[f_idx].to_f32() / qa_f
             }
             let mean = sum * inv_kb
-            f.ft_shared[s_idx] = mean
+            f.rows[rel].shared[j] = mean
             for b in 0..kb {
-                let f_idx = (b * fpb + rel) * l1 + j
-                f.ft_w[f_idx] = q.ft_weights[f_idx].to_f32() / qa_f - mean
+                f.rows[rel].delta[b * l1 + j] = q.ft_weights[(b * fpb + rel) * l1 + j].to_f32() / qa_f - mean
             }
         }
+        f.rows[rel].refresh()
     }
     for i in 0..f.ft_b.len() { f.ft_b[i] = q.ft_biases[i].to_f32() / qa_f }
     for i in 0..f.out_w.len() { f.out_w[i] = q.out_weights[i].to_f32() / qb_f }
     for i in 0..f.out_b.len() { f.out_b[i] = q.out_biases[i].to_f32() / (qa_f * qb_f) }
-    refresh_eff_ft(mut f)
     f
 }
 
-/// Merge virtual factorized weights (`ft_shared + ft_w`) and quantize into `RNUE0001`.
+priv fn zeros_f64(n: u64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+/// Add each bucket's deltas to the shared weights and quantize into `RNUE0001`.
 pub fn quantize_float_nnue(f: FloatNnue) -> regicide.core.nnue.NnueNetwork {
     let qa_f = regicide.core.nnue.QA.to_f64()
     let qb_f = regicide.core.nnue.QB.to_f64()
@@ -704,13 +714,12 @@ pub fn quantize_float_nnue(f: FloatNnue) -> regicide.core.nnue.NnueNetwork {
     let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
     let l1 = regicide.core.nnue.L1_SIZE
 
-    let ft_weights: Vec<i16> = Vec.with_capacity(f.ft_w.len())
+    let ft_weights: Vec<i16> = Vec.with_capacity(regicide.core.nnue.RNUE_FT_W_COUNT)
     for b in 0..kb {
         for rel in 0..fpb {
-            let s_base = rel * l1
-            let f_base = (b * fpb + rel) * l1
+            let row = f.rows[rel]
             for j in 0..l1 {
-                let merged = (f.ft_shared[s_base + j] + f.ft_w[f_base + j]).to_f64()
+                let merged = (row.shared[j] + row.delta[b * l1 + j]).to_f64()
                 let v = std.f64.round(merged * qa_f)
                 let c = std.f64.clamp(v, -32767.0, 32767.0).to_i32().to_i16()
                 ft_weights.push(c)
@@ -749,6 +758,29 @@ priv fn sigmoid_f32(x: f32) -> f32 {
     (1.0 / (1.0 + std.f64.exp(-cx))).to_f32()
 }
 
+/// The weights that feature `id` adds to an accumulator.
+@inline(always)
+priv fn FloatNnue.weights(f: FloatNnue, id: u16) -> [f32] from { f } {
+    let l1 = regicide.core.nnue.L1_SIZE
+    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
+    let at = id.to_u64() / fpb * l1
+    f.rows[id.to_u64() % fpb].sum[at..(at + l1)]
+}
+
+/// Add the weights of every second feature in `ids`, starting at `side`, to an accumulator.
+@inline(always)
+priv fn FloatNnue.add_weights(f: FloatNnue, mut acc: [f32; 384], ids: [u16], side: u64) {
+    let i = side
+    while i + 6 < ids.len() {
+        add_four(mut acc, f.weights(ids[i]), f.weights(ids[i + 2]), f.weights(ids[i + 4]), f.weights(ids[i + 6]))
+        i += 8
+    }
+    while i < ids.len() {
+        add_l1(mut acc, 0, f.weights(ids[i]), 0)
+        i += 2
+    }
+}
+
 /// Evaluate one sample in floating-point (`f32x4` 4x-unrolled SIMD SCReLU-256) returning raw score in units of `SCALE`.
 pub fn eval_float_sample(f: FloatNnue, s: TrainSample) -> f32 {
     let w_feats: [u16; 32] = [0; 32]
@@ -776,10 +808,8 @@ pub fn eval_float_sample(f: FloatNnue, s: TrainSample) -> f32 {
     }
     let us_is_white = s.side == regicide.core.types.WHITE
     for fi in 0..n_f {
-        let fu = (if us_is_white { w_feats[fi] } else { b_feats[fi] }).to_u64() * l1
-        let ft = (if us_is_white { b_feats[fi] } else { w_feats[fi] }).to_u64() * l1
-        let wru = f.eff_ft[fu..(fu + l1)]
-        let wrt = f.eff_ft[ft..(ft + l1)]
+        let wru = f.weights(if us_is_white { w_feats[fi] } else { b_feats[fi] })
+        let wrt = f.weights(if us_is_white { b_feats[fi] } else { w_feats[fi] })
         let j: u64 = 0
         while j < l1 {
             std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_u, j), std.simd.f32x4.load_slice(wru, j)), mut acc_u, j)
@@ -825,162 +855,88 @@ priv fn sample_target_wdl(s: TrainSample, wdl_lambda: f32) -> f32 {
     (1.0 - wdl_lambda) * eval_wdl + wdl_lambda * g_stm
 }
 
-/// Sparse per-worker gradient accumulator (`ft_g` only during sample loop; `ft_sg` folded once per batch!).
-priv struct BatchGrad {
-    pub ft_sg: Vec<f32>         // [768 * 256] (populated on master only via batch-end fold!)
-    pub ft_s_touched: Vec<u8>   // [768]
-    pub s_touched_list: Vec<u16>
-    pub ft_g: Vec<f32>          // [6144 * 256]
-    pub ft_touched: Vec<u8>     // [6144]
-    pub touched_list: Vec<u16>
-    pub ft_bg: Vec<f32>         // [256]
-    pub out_wg: Vec<f32>        // [8 * 512]
-    pub out_bg: Vec<f32>        // [8]
-    pub loss_sum: f64
+/// Samples per block. Cores share out whole blocks, so this doesn't affect the result.
+const BLOCK: u64 = 64
+
+/// The forward and backward pass of up to `BLOCK` samples. Side 0 is the side to move and side 1 the other side.
+priv struct SampleBlock {
+    pub len: u64
+    pub pieces: Vec<u8>    // [64]
+    pub features: Vec<u16> // [64 * 32 * 2]
+    pub bucket: Vec<u8>    // [64] output bucket
+    pub loss: Vec<f64>     // [64]
+    pub d_out: Vec<f32>    // [64] loss gradient at the output
+    pub acts: Vec<f32>     // [64 * 2 * 384] clamped accumulators
+    pub grads: Vec<f32>    // [64 * 2 * 384] loss gradients at the accumulators
 }
 
-priv fn BatchGrad.new(alloc_shared: bool) -> BatchGrad {
-    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
-    let l1 = regicide.core.nnue.L1_SIZE
-    let sh_n = if alloc_shared { fpb * l1 } else { 0u64 }
-    let ft_n = regicide.core.nnue.RNUE_FT_W_COUNT
+priv fn SampleBlock.new() -> SampleBlock {
+    let pieces: Vec<u8> = Vec.with_capacity(BLOCK)
+    let bucket: Vec<u8> = Vec.with_capacity(BLOCK)
+    for _ in 0..BLOCK {
+        pieces.push(0)
+        bucket.push(0)
+    }
+    let features: Vec<u16> = Vec.with_capacity(BLOCK * 64)
+    for _ in 0..BLOCK * 64 { features.push(0) }
+    let wide = BLOCK * 2 * regicide.core.nnue.L1_SIZE
+    SampleBlock { len: 0, pieces, features, bucket, loss: zeros_f64(BLOCK), d_out: zeros(BLOCK), acts: zeros(wide), grads: zeros(wide) }
+}
+
+/// One mini-batch, and which of its samples use each feature.
+priv struct Batch {
+    pub blocks: Vec<SampleBlock>
+    pub len: u64
+    pub starts: Vec<u32> // [6144 + 1] where each feature's part of `uses` starts
+    pub uses: Vec<u32>   // `sample * 2 + side`, in sample order
+    pub rank: Vec<u32>   // [6144] the order in which features first appear
+    pub ft_bg: Vec<f32>  // [384]
+    pub out_wg: Vec<f32> // [8 * 768]
+}
+
+priv fn Batch.new(size: u64) -> Batch {
     let nf = regicide.core.nnue.NUM_FEATURES
-    let out_n = regicide.core.nnue.RNUE_OUT_W_COUNT
-    let ob_n = regicide.core.nnue.NUM_OUT_BUCKETS
-
-    let ft_sg: Vec<f32> = Vec.with_capacity(sh_n)
-    for _ in 0..sh_n { ft_sg.push(0.0) }
-    let ft_s_touched: Vec<u8> = Vec.with_capacity(if alloc_shared { fpb } else { 0 })
-    if alloc_shared {
-        for _ in 0..fpb { ft_s_touched.push(0) }
+    let n_blocks = (size + BLOCK - 1) / BLOCK
+    let blocks: Vec<SampleBlock> = Vec.with_capacity(n_blocks)
+    for _ in 0..n_blocks { blocks.push(SampleBlock.new()) }
+    let starts: Vec<u32> = Vec.with_capacity(nf + 1)
+    let rank: Vec<u32> = Vec.with_capacity(nf)
+    for _ in 0..nf {
+        starts.push(0)
+        rank.push(0)
     }
-    let ft_g: Vec<f32> = Vec.with_capacity(ft_n)
-    for _ in 0..ft_n { ft_g.push(0.0) }
-    let ft_touched: Vec<u8> = Vec.with_capacity(nf)
-    for _ in 0..nf { ft_touched.push(0) }
-    let ft_bg: Vec<f32> = Vec.with_capacity(l1)
-    for _ in 0..l1 { ft_bg.push(0.0) }
-    let out_wg: Vec<f32> = Vec.with_capacity(out_n)
-    for _ in 0..out_n { out_wg.push(0.0) }
-    let out_bg: Vec<f32> = Vec.with_capacity(ob_n)
-    for _ in 0..ob_n { out_bg.push(0.0) }
-
-    BatchGrad {
-        ft_sg,
-        ft_s_touched,
-        s_touched_list: Vec.with_capacity(if alloc_shared { 768 } else { 0 }),
-        ft_g,
-        ft_touched,
-        touched_list: Vec.with_capacity(4096),
-        ft_bg,
-        out_wg,
-        out_bg,
-        loss_sum: 0.0,
+    starts.push(0)
+    Batch {
+        blocks,
+        len: 0,
+        starts,
+        uses: Vec.with_capacity(size * 64),
+        rank,
+        ft_bg: zeros(regicide.core.nnue.L1_SIZE),
+        out_wg: zeros(regicide.core.nnue.RNUE_OUT_W_COUNT),
     }
 }
 
-priv fn BatchGrad.reset(mut g: BatchGrad) {
-    let l1 = regicide.core.nnue.L1_SIZE
-    let zero = std.simd.f32x4.splat(0.0)
-    for k in 0..g.s_touched_list.len() {
-        let sidx = g.s_touched_list[k].to_u64()
-        g.ft_s_touched[sidx] = 0
-        let base = sidx * l1
-        let j: u64 = 0
-        while j < l1 {
-            std.simd.f32x4.store_slice(zero, mut g.ft_sg, base + j)
-            j += 4
-        }
-    }
-    g.s_touched_list.clear()
-    for k in 0..g.touched_list.len() {
-        let fidx = g.touched_list[k].to_u64()
-        g.ft_touched[fidx] = 0
-        let base = fidx * l1
-        let j: u64 = 0
-        while j < l1 {
-            std.simd.f32x4.store_slice(zero, mut g.ft_g, base + j)
-            j += 4
-        }
-    }
-    g.touched_list.clear()
-    for i in 0..g.ft_bg.len() { g.ft_bg[i] = 0.0 }
-    for i in 0..g.out_wg.len() { g.out_wg[i] = 0.0 }
-    for i in 0..g.out_bg.len() { g.out_bg[i] = 0.0 }
-    g.loss_sum = 0.0
+/// How many of `items` a core takes at a time: `small` when every core is in use, so that fast cores can take
+/// more of them, and otherwise enough to keep only `threads` cores busy.
+priv fn share(items: u64, small: u64, threads: u64) -> u64 needs { std.tasks.Tasks } {
+    let even = (items + threads - 1) / threads
+    if threads >= std.tasks.Tasks.width() && small < even { small } else if even > 0 { even } else { 1 }
 }
 
-/// Parallel deterministic SIMD reduction of worker `ft_g` buffers into `dst_ft_g` (8 disjoint feature chunks).
-priv fn reduce_workers_ft_g(
-    mut dst_ft_g: Vec<f32>,
-    touched: [u8],
-    worker_grads: [BatchGrad],
-    workers: u64
-) needs { std.tasks.Tasks } {
-    let l1 = regicide.core.nnue.L1_SIZE
-    let f_chunk_rows: u64 = 768
-    std.tasks.par_for_chunks_mut(mut dst_ft_g, f_chunk_rows * l1, |cid, mut dst_chunk| {
-        let base_row = cid * f_chunk_rows
-        let rows = dst_chunk.len() / l1
-        for r in 0..rows {
-            let fu = base_row + r
-            if touched[fu] != 0 {
-                let d_off = r * l1
-                let s_off = fu * l1
-                for wid in 0..workers {
-                    if worker_grads[wid].ft_touched[fu] != 0 {
-                        let wg = worker_grads[wid].ft_g
-                        let j: u64 = 0
-                        while j < l1 {
-                            let v0 = std.simd.f32x4.add(std.simd.f32x4.load_slice(dst_chunk, d_off + j), std.simd.f32x4.load_slice(wg, s_off + j))
-                            let v1 = std.simd.f32x4.add(std.simd.f32x4.load_slice(dst_chunk, d_off + j + 4), std.simd.f32x4.load_slice(wg, s_off + j + 4))
-                            let v2 = std.simd.f32x4.add(std.simd.f32x4.load_slice(dst_chunk, d_off + j + 8), std.simd.f32x4.load_slice(wg, s_off + j + 8))
-                            let v3 = std.simd.f32x4.add(std.simd.f32x4.load_slice(dst_chunk, d_off + j + 12), std.simd.f32x4.load_slice(wg, s_off + j + 12))
-                            std.simd.f32x4.store_slice(v0, mut dst_chunk, d_off + j)
-                            std.simd.f32x4.store_slice(v1, mut dst_chunk, d_off + j + 4)
-                            std.simd.f32x4.store_slice(v2, mut dst_chunk, d_off + j + 8)
-                            std.simd.f32x4.store_slice(v3, mut dst_chunk, d_off + j + 12)
-                            j += 16
-                        }
-                    }
-                }
-            }
-        }
-    })
-}
-
-/// Fold bucket-specific `ft_g` gradients into king-invariant `ft_sg` ONCE per mini-batch (exact by linearity!).
-priv fn fold_shared_grads(mut g: BatchGrad) {
-    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
-    let l1 = regicide.core.nnue.L1_SIZE
-    for ti in 0..g.touched_list.len() {
-        let fu = g.touched_list[ti].to_u64()
-        let su = fu % fpb
-        if g.ft_s_touched[su] == 0 {
-            g.ft_s_touched[su] = 1
-            g.s_touched_list.push(su.to_u16())
-        }
-        let f_off = fu * l1
-        let s_off = su * l1
-        let j: u64 = 0
-        while j < l1 {
-            let v = std.simd.f32x4.add(
-                std.simd.f32x4.load_slice(g.ft_sg, s_off + j),
-                std.simd.f32x4.load_slice(g.ft_g, f_off + j)
-            )
-            std.simd.f32x4.store_slice(v, mut g.ft_sg, s_off + j)
-            j += 4
-        }
-    }
-}
-
-/// Forward + backward pass for a single `RNUE0001` SCReLU-256 sample using materialized `eff_ft` and `f32x4` FMA.
-/// Scatters ONLY into `g.ft_g` (50% less memory bandwidth; `ft_sg` is folded losslessly once per batch).
+/// Forward and backward pass for sample `i` of a block, down to the gradients at its two accumulators.
 @overflow(wrap)
-priv fn accum_sample_grad(f: FloatNnue, s: TrainSample, wdl_lambda: f32, mut g: BatchGrad) {
+priv fn SampleBlock.run(mut k: SampleBlock, i: u64, f: FloatNnue, s: TrainSample, wdl_lambda: f32) {
     let w_feats: [u16; 32] = [0; 32]
     let b_feats: [u16; 32] = [0; 32]
     let (n_f, ob) = unpack_sample_features(s, mut w_feats, mut b_feats)
+    let us_is_white = s.side == regicide.core.types.WHITE
+    k.pieces[i] = n_f.to_u8()
+    k.bucket[i] = ob.to_u8()
+    for fi in 0..n_f {
+        k.features[i * 64 + fi * 2] = if us_is_white { w_feats[fi] } else { b_feats[fi] }
+        k.features[i * 64 + fi * 2 + 1] = if us_is_white { b_feats[fi] } else { w_feats[fi] }
+    }
 
     let l1 = regicide.core.nnue.L1_SIZE
     let acc_u: [f32; 384] = [0.0; 384]
@@ -992,106 +948,266 @@ priv fn accum_sample_grad(f: FloatNnue, s: TrainSample, wdl_lambda: f32, mut g: 
         std.simd.f32x4.store_slice(vb, mut acc_t, j0)
         j0 += 4
     }
+    f.add_weights(mut acc_u, k.features[i * 64..i * 64 + n_f * 2], 0)
+    f.add_weights(mut acc_t, k.features[i * 64..i * 64 + n_f * 2], 1)
 
-    let us_is_white = s.side == regicide.core.types.WHITE
-    for fi in 0..n_f {
-        let fu = (if us_is_white { w_feats[fi] } else { b_feats[fi] }).to_u64() * l1
-        let ft = (if us_is_white { b_feats[fi] } else { w_feats[fi] }).to_u64() * l1
-        let wru = f.eff_ft[fu..(fu + l1)]
-        let wrt = f.eff_ft[ft..(ft + l1)]
-        let j: u64 = 0
-        while j < l1 {
-            let au = std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_u, j), std.simd.f32x4.load_slice(wru, j))
-            let at = std.simd.f32x4.add(std.simd.f32x4.load_slice(acc_t, j), std.simd.f32x4.load_slice(wrt, j))
-            std.simd.f32x4.store_slice(au, mut acc_u, j)
-            std.simd.f32x4.store_slice(at, mut acc_t, j)
-            j += 4
-        }
-    }
-
+    let us = i * 2 * l1
+    let them = us + l1
     let w_us_off = ob * l1 * 2
-    let w_th_off = w_us_off + l1
     let wu_s = f.out_w[w_us_off..(w_us_off + l1)]
-    let wt_s = f.out_w[w_th_off..(w_th_off + l1)]
+    let wt_s = f.out_w[(w_us_off + l1)..(w_us_off + 2 * l1)]
     let vsum = std.simd.f32x4.splat(0.0)
     let j: u64 = 0
     while j < l1 {
         let cu = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_u, j), 0.0, 1.0)
         let ct = std.simd.f32x4.clamp(std.simd.f32x4.load_slice(acc_t, j), 0.0, 1.0)
+        std.simd.f32x4.store_slice(cu, mut k.acts, us + j)
+        std.simd.f32x4.store_slice(ct, mut k.acts, them + j)
         vsum = std.simd.f32x4.fma(std.simd.f32x4.mul(cu, cu), std.simd.f32x4.load_slice(wu_s, j), vsum)
         vsum = std.simd.f32x4.fma(std.simd.f32x4.mul(ct, ct), std.simd.f32x4.load_slice(wt_s, j), vsum)
         j += 4
     }
-    let raw = f.out_b[ob] + std.simd.f32x4.reduce_add(vsum)
-    let pred = sigmoid_f32(raw)
-    let target = sample_target_wdl(s, wdl_lambda)
-    let diff = pred - target
-    g.loss_sum += 0.5 * diff.to_f64() * diff.to_f64()
+    let pred = sigmoid_f32(f.out_b[ob] + std.simd.f32x4.reduce_add(vsum))
+    let diff = pred - sample_target_wdl(s, wdl_lambda)
+    k.loss[i] = 0.5 * diff.to_f64() * diff.to_f64()
+    let d_out = diff * pred * (1.0 - pred)
+    k.d_out[i] = d_out
 
-    let d_raw = diff * pred * (1.0 - pred)
-    g.out_bg[ob] += d_raw
-
-    let d_acc_u: [f32; 384] = [0.0; 384]
-    let d_acc_t: [f32; 384] = [0.0; 384]
-    let v_draw = std.simd.f32x4.splat(d_raw)
-    let v_2draw = std.simd.f32x4.splat(2.0 * d_raw)
+    let v_2d = std.simd.f32x4.splat(2.0 * d_out)
     let v_zero = std.simd.f32x4.splat(0.0)
     let v_one = std.simd.f32x4.splat(1.0)
-
     j = 0
     while j < l1 {
-        let xu = std.simd.f32x4.load_slice(acc_u, j)
-        let xt = std.simd.f32x4.load_slice(acc_t, j)
-        let cu = std.simd.f32x4.clamp(xu, 0.0, 1.0)
-        let ct = std.simd.f32x4.clamp(xt, 0.0, 1.0)
-
-        let gwu = std.simd.f32x4.fma(v_draw, std.simd.f32x4.mul(cu, cu), std.simd.f32x4.load_slice(g.out_wg, w_us_off + j))
-        let gwt = std.simd.f32x4.fma(v_draw, std.simd.f32x4.mul(ct, ct), std.simd.f32x4.load_slice(g.out_wg, w_th_off + j))
-        std.simd.f32x4.store_slice(gwu, mut g.out_wg, w_us_off + j)
-        std.simd.f32x4.store_slice(gwt, mut g.out_wg, w_th_off + j)
-
-        let du_raw = std.simd.f32x4.mul(std.simd.f32x4.mul(v_2draw, std.simd.f32x4.load_slice(wu_s, j)), cu)
-        let dt_raw = std.simd.f32x4.mul(std.simd.f32x4.mul(v_2draw, std.simd.f32x4.load_slice(wt_s, j)), ct)
-        let du = std.simd.f32x4.select(xu > v_zero, std.simd.f32x4.select(xu < v_one, du_raw, v_zero), v_zero)
-        let dt = std.simd.f32x4.select(xt > v_zero, std.simd.f32x4.select(xt < v_one, dt_raw, v_zero), v_zero)
-        std.simd.f32x4.store_slice(du, mut d_acc_u, j)
-        std.simd.f32x4.store_slice(dt, mut d_acc_t, j)
-
-        let bg = std.simd.f32x4.add(std.simd.f32x4.load_slice(g.ft_bg, j), std.simd.f32x4.add(du, dt))
-        std.simd.f32x4.store_slice(bg, mut g.ft_bg, j)
+        // Only an accumulator strictly between 0 and 1 passes a gradient back
+        let cu = std.simd.f32x4.load_slice(k.acts, us + j)
+        let ct = std.simd.f32x4.load_slice(k.acts, them + j)
+        let du_raw = std.simd.f32x4.mul(std.simd.f32x4.mul(v_2d, std.simd.f32x4.load_slice(wu_s, j)), cu)
+        let dt_raw = std.simd.f32x4.mul(std.simd.f32x4.mul(v_2d, std.simd.f32x4.load_slice(wt_s, j)), ct)
+        let du = std.simd.f32x4.select(cu > v_zero, std.simd.f32x4.select(cu < v_one, du_raw, v_zero), v_zero)
+        let dt = std.simd.f32x4.select(ct > v_zero, std.simd.f32x4.select(ct < v_one, dt_raw, v_zero), v_zero)
+        std.simd.f32x4.store_slice(du, mut k.grads, us + j)
+        std.simd.f32x4.store_slice(dt, mut k.grads, them + j)
         j += 4
     }
+}
 
-    // Scatter gradients into bucket-specific `ft_g` ONLY (`ft_sg` is folded losslessly once per batch!)
-    for fi in 0..n_f {
-        let fu_id = if us_is_white { w_feats[fi] } else { b_feats[fi] }
-        let ft_id = if us_is_white { b_feats[fi] } else { w_feats[fi] }
-        let fu_u64 = fu_id.to_u64()
-        let ft_u64 = ft_id.to_u64()
+/// Run every sample of a mini-batch and list the samples that use each feature.
+priv fn Batch.run(
+    mut b: Batch,
+    f: FloatNnue,
+    samples: [TrainSample],
+    order: [u64],
+    wdl_lambda: f32,
+    threads: u64
+) needs { std.tasks.Tasks } {
+    b.len = order.len()
+    let used = (order.len() + BLOCK - 1) / BLOCK
+    let per_task = share(used, 1, threads)
+    std.tasks.par_for_chunks_mut(mut b.blocks.items.slice_mut(0, used), per_task, |c, mut blocks| {
+        for i in 0..blocks.len() {
+            let from = (c * per_task + i) * BLOCK
+            let n = if order.len() - from < BLOCK { order.len() - from } else { BLOCK }
+            blocks[i].len = n
+            for k in 0..n { blocks[i].run(k, f, samples[order[from + k]], wdl_lambda) }
+        }
+    })
 
-        if g.ft_touched[fu_u64] == 0 { g.ft_touched[fu_u64] = 1; g.touched_list.push(fu_id) }
-        if g.ft_touched[ft_u64] == 0 { g.ft_touched[ft_u64] = 1; g.touched_list.push(ft_id) }
-
-        let fu_off = fu_u64 * l1
-        let ft_off = ft_u64 * l1
-        let k: u64 = 0
-        while k < l1 {
-            let vdu = std.simd.f32x4.load_slice(d_acc_u, k)
-            let vdt = std.simd.f32x4.load_slice(d_acc_t, k)
-            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(g.ft_g, fu_off + k), vdu), mut g.ft_g, fu_off + k)
-            std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(g.ft_g, ft_off + k), vdt), mut g.ft_g, ft_off + k)
-            k += 4
+    let nf = regicide.core.nnue.NUM_FEATURES
+    for i in 0..nf + 1 { b.starts[i] = 0 }
+    let total: u32 = 0
+    let seen: u32 = 0
+    for w in 0..used {
+        for i in 0..b.blocks[w].len {
+            let n = b.blocks[w].pieces[i].to_u64() * 2
+            for k in 0..n {
+                let id = b.blocks[w].features[i * 64 + k].to_u64()
+                if b.starts[id] == 0 {
+                    b.rank[id] = seen
+                    seen += 1
+                }
+                b.starts[id] += 1
+            }
+            total += n.to_u32()
+        }
+    }
+    // Turn the counts into the end of each feature's part, then fill the parts from the back
+    let end: u32 = 0
+    for i in 0..nf + 1 {
+        end += b.starts[i]
+        b.starts[i] = end
+    }
+    while b.uses.len() < total.to_u64() { b.uses.push(0) }
+    for w_back in 0..used {
+        let w = used - 1 - w_back
+        for i_back in 0..b.blocks[w].len {
+            let i = b.blocks[w].len - 1 - i_back
+            let n = b.blocks[w].pieces[i].to_u64() * 2
+            for k_back in 0..n {
+                let k = n - 1 - k_back
+                let id = b.blocks[w].features[i * 64 + k].to_u64()
+                b.starts[id] -= 1
+                b.uses[b.starts[id].to_u64()] = ((w * BLOCK + i) * 2 + k % 2).to_u32()
+            }
         }
     }
 }
 
-/// Apply one AdamW optimizer step over shared base features, bucket residuals, and dense layers, then refresh `eff_ft`.
-priv fn adamw_step(mut f: FloatNnue, g: BatchGrad, batch_count: u64, lr: f32, wd: f32) {
-    if batch_count == 0 {
+/// The accumulator gradient that entry `u` of `uses` points at.
+@inline(always)
+priv fn Batch.grad(b: Batch, u: u64) -> [f32] from { b } {
+    let l1 = regicide.core.nnue.L1_SIZE
+    let at = b.uses[u].to_u64()
+    let from = at % (BLOCK * 2) * l1
+    b.blocks[at / (BLOCK * 2)].grads[from..(from + l1)]
+}
+
+/// The settings of one AdamW step for a group of weights.
+@derive(Copy)
+priv struct AdamStep {
+    pub inv_batch: f32
+    pub lr: f32
+    pub eps: f32
+    pub keep: f32  // what weight decay leaves of a weight
+    pub limit: f32 // weights stay within plus or minus this
+}
+
+/// One AdamW step for `L1_SIZE` weights from offset `at`, given their summed gradient.
+@inline(always)
+priv fn AdamStep.apply(a: AdamStep, mut w: [f32], mut avg: [f32], mut avg_sq: [f32], at: u64, grad: [f32; 384]) {
+    let b1: f32 = 0.9
+    let b2: f32 = 0.999
+    let v_inv_b = std.simd.f32x4.splat(a.inv_batch)
+    let v_b1 = std.simd.f32x4.splat(b1)
+    let v_1mb1 = std.simd.f32x4.splat(1.0 - b1)
+    let v_b2 = std.simd.f32x4.splat(b2)
+    let v_1mb2 = std.simd.f32x4.splat(1.0 - b2)
+    let v_eps = std.simd.f32x4.splat(a.eps)
+    let v_lr = std.simd.f32x4.splat(a.lr)
+    let v_keep = std.simd.f32x4.splat(a.keep)
+    let j: u64 = 0
+    while j < regicide.core.nnue.L1_SIZE {
+        let i = at + j
+        let g = std.simd.f32x4.mul(std.simd.f32x4.load_slice(grad, j), v_inv_b)
+        let m = std.simd.f32x4.fma(v_1mb1, g, std.simd.f32x4.mul(v_b1, std.simd.f32x4.load_slice(avg, i)))
+        let v = std.simd.f32x4.fma(v_1mb2, std.simd.f32x4.mul(g, g), std.simd.f32x4.mul(v_b2, std.simd.f32x4.load_slice(avg_sq, i)))
+        std.simd.f32x4.store_slice(m, mut avg, i)
+        std.simd.f32x4.store_slice(v, mut avg_sq, i)
+        let kept = std.simd.f32x4.mul(std.simd.f32x4.load_slice(w, i), v_keep)
+        let move_by = std.simd.f32x4.div(std.simd.f32x4.mul(v_lr, m), std.simd.f32x4.add(std.simd.f32x4.sqrt(v), v_eps))
+        std.simd.f32x4.store_slice(std.simd.f32x4.clamp(std.simd.f32x4.sub(kept, move_by), -a.limit, a.limit), mut w, i)
+        j += 4
+    }
+}
+
+/// Sum the batch's gradients for feature `rel` in every king bucket and update its weights. A feature that no
+/// sample uses keeps its weights and averages.
+priv fn FeatureRow.update(mut r: FeatureRow, rel: u64, batch: Batch, shared: AdamStep, delta: AdamStep) {
+    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
+    let l1 = regicide.core.nnue.L1_SIZE
+
+    // Buckets in the order the batch first uses them, so the sums don't depend on the thread count
+    let turn: [u64; 8] = [0; 8]
+    let n: u64 = 0
+    for b in 0..regicide.core.nnue.NUM_KING_BUCKETS {
+        let id = b * fpb + rel
+        if batch.starts[id] != batch.starts[id + 1] {
+            let at = n
+            while at > 0 && batch.rank[turn[at - 1] * fpb + rel] > batch.rank[id] {
+                turn[at] = turn[at - 1]
+                at -= 1
+            }
+            turn[at] = b
+            n += 1
+        }
+    }
+    if n == 0 {
         return
     }
+
+    let shared_grad: [f32; 384] = [0.0; 384]
+    for t in 0..n {
+        let id = turn[t] * fpb + rel
+        let grad: [f32; 384] = [0.0; 384]
+        let u = batch.starts[id].to_u64()
+        let end = batch.starts[id + 1].to_u64()
+        while u + 3 < end {
+            add_four(mut grad, batch.grad(u), batch.grad(u + 1), batch.grad(u + 2), batch.grad(u + 3))
+            u += 4
+        }
+        while u < end {
+            add_l1(mut grad, 0, batch.grad(u), 0)
+            u += 1
+        }
+        add_l1(mut shared_grad, 0, grad, 0)
+        delta.apply(mut r.delta, mut r.delta_m, mut r.delta_v, turn[t] * l1, grad)
+    }
+    shared.apply(mut r.shared, mut r.shared_m, mut r.shared_v, 0, shared_grad)
+    r.refresh()
+}
+
+/// Sum the gradients of the feature biases and output weights, in sample order.
+priv fn sum_dense(blocks: [SampleBlock], mut ft_bg: [f32], mut out_wg: [f32], threads: u64) needs { std.tasks.Tasks } {
+    let l1 = regicide.core.nnue.L1_SIZE
+    let columns = share(l1 / 4, 12, threads) * 4
+    std.tasks.par_for_chunks_mut(mut ft_bg, columns, |c, mut sum| {
+        for j in 0..sum.len() { sum[j] = 0.0 }
+        for w in 0..blocks.len() {
+            for i in 0..blocks[w].len {
+                let us = i * 2 * l1 + c * columns
+                let j: u64 = 0
+                while j < sum.len() {
+                    let du = std.simd.f32x4.load_slice(blocks[w].grads, us + j)
+                    let dt = std.simd.f32x4.load_slice(blocks[w].grads, us + l1 + j)
+                    std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(sum, j), std.simd.f32x4.add(du, dt)), mut sum, j)
+                    j += 4
+                }
+            }
+        }
+    })
+    let halves = share(2 * regicide.core.nnue.NUM_OUT_BUCKETS, 1, threads)
+    std.tasks.par_for_chunks_mut(mut out_wg, halves * l1, |c, mut sums| {
+        for h in 0..sums.len() / l1 {
+            let bucket = (c * halves + h) / 2
+            let side = (c * halves + h) % 2
+            let base = h * l1
+            for j in 0..l1 { sums[base + j] = 0.0 }
+            for w in 0..blocks.len() {
+                for i in 0..blocks[w].len {
+                    if blocks[w].bucket[i].to_u64() == bucket {
+                        let v_d = std.simd.f32x4.splat(blocks[w].d_out[i])
+                        let at = (i * 2 + side) * l1
+                        let j: u64 = 0
+                        while j < l1 {
+                            let a = std.simd.f32x4.load_slice(blocks[w].acts, at + j)
+                            std.simd.f32x4.store_slice(
+                                std.simd.f32x4.fma(v_d, std.simd.f32x4.mul(a, a), std.simd.f32x4.load_slice(sums, base + j)),
+                                mut sums, base + j
+                            )
+                            j += 4
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Train on one mini-batch: every sample's gradients, then one AdamW step. Returns the summed loss.
+priv fn train_batch(
+    mut f: FloatNnue,
+    mut b: Batch,
+    samples: [TrainSample],
+    order: [u64],
+    cfg: TrainConfig,
+    lr: f32,
+    threads: u64
+) -> f64 needs { std.tasks.Tasks } {
+    b.run(f, samples, order, cfg.wdl_lambda, threads)
+    let used = (b.len + BLOCK - 1) / BLOCK
+    sum_dense(b.blocks[0..used], mut b.ft_bg, mut b.out_wg, threads)
+
     f.step += 1
-    let inv_b = 1.0 / batch_count.to_f32()
+    let inv_b = 1.0 / order.len().to_f32()
     let b1: f32 = 0.9
     let b2: f32 = 0.999
     let eps: f32 = 1e-8
@@ -1099,82 +1215,18 @@ priv fn adamw_step(mut f: FloatNnue, g: BatchGrad, batch_count: u64, lr: f32, wd
     let bc1 = (1.0 - std.f64.pow(0.9, step_f)).to_f32()
     let bc2 = (1.0 - std.f64.pow(0.999, step_f)).to_f32()
     let lr_eff = lr * std.f64.sqrt(bc2.to_f64()).to_f32() / bc1
-    let l1 = regicide.core.nnue.L1_SIZE
-    let kb = regicide.core.nnue.NUM_KING_BUCKETS
-    let fpb = regicide.core.nnue.FEATURES_PER_BUCKET
+    let wd = cfg.weight_decay
 
-    let v_inv_b = std.simd.f32x4.splat(inv_b)
-    let v_b1 = std.simd.f32x4.splat(b1)
-    let v_1mb1 = std.simd.f32x4.splat(1.0 - b1)
-    let v_b2 = std.simd.f32x4.splat(b2)
-    let v_1mb2 = std.simd.f32x4.splat(1.0 - b2)
-    let v_eps = std.simd.f32x4.splat(1e-7)
-    let v_eps_bk = std.simd.f32x4.splat(1e-5)
-    let v_lr = std.simd.f32x4.splat(lr_eff)
-    let v_lr_bk = std.simd.f32x4.splat(lr_eff * 0.20)
-    let v_wd_sh = std.simd.f32x4.splat(1.0 - lr * wd)
-    let v_wd_bk = std.simd.f32x4.splat(1.0 - lr * wd * 10.0)
-
-    // 1. King-invariant shared base features (768)
-    for si in 0..g.s_touched_list.len() {
-        let rel = g.s_touched_list[si].to_u64()
-        let base = rel * l1
-        let j: u64 = 0
-        while j < l1 {
-            let idx = base + j
-            let gv = std.simd.f32x4.mul(std.simd.f32x4.load_slice(g.ft_sg, idx), v_inv_b)
-            let m = std.simd.f32x4.fma(v_1mb1, gv, std.simd.f32x4.mul(v_b1, std.simd.f32x4.load_slice(f.ft_sm, idx)))
-            let v = std.simd.f32x4.fma(v_1mb2, std.simd.f32x4.mul(gv, gv), std.simd.f32x4.mul(v_b2, std.simd.f32x4.load_slice(f.ft_sv, idx)))
-            std.simd.f32x4.store_slice(m, mut f.ft_sm, idx)
-            std.simd.f32x4.store_slice(v, mut f.ft_sv, idx)
-            let w_dec = std.simd.f32x4.mul(std.simd.f32x4.load_slice(f.ft_shared, idx), v_wd_sh)
-            let step_v = std.simd.f32x4.div(std.simd.f32x4.mul(v_lr, m), std.simd.f32x4.add(std.simd.f32x4.sqrt(v), v_eps))
-            let wn = std.simd.f32x4.clamp(std.simd.f32x4.sub(w_dec, step_v), -1.98, 1.98)
-            std.simd.f32x4.store_slice(wn, mut f.ft_shared, idx)
-            j += 4
-        }
-    }
-
-    // 2. King-bucket residual deltas (9216)
-    for ti in 0..g.touched_list.len() {
-        let base = g.touched_list[ti].to_u64() * l1
-        let j: u64 = 0
-        while j < l1 {
-            let idx = base + j
-            let gv = std.simd.f32x4.mul(std.simd.f32x4.load_slice(g.ft_g, idx), v_inv_b)
-            let m = std.simd.f32x4.fma(v_1mb1, gv, std.simd.f32x4.mul(v_b1, std.simd.f32x4.load_slice(f.ft_wm, idx)))
-            let v = std.simd.f32x4.fma(v_1mb2, std.simd.f32x4.mul(gv, gv), std.simd.f32x4.mul(v_b2, std.simd.f32x4.load_slice(f.ft_wv, idx)))
-            std.simd.f32x4.store_slice(m, mut f.ft_wm, idx)
-            std.simd.f32x4.store_slice(v, mut f.ft_wv, idx)
-            let w_dec = std.simd.f32x4.mul(std.simd.f32x4.load_slice(f.ft_w, idx), v_wd_bk)
-            let step_v = std.simd.f32x4.div(std.simd.f32x4.mul(v_lr_bk, m), std.simd.f32x4.add(std.simd.f32x4.sqrt(v), v_eps_bk))
-            let wn = std.simd.f32x4.clamp(std.simd.f32x4.sub(w_dec, step_v), -0.90, 0.90)
-            std.simd.f32x4.store_slice(wn, mut f.ft_w, idx)
-            j += 4
-        }
-    }
-
-    // 3. Incrementally refresh `eff_ft` ONLY for rows whose shared base changed (covers all touched `ft_w` rows too!)
-    for si in 0..g.s_touched_list.len() {
-        let rel = g.s_touched_list[si].to_u64()
-        let s_base = rel * l1
-        for b in 0..kb {
-            let f_base = (b * fpb + rel) * l1
-            let j: u64 = 0
-            while j < l1 {
-                let v = std.simd.f32x4.add(
-                    std.simd.f32x4.load_slice(f.ft_shared, s_base + j),
-                    std.simd.f32x4.load_slice(f.ft_w, f_base + j)
-                )
-                std.simd.f32x4.store_slice(v, mut f.eff_ft, f_base + j)
-                j += 4
-            }
-        }
-    }
+    let shared = AdamStep { inv_batch: inv_b, lr: lr_eff, eps: 1e-7, keep: 1.0 - lr * wd, limit: 1.98 }
+    let delta = AdamStep { inv_batch: inv_b, lr: lr_eff * 0.20, eps: 1e-5, keep: 1.0 - lr * wd * 10.0, limit: 0.90 }
+    let per_task = share(f.rows.len(), 8, threads)
+    std.tasks.par_for_chunks_mut(mut f.rows, per_task, |c, mut rows| {
+        for i in 0..rows.len() { rows[i].update(c * per_task + i, b, shared, delta) }
+    })
 
     // Feature biases
     for i in 0..f.ft_b.len() {
-        let gv = g.ft_bg[i] * inv_b
+        let gv = b.ft_bg[i] * inv_b
         let m = b1 * f.ft_bm[i] + (1.0 - b1) * gv
         let v = b2 * f.ft_bv[i] + (1.0 - b2) * gv * gv
         f.ft_bm[i] = m
@@ -1185,7 +1237,7 @@ priv fn adamw_step(mut f: FloatNnue, g: BatchGrad, batch_count: u64, lr: f32, wd
 
     // Output weights (strictly clamped to [-1.98, 1.98] for lossless i16 quantization in [-127, 127])
     for i in 0..f.out_w.len() {
-        let gv = g.out_wg[i] * inv_b
+        let gv = b.out_wg[i] * inv_b
         let m = b1 * f.out_wm[i] + (1.0 - b1) * gv
         let v = b2 * f.out_wv[i] + (1.0 - b2) * gv * gv
         f.out_wm[i] = m
@@ -1196,14 +1248,23 @@ priv fn adamw_step(mut f: FloatNnue, g: BatchGrad, batch_count: u64, lr: f32, wd
     }
 
     // Output biases
+    let loss: f64 = 0.0
+    let out_bg: [f32; 8] = [0.0; 8]
+    for w in 0..used {
+        for i in 0..b.blocks[w].len {
+            loss += b.blocks[w].loss[i]
+            out_bg[b.blocks[w].bucket[i].to_u64()] += b.blocks[w].d_out[i]
+        }
+    }
     for i in 0..f.out_b.len() {
-        let gv = g.out_bg[i] * inv_b
+        let gv = out_bg[i] * inv_b
         let m = b1 * f.out_bm[i] + (1.0 - b1) * gv
         let v = b2 * f.out_bv[i] + (1.0 - b2) * gv * gv
         f.out_bm[i] = m
         f.out_bv[i] = v
         f.out_b[i] -= (lr_eff * m) / (std.f64.sqrt(v.to_f64()).to_f32() + eps)
     }
+    loss
 }
 
 /// Evaluate mean WDL sigmoid MSE loss over a dataset slice.
@@ -1222,39 +1283,29 @@ pub fn eval_dataset_loss(f: FloatNnue, samples: [TrainSample], wdl_lambda: f32) 
     total / samples.len().to_f64()
 }
 
-/// Evaluate mean WDL sigmoid MSE loss over a dataset slice (parallelized across `n_threads`).
+/// `eval_dataset_loss` on up to `threads` cores. Losses are added up in groups of 1,024 samples, so the thread
+/// count doesn't change the result.
 priv fn eval_dataset_loss_mt(
     f: FloatNnue,
     samples: [TrainSample],
     wdl_lambda: f32,
-    n_threads: u64
+    threads: u64
 ) -> f64 needs { std.tasks.Tasks } {
     let n = samples.len()
     if n == 0 {
         return 0.0
     }
-    if n_threads <= 1 || n < 1024 {
-        return eval_dataset_loss(f, samples, wdl_lambda)
-    }
-    let workers = if n_threads < 10 { n_threads } else { 10 }
-    let chunk = (n + workers - 1) / workers
-    let partials: Vec<f64> = Vec.with_capacity(workers)
-    for _ in 0..workers { partials.push(0.0) }
-    std.tasks.par_for_chunks_mut(mut partials, 1, |wid, mut p| {
-        let s0 = wid * chunk
-        let s1 = if s0 + chunk < n { s0 + chunk } else { n }
-        let sum: f64 = 0.0
-        for i in s0..s1 {
-            let raw = eval_float_sample(f, samples[i])
-            let pred = sigmoid_f32(raw)
-            let target = sample_target_wdl(samples[i], wdl_lambda)
-            let diff = (pred - target).to_f64()
-            sum += 0.5 * diff * diff
+    let sums = zeros_f64((n + 1023) / 1024)
+    let per_task = share(sums.len(), 1, threads)
+    std.tasks.par_for_chunks_mut(mut sums, per_task, |c, mut out| {
+        for g in 0..out.len() {
+            let from = (c * per_task + g) * 1024
+            let part = samples[from..if from + 1024 < n { from + 1024 } else { n }]
+            out[g] = eval_dataset_loss(f, part, wdl_lambda) * part.len().to_f64()
         }
-        p[0] = sum
     })
     let total: f64 = 0.0
-    for w in 0..workers { total += partials[w] }
+    for g in 0..sums.len() { total += sums[g] }
     total / n.to_f64()
 }
 
@@ -1422,7 +1473,7 @@ pub fn train_nnue(
         FloatNnue.new_seeded(cfg.seed)
     }
 
-    let n_threads = if cfg.threads < 1 { 1 } else if cfg.threads > 10 { 10 } else { cfg.threads }
+    let n_threads = if cfg.threads < 1 { 1 } else { cfg.threads }
     let init_val_loss = eval_dataset_loss_mt(f, val_set, cfg.wdl_lambda, n_threads)
     let best_val_loss = init_val_loss
     let best_q = quantize_float_nnue(f)
@@ -1438,31 +1489,18 @@ pub fn train_nnue(
     let rng = cfg.seed ^ 0xA5A5_5A5A_1234_5678
     let bsize = if cfg.batch_size < 1 { 1 } else { cfg.batch_size }
 
-    let master_grad = BatchGrad.new(true)
-    // Pre-allocate persistent worker gradient buffers ONCE outside epoch loop (zero per-batch allocations!)
-    let worker_grads: Vec<BatchGrad> = Vec.with_capacity(if n_threads > 1 { n_threads } else { 0 })
-    if n_threads > 1 {
-        for _ in 0..n_threads {
-            worker_grads.push(BatchGrad.new(false))
-        }
-    }
+    let batch = Batch.new(if bsize < n_train || parts > 1 { bsize } else { n_train })
 
     // Stochastic Weight Averaging (SWA) accumulators over the last 30% of the cosine tail
     let swa_start = (steps * 7) / 10
     let swa_count: u64 = 0
-    let swa_sh: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.ft_shared.len() } else { 0 })
-    let swa_ft: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.ft_w.len() } else { 0 })
-    let swa_fb: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.ft_b.len() } else { 0 })
-    let swa_ow: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.out_w.len() } else { 0 })
-    let swa_ob: Vec<f32> = Vec.with_capacity(if cfg.use_swa { f.out_b.len() } else { 0 })
-    if cfg.use_swa {
-        for _ in 0..f.ft_shared.len() { swa_sh.push(0.0) }
-        for _ in 0..f.ft_w.len() { swa_ft.push(0.0) }
-        for _ in 0..f.ft_b.len() { swa_fb.push(0.0) }
-        for _ in 0..f.out_w.len() { swa_ow.push(0.0) }
-        for _ in 0..f.out_b.len() { swa_ob.push(0.0) }
-    }
-
+    let l1 = regicide.core.nnue.L1_SIZE
+    let delta_n = regicide.core.nnue.NUM_KING_BUCKETS * l1
+    let swa_sh: Vec<f32> = zeros(if cfg.use_swa { f.rows.len() * l1 } else { 0 })
+    let swa_ft: Vec<f32> = zeros(if cfg.use_swa { f.rows.len() * delta_n } else { 0 })
+    let swa_fb: Vec<f32> = zeros(if cfg.use_swa { f.ft_b.len() } else { 0 })
+    let swa_ow: Vec<f32> = zeros(if cfg.use_swa { f.out_w.len() } else { 0 })
+    let swa_ob: Vec<f32> = zeros(if cfg.use_swa { f.out_b.len() } else { 0 })
     for step in 0..steps {
         if parts > 1 {
             let part = step % parts
@@ -1486,50 +1524,7 @@ pub fn train_nnue(
         let pos: u64 = 0
         while pos < n_train {
             let end = if pos + bsize < n_train { pos + bsize } else { n_train }
-            let count = end - pos
-
-            master_grad.reset()
-            if n_threads <= 1 || count < 16 {
-                for k in pos..end {
-                    accum_sample_grad(f, train_set[order[k]], cfg.wdl_lambda, mut master_grad)
-                }
-            } else {
-                // Zero-allocation parallel mini-batch gradient accumulation across persistent worker buffers
-                let workers = if n_threads < count / 4 { n_threads } else { count / 4 }
-                let chunk = (count + workers - 1) / workers
-                std.tasks.par_for_chunks_mut(mut worker_grads, 1, |wid, mut wbuf| {
-                    if wid < workers {
-                        wbuf[0].reset()
-                        let s0 = pos + wid * chunk
-                        let s1 = if s0 + chunk < end { s0 + chunk } else { end }
-                        for k in s0..s1 {
-                            accum_sample_grad(f, train_set[order[k]], cfg.wdl_lambda, mut wbuf[0])
-                        }
-                    }
-                })
-                // Deterministic parallel SIMD reduction from persistent workers into master_grad (8 chunks x 768 features = 6144)
-                for wid in 0..workers {
-                    let lg = worker_grads[wid]
-                    master_grad.loss_sum += lg.loss_sum
-                    for ti in 0..lg.touched_list.len() {
-                        let fid = lg.touched_list[ti]
-                        let fu = fid.to_u64()
-                        if master_grad.ft_touched[fu] == 0 {
-                            master_grad.ft_touched[fu] = 1
-                            master_grad.touched_list.push(fid)
-                        }
-                    }
-                    for i in 0..master_grad.ft_bg.len() { master_grad.ft_bg[i] += lg.ft_bg[i] }
-                    for i in 0..master_grad.out_wg.len() { master_grad.out_wg[i] += lg.out_wg[i] }
-                    for i in 0..master_grad.out_bg.len() { master_grad.out_bg[i] += lg.out_bg[i] }
-                }
-                reduce_workers_ft_g(mut master_grad.ft_g, master_grad.ft_touched, worker_grads, workers)
-            }
-
-            // Fold bucket gradients into shared base once per batch (exact by linearity, 50% faster!)
-            fold_shared_grads(mut master_grad)
-            epoch_loss_sum += master_grad.loss_sum
-            adamw_step(mut f, master_grad, count, lr, cfg.weight_decay)
+            epoch_loss_sum += train_batch(mut f, mut batch, train_set, order[pos..end], cfg, lr, n_threads)
             pos = end
         }
 
@@ -1544,17 +1539,11 @@ pub fn train_nnue(
         let which = if parts == 1 { "" } else { " part=${step % parts + 1}/$parts" }
         std.sys.Stdio.eprintln("epoch=${step / parts + 1}/${cfg.epochs}$which train_loss=${loss_text(final_train_loss)} val_loss=${loss_text(vloss)} best=${loss_text(best_val_loss)} elapsed_s=${(std.perf.now_ns() - t0) / 1_000_000_000}")
         if cfg.use_swa && step >= swa_start {
-            let i0: u64 = 0
-            while i0 < f.ft_shared.len() {
-                let v = std.simd.f32x4.add(std.simd.f32x4.load_slice(swa_sh, i0), std.simd.f32x4.load_slice(f.ft_shared, i0))
-                std.simd.f32x4.store_slice(v, mut swa_sh, i0)
-                i0 += 4
-            }
-            let i1: u64 = 0
-            while i1 < f.ft_w.len() {
-                let v = std.simd.f32x4.add(std.simd.f32x4.load_slice(swa_ft, i1), std.simd.f32x4.load_slice(f.ft_w, i1))
-                std.simd.f32x4.store_slice(v, mut swa_ft, i1)
-                i1 += 4
+            for rel in 0..f.rows.len() {
+                add_l1(mut swa_sh, rel * l1, f.rows[rel].shared, 0)
+                for b in 0..regicide.core.nnue.NUM_KING_BUCKETS {
+                    add_l1(mut swa_ft, rel * delta_n + b * l1, f.rows[rel].delta, b * l1)
+                }
             }
             for i in 0..f.ft_b.len() { swa_fb[i] += f.ft_b[i] }
             for i in 0..f.out_w.len() { swa_ow[i] += f.out_w[i] }
@@ -1567,21 +1556,14 @@ pub fn train_nnue(
     let swa_selected = false
     if cfg.use_swa && swa_count >= 2 {
         let inv_swa = 1.0 / swa_count.to_f32()
-        let v_inv = std.simd.f32x4.splat(inv_swa)
-        let i0: u64 = 0
-        while i0 < f.ft_shared.len() {
-            std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load_slice(swa_sh, i0), v_inv), mut f.ft_shared, i0)
-            i0 += 4
-        }
-        let i1: u64 = 0
-        while i1 < f.ft_w.len() {
-            std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load_slice(swa_ft, i1), v_inv), mut f.ft_w, i1)
-            i1 += 4
+        for rel in 0..f.rows.len() {
+            for j in 0..l1 { f.rows[rel].shared[j] = swa_sh[rel * l1 + j] * inv_swa }
+            for j in 0..delta_n { f.rows[rel].delta[j] = swa_ft[rel * delta_n + j] * inv_swa }
+            f.rows[rel].refresh()
         }
         for i in 0..f.ft_b.len() { f.ft_b[i] = swa_fb[i] * inv_swa }
         for i in 0..f.out_w.len() { f.out_w[i] = swa_ow[i] * inv_swa }
         for i in 0..f.out_b.len() { f.out_b[i] = swa_ob[i] * inv_swa }
-        refresh_eff_ft(mut f)
         swa_val_loss = eval_dataset_loss_mt(f, val_set, cfg.wdl_lambda, n_threads)
         if swa_val_loss <= best_val_loss {
             best_val_loss = swa_val_loss

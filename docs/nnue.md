@@ -88,9 +88,10 @@ Implemented entirely in [`harness/src/train.blood`](../harness/src/train.blood):
 
 - **Self-Play Data Generation (`run_datagen`):** Multi-core (10T) self-play with `max_depth=24` endgame cap, eight or nine random opening moves per game, quiet-position filtering, and `.rdata` serialization.
 - **Newest-First Zobrist Deduplication:** Loading shards newest-first (`gen6 .. gen1`) retains the strongest teacher's evaluation label whenever early-game positions collide across generations.
-- **Virtual Feature Factorization:** Factorizes `ft_shared[768 × L1] + ft_bucket[6144 × L1]` cached into `eff_ft` per batch (50% lower forward memory traffic) and folded once per mini-batch by exact linearity (50% lower backward traffic).
-- **Stronger Bucket Regularization (M14):** Bucket-specific residual weights receive `10×` weight decay (`wd_bk = 10 * wd`) and `0.20×` learning rate (`lr_bk = 0.20 * lr`) relative to `ft_shared`, preventing sparse king-bucket overfitting at wider `L1 = 384`.
-- **10-Core Zero-Allocation SIMD Reduction:** Persistent per-worker `BatchGrad` buffers + 8-way parallel `par_for_chunks_mut` worker gradient reduction (`8 × 768` feature chunks, bit-identical deterministic checksum, `+35.4%` wall-time speedup over serial reduction) + `f32x4` FMA AdamW + tail-30% Cosine Stochastic Weight Averaging (`SWA`) with automatic validation-loss safeguarding.
+- **Virtual Feature Factorization:** Every one of the 768 piece-and-square features has weights that all king buckets share plus a difference per bucket (`shared[768 × L1] + delta[6144 × L1]`). The forward pass reads their stored sum, and the gradients of a feature's buckets add up to the gradient of its shared weights.
+- **Stronger Bucket Regularization (M14):** Bucket-specific residual weights receive `10×` weight decay (`wd_bk = 10 * wd`) and `0.20×` learning rate (`lr_bk = 0.20 * lr`) relative to the shared weights, preventing sparse king-bucket overfitting at wider `L1 = 384`.
+- **Training on Every Core:** Cores take blocks of 64 samples for the forward and backward pass, then rows of features. A row's gradients, its AdamW update and its new sums are done in one go. Gradients are added in sample order, so the trained network doesn't depend on `--threads`. On an Apple M4 with 10 threads, one pass over 19.3 million positions takes 24.5 s including loading.
+- **Weight Averaging:** Networks from the last 30% of the cosine schedule are averaged (`SWA`), and the average is kept only if its held-out loss is better.
 
 ### 4.1 Self-Play Corpora Generated (`36.78M` Deduplicated Pure-NNUE Positions)
 
