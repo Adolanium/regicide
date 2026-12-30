@@ -39,6 +39,7 @@ pub struct SearchConfig {
 /// Search limits derived from UCI `go` parameters.
 @derive(Eq)
 pub struct SearchLimits {
+    pub multipv: u64 = 1
     pub max_depth: u32 = 64
     pub max_nodes: u64 = 0
     pub movetime_ms: u64 = 0
@@ -54,6 +55,7 @@ pub struct SearchLimits {
 
 /// Snapshot emitted after each completed iterative-deepening iteration.
 pub struct SearchInfo {
+    pub rank: u64 = 0
     pub depth: u32
     pub seldepth: u32
     pub score: i32
@@ -117,6 +119,10 @@ pub fn format_info_line(info: SearchInfo) -> str {
     out.push_u64(info.depth.to_u64())
     out.push_str(" seldepth ")
     out.push_u64(info.seldepth.to_u64())
+    if info.rank > 0 {
+        out.push_str(" multipv ")
+        out.push_u64(info.rank)
+    }
     out.push_str(" score ")
     out.push_str(format_uci_score(info.score))
     out.push_str(" nodes ")
@@ -1912,6 +1918,77 @@ priv fn search_root_window(
     (iter_best_score, iter_best_move, searched_any)
 }
 
+/// Reuse the same widening and stop rules for each remaining root set.
+priv fn search_root_rank(
+    mut b: regicide.core.board.Board,
+    t: regicide.core.board.Tables,
+    tt: regicide.core.tt.TranspositionTable,
+    net_opt: Option<regicide.core.nnue.NnueNetwork>,
+    mut st: SearchState,
+    stop_flag: std.sync.Atomic<bool>,
+    mut root_moves: regicide.core.types.MoveList,
+    depth: u32,
+    best_move: u32,
+    best_score: i32,
+    completed_depth: u32,
+    thread_id: u64
+) -> (i32, u32, bool) needs { SearchClock } {
+    // Lazy SMP helper diversity: slightly varied initial aspiration width
+    let delta: i32 = if thread_id == 0 { 25 } else { 18 + ((thread_id % 3) * 7).to_i32() }
+    let asp_alpha: i32 = -regicide.core.types.SCORE_INF
+    let asp_beta: i32 = regicide.core.types.SCORE_INF
+    if st.cfg.use_aspiration && depth >= 5 && best_score > -2000 && best_score < 2000 {
+        asp_alpha = best_score - delta
+        asp_beta = best_score + delta
+    }
+
+    let iter_score: i32 = 0
+    let iter_move: u32 = best_move
+    let searched_any = false
+
+    loop {
+        let (sc, mv, did_any) = search_root_window(
+            mut b, t, tt, net_opt, mut st, stop_flag, mut root_moves, depth, asp_alpha, asp_beta, iter_move
+        )
+        iter_score = sc
+        if did_any {
+            searched_any = true
+            if mv != regicide.core.types.MOVE_NONE && sc > asp_alpha {
+                iter_move = mv
+            } else if completed_depth == 0 {
+                iter_move = mv
+            }
+        }
+        if st.stopped {
+            break
+        }
+        if sc <= asp_alpha {
+            st.aspiration_researches += 1
+            asp_beta = (asp_alpha + asp_beta) / 2
+            let next_a = asp_alpha - delta
+            asp_alpha = if delta >= 1000 || next_a < -regicide.core.types.SCORE_INF {
+                -regicide.core.types.SCORE_INF
+            } else {
+                next_a
+            }
+            delta = delta + delta / 2 + 5
+        } else if sc >= asp_beta {
+            st.aspiration_researches += 1
+            let next_b = asp_beta + delta
+            asp_beta = if delta >= 1000 || next_b > regicide.core.types.SCORE_INF {
+                regicide.core.types.SCORE_INF
+            } else {
+                next_b
+            }
+            delta = delta + delta / 2 + 5
+        } else {
+            break
+        }
+    }
+
+    (iter_score, iter_move, searched_any)
+}
+
 /// Core iterative-deepening selective PVS worker shared by 1T and Lazy SMP threads.
 /// When `thread_id == 0`, runs the exact deterministic reference search and emits UCI `info` lines.
 /// Helper threads (`thread_id > 0`) use staggered depth/aspiration diversity and publish node deltas per depth.
@@ -2014,6 +2091,17 @@ priv fn search_worker(
     }
 
     let depth: u32 = if thread_id > 0 && max_d > 1 { 1u32 + (thread_id & 1).to_u32() } else { 1u32 }
+    // Split helpers between deep first-line searches and the other roots.
+    // Only the main worker reports lines and chooses the final move.
+    let multi = limits.multipv > 1 && thread_id % 2 == 0
+    let requested = if limits.multipv > 10 { 10u64 } else { limits.multipv }
+    let line_count = if requested < root_moves.count { requested } else { root_moves.count }
+    let previous_moves: [u32; 10] = [0; 10]
+    let previous_scores: [i32; 10] = [0; 10]
+    let order: [u64; 10] = [0; 10]
+    let line_scores: [i32; 10] = [0; 10]
+    let lengths: [u64; 10] = [0; 10]
+    let lines: [u32; 1280] = [0; 1280]
     while depth <= max_d {
         if depth > 1 || thread_id > 0 {
             if stop_flag.load(std.sync.Ordering.Relaxed) {
@@ -2033,58 +2121,10 @@ priv fn search_worker(
             }
         }
 
-        // Lazy SMP helper diversity: slightly varied initial aspiration width
-        let delta: i32 = if thread_id == 0 { 25 } else { 18 + ((thread_id % 3) * 7).to_i32() }
-        let asp_alpha: i32 = -regicide.core.types.SCORE_INF
-        let asp_beta: i32 = regicide.core.types.SCORE_INF
-        if st.cfg.use_aspiration && depth >= 5 && best_score > -2000 && best_score < 2000 {
-            asp_alpha = best_score - delta
-            asp_beta = best_score + delta
-        }
-
-        let iter_score: i32 = 0
-        let iter_move: u32 = best_move
-        let searched_any = false
-
-        loop {
-            let (sc, mv, did_any) = search_root_window(
-                mut b, t, tt, net_opt, mut st, stop_flag, mut root_moves, depth, asp_alpha, asp_beta, iter_move
-            )
-            iter_score = sc
-            if did_any {
-                searched_any = true
-                if mv != regicide.core.types.MOVE_NONE && sc > asp_alpha {
-                    iter_move = mv
-                } else if completed_depth == 0 {
-                    iter_move = mv
-                }
-            }
-            if st.stopped {
-                break
-            }
-            if sc <= asp_alpha {
-                st.aspiration_researches += 1
-                asp_beta = (asp_alpha + asp_beta) / 2
-                let next_a = asp_alpha - delta
-                asp_alpha = if delta >= 1000 || next_a < -regicide.core.types.SCORE_INF {
-                    -regicide.core.types.SCORE_INF
-                } else {
-                    next_a
-                }
-                delta = delta + delta / 2 + 5
-            } else if sc >= asp_beta {
-                st.aspiration_researches += 1
-                let next_b = asp_beta + delta
-                asp_beta = if delta >= 1000 || next_b > regicide.core.types.SCORE_INF {
-                    regicide.core.types.SCORE_INF
-                } else {
-                    next_b
-                }
-                delta = delta + delta / 2 + 5
-            } else {
-                break
-            }
-        }
+        let (iter_score, iter_move, searched_any) = search_root_rank(
+            mut b, t, tt, net_opt, mut st, stop_flag, mut root_moves, depth,
+            best_move, best_score, completed_depth, thread_id
+        )
 
         if thread_id > 0 && st.nodes > last_published_nodes {
             let _ = helper_nodes_pub.fetch_add(st.nodes - last_published_nodes, std.sync.Ordering.Relaxed)
@@ -2099,6 +2139,78 @@ priv fn search_worker(
             break
         }
 
+        if multi {
+            // Never publish a partial iteration or reuse an excluded move.
+            let candidates = build_root_moves(b, t, search_moves)
+            for i in 0..line_count {
+                if i > 0 {
+                    // Rankings can change: prefer the strongest surviving old PV.
+                    let hint = candidates.moves[0]
+                    if completed_depth > 0 {
+                        for rank in 0..line_count {
+                            let available = for k in 0..candidates.count {
+                                if candidates.moves[k] == previous_moves[rank] { break true }
+                            } else { false }
+                            if available {
+                                hint = previous_moves[rank]
+                                break
+                            }
+                        }
+                    }
+                    let (score, mv, found) = search_root_rank(
+                        mut b, t, tt, net_opt, mut st, stop_flag, mut candidates, depth,
+                        hint, previous_scores[i], completed_depth, thread_id
+                    )
+                    if st.stopped || !found {
+                        st.stopped = true
+                        break
+                    }
+                    iter_score = score
+                    iter_move = mv
+                }
+                line_scores[i] = iter_score
+                let base = i * 128
+                lengths[i] = st.pv_len[0]
+                for k in 0..lengths[i] { lines[base + k] = st.pv_table[k] }
+                if lengths[i] == 0 { lengths[i] = 1 }
+                lines[base] = iter_move
+                for j in 0..candidates.count {
+                    if candidates.moves[j] == iter_move {
+                        candidates.count -= 1
+                        candidates.moves[j] = candidates.moves[candidates.count]
+                        break
+                    }
+                }
+                // Selective re-searches can improve a later line's score.
+                let pos = i
+                while pos > 0 && line_scores[order[pos - 1]] < iter_score {
+                    order[pos] = order[pos - 1]
+                    pos -= 1
+                }
+                order[pos] = i
+            }
+            if st.stopped {
+                // Rank one finished, but no complete group exists yet. Keep
+                // its move as the fallback without emitting a partial group.
+                if completed_depth == 0 {
+                    best_move = lines[0]
+                    best_score = line_scores[0]
+                    best_pv.clear()
+                    for k in 0..lengths[0] { best_pv.push(lines[k]) }
+                }
+                break
+            }
+            for rank in 0..line_count {
+                previous_moves[rank] = lines[order[rank] * 128]
+                previous_scores[rank] = line_scores[order[rank]]
+            }
+            let top = order[0]
+            iter_move = lines[top * 128]
+            iter_score = line_scores[top]
+            st.pv_len[0] = lengths[top]
+            for k in 0..lengths[top] { st.pv_table[k] = lines[top * 128 + k] }
+        }
+
         if completed_depth > 0 && iter_move == best_move {
             stable_depths += 1
         } else {
@@ -2109,10 +2221,6 @@ priv fn search_worker(
         best_move = iter_move
         best_score = iter_score
         completed_depth = depth
-        if st.cfg.use_tt && b.halfmove < 80 {
-            let d8: u8 = if depth > 255 { 255 } else { depth.to_u8() }
-            tt.store(b.hash, best_move, best_score, st.eval_stack[0], d8, regicide.core.tt.BOUND_EXACT, 0, true)
-        }
 
         // Modulate soft deadline based on stability, score drop & cumulative root-move node fraction
         if thread_id == 0 && limits.has_clock && limits.movetime_ms == 0 && !limits.infinite {
@@ -2143,18 +2251,28 @@ priv fn search_worker(
             let elapsed_ms = if now_rep >= start_ns { (now_rep - start_ns) / 1_000_000 } else { 0 }
             let hf = if st.cfg.use_tt { tt.hashfull_permille() } else { 0 }
             let total_n = st.nodes + helper_nodes_pub.load(std.sync.Ordering.Relaxed)
-            SearchReporter.report(SearchInfo {
-                depth: completed_depth,
-                seldepth: st.seldepth,
-                score: best_score,
-                nodes: total_n,
-                elapsed_ms,
-                hashfull: hf,
-                pv: best_pv.clone(),
-            })
+            let count = if multi { line_count } else { 1u64 }
+            for idx in 0..count {
+                let slot = order[idx]
+                let pv = if multi {
+                    let moves: Vec<u32> = Vec.with_capacity(lengths[slot])
+                    for k in 0..lengths[slot] { moves.push(lines[slot * 128 + k]) }
+                    move moves
+                } else { best_pv.clone() }
+                SearchReporter.report(SearchInfo {
+                    rank: if multi { idx + 1 } else { 0 },
+                    depth: completed_depth,
+                    seldepth: st.seldepth,
+                    score: if multi { line_scores[slot] } else { best_score },
+                    nodes: total_n,
+                    elapsed_ms,
+                    hashfull: hf,
+                    pv: move pv,
+                })
+            }
         }
 
-        if thread_id == 0 && !limits.infinite && (best_score > regicide.core.types.SCORE_MATE_BOUND || best_score < -regicide.core.types.SCORE_MATE_BOUND) {
+        if thread_id == 0 && (!multi || line_count == 1) && !limits.infinite && (best_score > regicide.core.types.SCORE_MATE_BOUND || best_score < -regicide.core.types.SCORE_MATE_BOUND) {
             let dist = if best_score > 0 {
                 regicide.core.types.SCORE_MATE - best_score
             } else {
@@ -2318,6 +2436,7 @@ pub fn search_smp(
 
     let helper_max_d = if limits.max_depth > 0 && limits.max_depth < 64 { limits.max_depth } else { 64u32 }
     let helper_limits = SearchLimits {
+        multipv: limits.multipv,
         max_depth: helper_max_d,
         max_nodes: 0,
         movetime_ms: 0,
@@ -2376,8 +2495,11 @@ pub fn search_smp(
     let extra_nodes = helper_nodes_pub.load(std.sync.Ordering.Acquire)
     main_res.nodes += extra_nodes
 
-    // Guarded Lazy SMP best-thread selection: strictly ignore any helper with depth < main_res.depth
+    // A helper only searches one line; its vote cannot replace rank one.
     let picks = std.sync.Mutex.into_inner(move helper_picks)
+    if limits.multipv > 1 { return main_res }
+
+    // Guarded Lazy SMP best-thread selection: strictly ignore any helper with depth < main_res.depth
     let eligible: Vec<HelperPick> = Vec.with_capacity(picks.len() + 1)
     if main_res.best_move != regicide.core.types.MOVE_NONE {
         eligible.push(HelperPick {
