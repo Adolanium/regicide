@@ -32,6 +32,139 @@ test "uci handshake options crlf malformed position and stalemate 0000" {
         assert out.contains("bestmove 0000\n")
         // Second search ran to completion and emitted info depth 3 and a bestmove
         assert out.contains("info depth 3")
+        assert !out.contains(" multipv ")
+    } }
+}
+
+test "uci MultiPV ranks distinct searchmoves and bestmove follows rank one" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let script = "uci\n"
+        script.push("setoption name Threads value 3\n")
+        script.push("setoption name MultiPV value 5\n")
+        script.push("position startpos\n")
+        script.push("go depth 6 searchmoves e2e4 d2d4\n")
+        std.sys.Stdio.Capture.feed_text(script)
+        assert run_uci_loop() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("option name MultiPV type spin default 1 min 1 max 10")
+        let lines = out.lines()
+        let first = ""
+        let count: u64 = 0
+        let best: u64 = 0
+        for i in 0..lines.len() {
+            let line = lines[i]
+            if line.starts_with("info depth ") {
+                let tokens = split_tokens(line)
+                let root = for j in 0..tokens.len() {
+                    if tokens[j] == "pv" { break tokens[j + 1].clone() }
+                } else { "" }
+                assert root == "e2e4" || root == "d2d4"
+                if count % 2 == 0 {
+                    assert line.contains(" multipv 1 score ")
+                    first = root
+                } else {
+                    assert line.contains(" multipv 2 score ")
+                    assert first != root
+                }
+                count += 1
+            } else if line.starts_with("bestmove ") {
+                let tokens = split_tokens(line)
+                assert tokens[1] == first
+                best += 1
+            }
+        }
+        assert count == 12
+        assert best == 1
+    } }
+}
+
+test "uci MultiPV replays ten legal lines in score order across depths" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text("setoption name MultiPv value 10\nposition startpos\ngo depth 7\n")
+        assert run_uci_loop() == 0
+        let tables = regicide.core.board.Tables.new()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.lines()
+        let count: u64 = 0
+        let previous: i64 = 0
+        let roots: [u32; 10] = [0; 10]
+        for i in 0..lines.len() {
+            if lines[i].starts_with("info depth ") {
+                let tokens = split_tokens(lines[i])
+                let rank = count % 10
+                assert std.num.parse_u64(tokens[2])? == count / 10 + 1
+                assert std.num.parse_u64(tokens[6])? == rank + 1
+                assert tokens[8] == "cp"
+                let score = std.num.parse_i64(tokens[9])?
+                assert rank == 0 || score <= previous
+                previous = score
+                let b = regicide.core.board.Board.startpos(tables)
+                let start = for j in 0..tokens.len() {
+                    if tokens[j] == "pv" { break j + 1 }
+                } else { tokens.len() }
+                assert start < tokens.len()
+                for j in start..tokens.len() {
+                    let mv = regicide.core.movegen.parse_uci_move(b, tables, tokens[j]) ?? regicide.core.types.MOVE_NONE
+                    assert mv != regicide.core.types.MOVE_NONE
+                    if j == start {
+                        for k in 0..rank { assert roots[k] != mv }
+                        roots[rank] = mv
+                    }
+                    b.make_move(tables, mv)
+                }
+                count += 1
+            }
+        }
+        assert count == 70
+    } }
+}
+
+test "uci MultiPV continues after rank one gives mate" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text("setoption name MultiPV value 3\nposition fen 6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1\ngo depth 5\n")
+        assert run_uci_loop() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("info depth 5 ")
+        assert out.contains("multipv 1 score mate 1 ")
+        assert out.contains("multipv 3 score ")
+        assert out.contains("bestmove e1e8")
+    } }
+}
+
+test "uci MultiPV keeps a completed first move if stopped before the first group" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text("setoption name MultiPV value 10\nposition fen 6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1\ngo nodes 90\n")
+        assert run_uci_loop() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains("info depth ")
+        assert out.contains("bestmove e1e8")
+    } }
+}
+
+test "uci MultiPV node limit keeps the last complete group" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text("setoption name MultiPV value 3\nposition startpos\ngo nodes 2500\n")
+        assert run_uci_loop() == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.lines()
+        let count: u64 = 0
+        let first = ""
+        for i in 0..lines.len() {
+            if lines[i].starts_with("info depth ") {
+                if count % 3 == 0 {
+                    let tokens = split_tokens(lines[i])
+                    for j in 0..tokens.len() {
+                        if tokens[j] == "pv" { first = tokens[j + 1].clone() }
+                    }
+                }
+                count += 1
+            } else if lines[i].starts_with("bestmove ") {
+                let tokens = split_tokens(lines[i])
+                assert tokens[1] == first
+            }
+        }
+        assert count > 0 && count % 3 == 0
+        assert out.contains("bestmove ")
     } }
 }
 

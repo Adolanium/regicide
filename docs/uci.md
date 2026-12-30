@@ -82,9 +82,12 @@ Point any UCI-compliant GUI (**En Croissant**, **BanksiaGUI**, **Nibbler**, **Cu
 | `Hash` | `spin` | `16` | `1` – `2048` | Lockless 4-way 64-byte atomic transposition table size in MiB. |
 | `Clear Hash` | `button` | — | — | Immediately clears TT entries, killer/history/CorrHist tables, and SMP helper heuristics. |
 | `Threads` | `spin` | `1` | `1` – `16` | Lazy SMP worker thread count (`1` = deterministic reference search; `2..16` share lockless TT & zero-copy NNUE weights). |
+| `MultiPV` | `spin` | `1` | `1` – `10` | At each completed depth, report up to this many distinct legal root moves, limited by `searchmoves` when specified. |
 | `Move Overhead` | `spin` | `15` | `0` – `5000` | Safety reserve in milliseconds subtracted from remaining clock per move. |
 | `EvalFile` | `string` | `<empty>` | Path or `<empty>` | Path to a checksummed `.rnue` weights file. Validates magic, header, weight bounds, and FNV-1a checksum on load. |
 | `UseNNUE` | `check` | `false`* | `true` / `false` | Enables or disables neural evaluation (auto-enabled when `EvalFile` or `data/regicide.rnue` loads successfully). |
+
+For example, send `setoption name MultiPV value 3` before `go depth 12` to compare three lines. With `MultiPV` above 1, each `info` line includes `multipv 1`, `multipv 2`, etc., in descending score order. A stopped search keeps the last complete group if available. The main thread selects `bestmove` from rank one rather than taking a helper vote. More lines generally cost more search time. The default retains single-line output without a rank.
 
 ---
 

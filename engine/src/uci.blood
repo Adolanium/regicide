@@ -171,6 +171,18 @@ pub fn split_tokens(line: str) -> Vec<str> {
     out
 }
 
+priv fn option_matches(name: str, lowercase: str) -> bool {
+    let raw: [u8] = name
+    let expected: [u8] = lowercase
+    if raw.len() != expected.len() { return false }
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        if c != expected[i] { return false }
+    }
+    true
+}
+
 priv fn parse_u64_opt(s: str) -> Option<u64> {
     try {
         .Some(std.num.parse_u64(s)?)
@@ -350,6 +362,7 @@ priv fn wait_worker_idle(
 priv fn apply_setoption(
     tokens: [str],
     mut move_overhead_ms: u64,
+    mut multipv: u64,
     mut worker_busy: bool,
     job_sink: std.sync.Sink<WorkerMsg>,
     done_ch: std.sync.Channel<u64>,
@@ -374,7 +387,11 @@ priv fn apply_setoption(
     }
     let name = std.text.from_utf8_lossy(name_buf.view_of())
     let val = std.text.from_utf8_lossy(val_buf.view_of())
-    if name == "Move Overhead" || name == "move overhead" {
+    if option_matches(name, "multipv") {
+        if parse_u64_opt(val) is .Some(n) {
+            if n >= 1 && n <= 10 { multipv = n }
+        }
+    } else if name == "Move Overhead" || name == "move overhead" {
         if parse_u64_opt(val) is .Some(v) {
             if v <= 5000 {
                 move_overhead_ms = v
@@ -423,6 +440,7 @@ priv fn dispatch_line(
     tables: regicide.core.board.Tables,
     mut board: regicide.core.board.Board,
     mut move_overhead_ms: u64,
+    mut multipv: u64,
     mut worker_busy: bool,
     job_sink: std.sync.Sink<WorkerMsg>,
     done_ch: std.sync.Channel<u64>,
@@ -441,6 +459,7 @@ priv fn dispatch_line(
         out.push_str("\nid author Adolanium\n")
         out.push_str("option name Hash type spin default 16 min 1 max 2048\n")
         out.push_str("option name Clear Hash type button\n")
+        out.push_str("option name MultiPV type spin default 1 min 1 max 10\n")
         out.push_str("option name Threads type spin default 1 min 1 max 16\n")
         out.push_str("option name Move Overhead type spin default 15 min 0 max 5000\n")
         out.push_str("option name EvalFile type string default <empty>\n")
@@ -455,7 +474,7 @@ priv fn dispatch_line(
     }
     if cmd == "setoption" {
         wait_worker_idle(mut worker_busy, stop_flag, done_ch, true)
-        apply_setoption(tokens, mut move_overhead_ms, mut worker_busy, job_sink, done_ch, stop_flag)
+        apply_setoption(tokens, mut move_overhead_ms, mut multipv, mut worker_busy, job_sink, done_ch, stop_flag)
         return false
     }
     if cmd == "ucinewgame" {
@@ -485,6 +504,7 @@ priv fn dispatch_line(
             }
         }
         let (limits, search_moves) = parse_go(tokens, board, tables, move_overhead_ms)
+        limits.multipv = multipv
         stop_flag.store(false, std.sync.Ordering.Release)
         let msg = WorkerMsg.Search {
             board: board.clone(),
@@ -517,6 +537,7 @@ pub fn run_uci_loop_with_eval(init_eval_file: str) -> u8 needs { std.sys.Stdio, 
     let tables = regicide.core.board.Tables.new()
     let board = regicide.core.board.Board.startpos(tables)
     let move_overhead_ms: u64 = 15
+    let multipv: u64 = 1
     let worker_busy = false
 
     let job_ch: std.sync.Channel<WorkerMsg> = std.sync.Channel.new(16)
@@ -540,7 +561,7 @@ pub fn run_uci_loop_with_eval(init_eval_file: str) -> u8 needs { std.sys.Stdio, 
                 if buf.len() > 0 {
                     let rem = std.text.from_utf8_lossy(buf.view_of())
                     buf.clear()
-                    let _ = dispatch_line(rem, tables, mut board, mut move_overhead_ms, mut worker_busy, job_sink, done_ch, stop_flag)
+                    let _ = dispatch_line(rem, tables, mut board, mut move_overhead_ms, mut multipv, mut worker_busy, job_sink, done_ch, stop_flag)
                 }
                 break
             }
@@ -554,7 +575,7 @@ pub fn run_uci_loop_with_eval(init_eval_file: str) -> u8 needs { std.sys.Stdio, 
                 let line_end = if nl > 0 && d[nl - 1] == '\r' { nl - 1 } else { nl }
                 let line = std.text.from_utf8_lossy(d[0..line_end])
                 buf.consume(nl + 1)
-                if dispatch_line(line, tables, mut board, mut move_overhead_ms, mut worker_busy, job_sink, done_ch, stop_flag) {
+                if dispatch_line(line, tables, mut board, mut move_overhead_ms, mut multipv, mut worker_busy, job_sink, done_ch, stop_flag) {
                     quit_now = true
                     break
                 }
