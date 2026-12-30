@@ -86,7 +86,7 @@ test "rdata binary round trip deduplication and tiny 32-position overfit test wi
             | regicide.core.nnue.NnueError.WeightOutOfRange => false,
         }
 
-        // Verify zero-alloc multi-threaded persistent-worker trainer + SWA tail path (`threads=4`)
+        // Several threads, and the averaged network at the end
         let cfg_mt = TrainConfig {
             epochs: 12,
             batch_size: 32,
@@ -121,6 +121,52 @@ test "rdata binary round trip deduplication and tiny 32-position overfit test wi
         assert rep_parts.final_train_loss < rep_mt.init_val_loss * 0.4
         assert rep_one.train_samples == 31 && rep_one.val_samples == 1
         assert rep_one.final_train_loss < rep_mt.init_val_loss * 0.4
+    } }
+}
+
+test "training writes the same network on any number of threads" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        let t = regicide.core.board.Tables.new()
+        let fens: [str; 4] = [
+            regicide.core.types.KIWIPETE_FEN,
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+            "2r2rk1/pp2bppp/2n1pn2/q2p4/3P4/P1N1PN2/1P2BPPP/R1BQ1RK1 b - - 2 11",
+            "4k3/6p1/8/3b4/8/2B5/5PP1/4K3 w - - 0 40"
+        ]
+        let samples: Vec<TrainSample> = []
+        let list = regicide.core.types.MoveList.new()
+        for r in 0..4 {
+            let b = regicide.core.board.Board.from_fen(fens[r], t)?
+            regicide.core.movegen.gen_legal(b, t, mut list)
+            for m in 0..list.count {
+                b.make_move(t, list.moves[m])
+                samples.push(pack_board_sample(b, regicide.core.eval.eval_classical(b, t).to_i16(), 1, samples.len().to_u32()))
+                b.unmake_move()
+            }
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("regicide_threads_")?
+        defer tmp.close_quiet()
+        let data = std.path.join(tmp.path(), "all.rdata")
+        let out = std.path.join(tmp.path(), "all.rnue")
+        save_rdata_file(data, samples, 1)?
+        let store = GameStore.new()
+        store.add(data)?
+
+        // A batch of two blocks, the second one short, then a batch smaller than one block
+        assert samples.len() > 130
+        let cfg = TrainConfig { epochs: 4, batch_size: 100, lr_start: 0.008, threads: 1, use_swa: true }
+        let (_, one) = train_nnue(store, cfg, .None, out)?
+        assert one.checksum != 0
+        assert one.best_val_loss < one.init_val_loss
+        let counts: [u64; 3] = [2, 3, 10]
+        for i in 0..3 {
+            cfg.threads = counts[i]
+            let (_, many) = train_nnue(store, cfg, .None, out)?
+            assert many.checksum == one.checksum
+            assert many.best_val_loss == one.best_val_loss
+            assert many.final_train_loss == one.final_train_loss
+        }
     } }
 }
 
