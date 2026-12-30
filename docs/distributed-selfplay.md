@@ -63,7 +63,7 @@ Worker 1 gets games 1, 4, 7 and so on, and appends them to `offline-1-of-3.shard
 - Finished games are appended to a shard, one per offline worker or a single `coordinator.shard`, and flushed to disk about every five seconds. A killed process loses the game in progress. A machine that loses power can also lose the last few seconds.
 - Damaged or half-written bytes in a shard are skipped and counted. Every intact game around them is kept, and the lost ones are played again on the next run.
 - Merge requires every game. Add `partial` after the output name to merge the finished part of a campaign. Games are written in ID order, so the result doesn't depend on how many workers played them. The output must not exist. If a merge was killed, move the abandoned `.partial` file aside or choose another name.
-- Workers and merges use about 8 bytes of memory per planned game while reading shards. The merge doesn't remove duplicate positions. The trainer does that while loading, and it still holds every position in memory, as `stats` holds their hashes.
+- Workers and merges use about 8 bytes of memory per planned game while reading shards. The merge doesn't remove duplicate positions. The trainer does that, and it keeps the games in memory as stored, about 3 bytes per position. `stats` also holds a hash of every distinct position.
 
 ## File format
 

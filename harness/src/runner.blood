@@ -545,6 +545,7 @@ pub struct SavedRow {
     pub outcome_a: harness.stats.GameOutcome
     pub w_tl: bool
     pub b_tl: bool
+    pub incident: bool // illegal move, crash, timeout or protocol error
 }
 
 /// Parse existing `results.tsv` text into saved rows (skipping header/blank lines).
@@ -570,10 +571,48 @@ pub fn parse_tsv_rows(text: str) -> Vec<SavedRow> {
                 outcome_a,
                 w_tl: cols[5] == "1",
                 b_tl: cols[6] == "1",
+                incident: cols[4] == "illegal_move" || cols[4] == "crash" || cols[4] == "timeout" || cols[4] == "protocol_error",
             })
         }
     }
     out
+}
+
+/// Add up the games in any number of `results.tsv` files. A pair counts once both its games are in, and a game
+/// that is saved twice counts once.
+pub fn combine_results(texts: [str], use_sprt: bool, elo0: f64, elo1: f64) -> BatchSummary {
+    let games: Map<u64, harness.stats.GameOutcome> = Map.new()
+    let counts = harness.stats.PentaCounts.empty()
+    let tl_a: u64 = 0
+    let tl_b: u64 = 0
+    let incidents: u64 = 0
+    for i in 0..texts.len() {
+        let rows = parse_tsv_rows(texts[i])
+        for r in 0..rows.len() {
+            let row = rows[r]
+            let key = row.pair_idx * 2 + row.game_in_pair
+            if row.game_in_pair > 1 || games.contains(key) {
+                continue
+            }
+            games.insert(key, row.outcome_a)
+            let a_is_white = (row.pair_idx + row.game_in_pair) % 2 == 0
+            if if a_is_white { row.w_tl } else { row.b_tl } { tl_a += 1 }
+            if if a_is_white { row.b_tl } else { row.w_tl } { tl_b += 1 }
+            if row.incident { incidents += 1 }
+            if games.lookup(key ^ 1) is .Some(other) {
+                counts.add_pair(row.outcome_a, other)
+            }
+        }
+    }
+    BatchSummary {
+        counts,
+        stats: harness.stats.analyze_pairs(counts),
+        sprt: if use_sprt && counts.pairs() > 0 { .Some(harness.stats.pentanomial_sprt(counts, elo0, elo1, 0.05, 0.05)) } else { .None },
+        newly_played_games: 0,
+        time_losses_a: tl_a,
+        time_losses_b: tl_b,
+        incidents,
+    }
 }
 
 /// Deterministically shuffle opening indices using Fisher-Yates + SplitMix64.
@@ -643,6 +682,18 @@ pub struct BatchSummary {
     pub incidents: u64
 }
 
+/// The share of a match to play: every `count`-th pair, starting with pair `index`.
+@derive(Copy)
+pub struct Part {
+    pub index: u64 = 0
+    pub count: u64 = 1
+}
+
+@inline(always)
+pub fn Part.has(p: Part, pair_idx: u64) -> bool {
+    pair_idx % p.count == p.index
+}
+
 priv struct GameJob {
     pub pair_idx: u64
     pub game_in_pair: u64
@@ -678,7 +729,7 @@ pub fn run_match_batch(
     elo0: f64,
     elo1: f64
 ) -> BatchSummary needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
-    run_match_batch_concurrent(spec_a, spec_b, openings, pairs_target, tc, seed, out_dir, use_sprt, elo0, elo1, 1)?
+    run_match_batch_concurrent(spec_a, spec_b, openings, pairs_target, tc, seed, out_dir, use_sprt, elo0, elo1, 1, Part {})?
 }
 
 /// Run a resumable paired color-reversed match batch with `concurrency` parallel games (`1..8`).
@@ -694,7 +745,8 @@ pub fn run_match_batch_concurrent(
     use_sprt: bool,
     elo0: f64,
     elo1: f64,
-    concurrency_in: u64
+    concurrency_in: u64,
+    part: Part
 ) -> BatchSummary needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let concurrency = if concurrency_in < 1 { 1 } else if concurrency_in > 8 { 8 } else { concurrency_in }
 
@@ -722,6 +774,9 @@ pub fn run_match_batch_concurrent(
 
     if concurrency <= 1 {
         for pair_idx in 0..pairs_target {
+            if !part.has(pair_idx) {
+                continue
+            }
             let fen = if order.len() > 0 {
                 openings[order[pair_idx % order.len()]]
             } else {
@@ -797,6 +852,14 @@ pub fn run_match_batch_concurrent(
         let jobs: Vec<GameJob> = Vec.with_capacity(pairs_target * 2)
 
         for pair_idx in 0..pairs_target {
+            if !part.has(pair_idx) {
+                has_g0.push(false)
+                has_g1.push(false)
+                out_g0.push(harness.stats.GameOutcome.Draw)
+                out_g1.push(harness.stats.GameOutcome.Draw)
+                pair_counted.push(false)
+                continue
+            }
             let fen = if order.len() > 0 {
                 openings[order[pair_idx % order.len()]]
             } else {

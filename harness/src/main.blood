@@ -191,15 +191,33 @@ priv fn run_selftest() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, s
         "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",
         "6k1/5ppp/8/8/8/8/8/4R1K1 w - - 0 1"
     ]
+    let half_a = std.path.join(dir, "half_a")
+    let half_b = std.path.join(dir, "half_b")
     let ok_resume = try {
         let s1 = harness.runner.run_match_batch(legal, legal, openings, 1, tc, 42, dir, false, 0.0, 5.0)?
-        let s2 = harness.runner.run_match_batch_concurrent(legal, legal, openings, 2, tc, 42, dir, false, 0.0, 5.0, 2)?
-        let s3 = harness.runner.run_match_batch_concurrent(legal, legal, openings, 2, tc, 42, dir, false, 0.0, 5.0, 2)?
+        let s2 = harness.runner.run_match_batch_concurrent(legal, legal, openings, 2, tc, 42, dir, false, 0.0, 5.0, 2, harness.runner.Part {})?
+        let s3 = harness.runner.run_match_batch_concurrent(legal, legal, openings, 2, tc, 42, dir, false, 0.0, 5.0, 2, harness.runner.Part {})?
         s1.stats.games == 2 && s1.newly_played_games == 2
             && s2.stats.games == 4 && s2.newly_played_games == 2
             && s3.stats.games == 4 && s3.newly_played_games == 0
     } catch {
         std.sys.IoError { .. } => false,
+    }
+    // Three pairs in two parts, one played one game at a time and the other two at a time
+    let ok_parts = try {
+        let first = harness.runner.Part { index: 0, count: 2 }
+        let second = harness.runner.Part { index: 1, count: 2 }
+        let a = harness.runner.run_match_batch_concurrent(legal, legal, openings, 3, tc, 42, half_a, false, 0.0, 5.0, 1, first)?
+        let b = harness.runner.run_match_batch_concurrent(legal, legal, openings, 3, tc, 42, half_b, false, 0.0, 5.0, 2, second)?
+        let whole = harness.runner.run_match_batch_concurrent(legal, legal, openings, 3, tc, 42, dir, false, 0.0, 5.0, 2, harness.runner.Part {})?
+        let both = harness.runner.combine_results([
+            std.sys.Fs.read_text(std.path.join(half_a, "results.tsv"))?,
+            std.sys.Fs.read_text(std.path.join(half_b, "results.tsv"))?
+        ], false, 0.0, 5.0)
+        a.stats.games == 4 && b.stats.games == 2 && both.stats.games == 6
+            && both.stats.wins == whole.stats.wins && both.stats.draws == whole.stats.draws
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false,
     }
     let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { std.sys.IoError { .. } => false }
 
@@ -207,7 +225,73 @@ priv fn run_selftest() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, s
         std.sys.Stdio.eprintln("selftest FAILED: resume batch")
         return 1
     }
-    let _ = write_out("selftest ok: illegal/crash/hang/overrun (both colors) + sequential & concurrent resumable batch verified\n")
+    if !ok_parts {
+        std.sys.Stdio.eprintln("selftest FAILED: match in parts")
+        return 1
+    }
+    let _ = write_out("selftest ok: illegal/crash/hang/overrun (both colors) + sequential & concurrent resumable batch + match in parts verified\n")
+    0
+}
+
+/// Read `E0:E1`, the two Elo gains an SPRT decides between.
+priv fn parse_sprt(s: str) -> Option<(f64, f64)> needs { std.sys.Stdio } {
+    let ends = s.split(":")
+    if ends.len() == 2 && parse_f64_opt(ends[0]) is .Some(elo0) && parse_f64_opt(ends[1]) is .Some(elo1) && elo0 < elo1 {
+        return .Some((elo0, elo1))
+    }
+    std.sys.Stdio.eprintln("error: invalid --sprt $s (expected two Elo values, lower first, e.g. 0:5)")
+    .None
+}
+
+/// Read `N/M`, counting parts from 1.
+priv fn parse_part(s: str) -> Option<harness.runner.Part> {
+    let ends = s.split("/")
+    if ends.len() == 2 && parse_u64_opt(ends[0]) is .Some(n) && parse_u64_opt(ends[1]) is .Some(count) && n >= 1 && n <= count {
+        return .Some(harness.runner.Part { index: n - 1, count })
+    }
+    .None
+}
+
+/// `combine [--sprt E0:E1] [--name-a A] [--name-b B] PATH...`, where a path is a match directory or its `results.tsv`.
+priv fn run_combine_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let name_a = "EngineA"
+    let name_b = "EngineB"
+    let bounds: Option<(f64, f64)> = .None
+    let texts: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--sprt" && i + 1 < args.len() {
+            bounds = parse_sprt(args[i + 1])
+            if bounds.is_none() { return 2 }
+            i += 2
+        } else if args[i] == "--name-a" && i + 1 < args.len() {
+            name_a = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--name-b" && i + 1 < args.len() {
+            name_b = args[i + 1].clone()
+            i += 2
+        } else if args[i].starts_with("--") {
+            std.sys.Stdio.eprintln("error: unknown combine flag ${args[i]}")
+            return 2
+        } else {
+            let path = if args[i].ends_with(".tsv") { args[i].clone() } else { std.path.join(args[i], "results.tsv") }
+            try {
+                texts.push(std.sys.Fs.read_text(path)?)
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("error: can't read $path")
+                    return 1
+                },
+            }
+            i += 1
+        }
+    }
+    if texts.len() == 0 {
+        std.sys.Stdio.eprintln("usage: regicide_match combine [--sprt E0:E1] [--name-a A] [--name-b B] PATH...")
+        return 2
+    }
+    let (elo0, elo1) = bounds ?? (0.0, 5.0)
+    print_summary(harness.runner.combine_results(texts, bounds.is_some(), elo0, elo1), name_a, name_b)
     0
 }
 
@@ -228,6 +312,7 @@ priv fn run_match_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
     let elo1: f64 = 5.0
     let concurrency: u64 = 1
     let confirm_mode = false
+    let part = harness.runner.Part {}
 
     let i: u64 = 1
     while i < args.len() {
@@ -278,16 +363,17 @@ priv fn run_match_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
             confirm_mode = true
             i += 1
         } else if flag == "--sprt" && i + 1 < args.len() {
-            let parts = args[i + 1].split(":")
-            if parts.len() == 2 {
-                let e0 = parse_f64_opt(parts[0])
-                let e1 = parse_f64_opt(parts[1])
-                if e0 is .Some(v0) && e1 is .Some(v1) {
-                    use_sprt = true
-                    elo0 = v0
-                    elo1 = v1
-                }
+            let .Some(bounds) = parse_sprt(args[i + 1]) else { return 2 }
+            use_sprt = true
+            elo0 = bounds.0
+            elo1 = bounds.1
+            i += 2
+        } else if flag == "--part" && i + 1 < args.len() {
+            let .Some(p) = parse_part(args[i + 1]) else {
+                std.sys.Stdio.eprintln("error: invalid --part ${args[i + 1]} (expected N/M with N from 1 to M, e.g. 3/25)")
+                return 2
             }
+            part = p
             i += 2
         } else {
             std.sys.Stdio.eprintln("error: unknown match flag $flag")
@@ -295,6 +381,10 @@ priv fn run_match_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
         }
     }
 
+    if part.count > 1 && (use_sprt || confirm_mode) {
+        std.sys.Stdio.eprintln("error: a part can't see the other parts' games, so --part doesn't take --sprt or --confirm; use combine --sprt")
+        return 2
+    }
     if confirm_mode {
         concurrency = 1
         use_sprt = false
@@ -321,7 +411,7 @@ priv fn run_match_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, st
     let spec_a = harness.runner.EngineSpec { name: name_a.clone(), path: path_a, args: [], options: opts_a }
     let spec_b = harness.runner.EngineSpec { name: name_b.clone(), path: path_b, args: [], options: opts_b }
     let sum = try {
-        harness.runner.run_match_batch_concurrent(spec_a, spec_b, openings, pairs, tc, seed, out_dir, use_sprt, elo0, elo1, concurrency)?
+        harness.runner.run_match_batch_concurrent(spec_a, spec_b, openings, pairs, tc, seed, out_dir, use_sprt, elo0, elo1, concurrency, part)?
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("error: match I/O failure")
@@ -588,6 +678,9 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
     if args[0] == "match" {
         return provide { std.tasks.PoolTasks } { run_match_cli(args) }
     }
+    if args[0] == "combine" {
+        return run_combine_cli(args)
+    }
     if args[0] == "cluster" {
         return harness.train.cluster(args)
     }
@@ -606,6 +699,6 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.
         }
         return 2
     }
-    std.sys.Stdio.eprintln("usage: regicide_match [cluster ... | match ... | datagen ... | train ... | selftest | dummy MODE | power PAIR_VAR TARGET_ELO]")
+    std.sys.Stdio.eprintln("usage: regicide_match [cluster ... | match ... | combine ... | datagen ... | train ... | selftest | dummy MODE | power PAIR_VAR TARGET_ELO]")
     2
 }

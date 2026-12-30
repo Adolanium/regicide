@@ -134,6 +134,23 @@ The `harness` package compiles into a standalone 100% Blood executable (`./regic
 - Matches are **resumable**: re-running with the same `--out` directory skips completed games recorded in `results.tsv` and writes full PGNs to `games.pgn`.
 - Reports W/D/L, pentanomial counts `[0, 0.5, 1, 1.5, 2]`, score with 95% CI, Elo delta with 95% CI, pair variance, time losses, protocol incidents, and SPRT LLR/verdict.
 
+#### Splitting a match over machines
+
+Give every machine the same command, with the same openings, `--seed` and `--pairs`, plus its own `--part`. Part `3/25` plays every 25th pair, starting with the third. Copy the `results.tsv` files to one machine and add them up:
+
+```sh
+# On machine 3 of 25
+./regicide_match match --a ./regicide --b ./baseline --openings data/openings_dev.epd \
+  --pairs 5000 --tc 1500+40 --seed 42 --concurrency 4 --part 3/25 --out part-3
+
+# Anywhere, at any time
+./regicide_match combine --sprt 0:5 --name-a Candidate --name-b Baseline part-*
+```
+
+- `combine` takes match directories or `results.tsv` files, finished or not. A pair counts once both its games are in, and a game found twice counts once.
+- `--part` refuses `--sprt` and `--confirm`, because a part can't see the others. Run `combine --sprt` every few minutes and stop the machines when it gives a verdict.
+- Use machines of one kind for a match. A slower processor makes the same time control a weaker test.
+
 ### Self-Play Data Generation (`datagen`)
 
 For multiple processes or hosts, see [distributed self-play](distributed-selfplay.md) and the `regicide_match cluster` commands.

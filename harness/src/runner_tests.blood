@@ -72,3 +72,35 @@ test "appending creates the file and keeps earlier rows" {
         assert ok
     }
 }
+
+test "parts of a match add up to the whole match" {
+    let header = "pair\tgame\toutcome_a\tresult\ttermination\tw_tl\tb_tl\tplies\tfen\n"
+    let texts: [str; 2] = [header.clone(), header.clone()]
+    let whole = header.clone()
+    let outcomes: [str; 3] = ["A", "D", "B"]
+    let parts: [Part; 2] = [Part { index: 0, count: 2 }, Part { index: 1, count: 2 }]
+    for pair in 0..9 {
+        assert parts[0].has(pair) != parts[1].has(pair)
+        for game in 0..2 {
+            // White loses on time in the second game of pair 4, where engine B is white
+            let late = pair == 4 && game == 1
+            let term = if late { "timeout" } else { "checkmate" }
+            let row = "$pair\t$game\t${outcomes[(pair * 2 + game) % 3]}\t1-0\t$term\t${if late { "1" } else { "0" }}\t0\t40\tfen\n"
+            whole.push(row)
+            let holder: u64 = if parts[0].has(pair) { 0 } else { 1 }
+            texts[holder].push(row)
+        }
+    }
+    // A pair with one game so far, and a game that both files hold
+    texts[1].push("9\t0\tA\t1-0\tcheckmate\t0\t0\t40\tfen\n")
+    texts[1].push("0\t0\tB\t0-1\tcheckmate\t0\t0\t40\tfen\n")
+
+    let one = combine_results([whole], true, 0.0, 5.0)
+    let two = combine_results(texts, true, 0.0, 5.0)
+    assert one.stats.games == 18 && two.stats.games == 18
+    assert one.stats.wins == 6 && two.stats.wins == 6
+    assert one.counts.p0 == two.counts.p0 && one.counts.p1 == two.counts.p1 && one.counts.p2 == two.counts.p2
+    assert one.counts.p3 == two.counts.p3 && one.counts.p4 == two.counts.p4
+    assert two.time_losses_a == 0 && two.time_losses_b == 1 && two.incidents == 1
+    assert one.sprt.is_some() && combine_results([], true, 0.0, 5.0).sprt.is_none()
+}
