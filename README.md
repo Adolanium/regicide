@@ -42,7 +42,7 @@ Generate a dataset with several workers on one Mac or split the games across tru
 |---|---|
 | **100% Pure Blood, Zero Foreign Code** | Every line of executable code — bitboard movegen, selective search, Lazy SMP, SIMD NNUE inference, 10-core AdamW+SWA training, and the SPRT match runner — is written exclusively in Blood `0.0.24`. Zero external libraries, zero FFI, zero runtime dependencies. |
 | **Compile-Time Capability Isolation** | Blood's [`engine/package.blood`](engine/package.blood) enforces `caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]`. Both `.Process` and `.Net` are statically absent: the compiler guarantees the engine cannot invoke external binaries or touch the network. |
-| **Original `RNUE0002` Neural Evaluation** | `HalfKA_hm (6,144 → 384 SCReLU → 8)` (`4.51 MiB`, `2.36M` params) trained entirely from scratch on 36.78M self-play positions in pure Blood. Evaluates in **`41 ns`** on Apple M4 NEON (faster than classical eval) with bit-exact `i64` scalar oracle parity. |
+| **Original `RNUE0002` Neural Evaluation** | `HalfKA_hm (6,144 → 384 SCReLU → 8)` (`4.51 MiB`, `2.36M` params) trained entirely from scratch on 1 billion self-play positions in pure Blood. Evaluates in **`41 ns`** on Apple M4 NEON (faster than classical eval) with bit-exact `i64` scalar oracle parity. |
 | **Elite Selective Search & Lazy SMP** | 4-way 64-byte lockless atomic transposition table, 4-stage lazy move ordering, 4-term residual-gravity CorrHist, 4-ply ContHist, singular/double extensions, ProbCut, and race-free Lazy SMP scaling up to 16 threads (`51/51` TSan verified). |
 | **Battle-Tested Against Stockfish 19** | Calibrated past **3100+ Elo** against Stockfish 19 with zero protocol incidents or time forfeits across hundreds of verified games, and holds unrestricted 4-thread Stockfish 19 to draws on equal hardware. |
 | **Portable Native Speed** | Tuned with LTO + PGO on Apple Silicon (M4) while containing **zero** OS- or architecture-specific tokens — compiles natively to Apple Silicon, Windows `x86_64`, and Linux using portable `std.simd` and `std.sync`. |
@@ -106,9 +106,9 @@ All deep technical specifications, benchmarks, match logs, and CLI references ar
 - [**Distributed CPU Self-Play**](docs/distributed-selfplay.md) — Generate datasets with local or remote workers, recover interrupted work, and merge results offline. Experimental.
 - [**Benchmarks & Playing Strength**](docs/benchmarks.md) — Perft throughput, NNUE micro-benchmarks, M4 1T/4T/8T SMP scaling, complete M2→M14 Elo ladder, and all Stockfish 19 calibration & full-strength match tables.
 - [**Engine Architecture**](docs/architecture.md) — Capability boundaries, module map, search heuristics, 4-way lockless atomic TT, Lazy SMP design, and cross-platform portability.
-- [**NNUE Specification & Provenance**](docs/nnue.md) — `RNUE0002` (`L1=384`) architecture, overflow-free exact-integer SCReLU proof, binary `.rnue` format, complete 7-architecture ablation study, and 36.78M-position training lineage.
+- [**NNUE Specification & Provenance**](docs/nnue.md) — `RNUE0002` (`L1=384`) architecture, overflow-free exact-integer SCReLU proof, binary `.rnue` format, complete 7-architecture ablation study, and 1-billion-position training lineage.
 - [**UCI Protocol, Build & CLI Guide**](docs/uci.md) — GUI setup, UCI commands & options (`Hash`, `Threads`, `EvalFile`, `UseNNUE`, `Move Overhead`), PGO build steps, engine CLI flags, and `regicide_match` manual.
-- [**Experiment Ledger**](docs/experiments.md) — Chronological record (`E0`–`E20`) of every merged improvement and rejected ablation across all milestones.
+- [**Experiment Ledger**](docs/experiments.md) — Chronological record (`E0`–`E22`) of every merged improvement and rejected ablation across all milestones.
 - [**Baseline & Hardware Probe**](docs/baseline.md) — Reference Apple M4 host specs, Blood `0.0.24` primitive disassembly verification, and Stockfish 19 (`sf_19`) binary provenance.
 
 ## License
