@@ -77,6 +77,8 @@ Every milestone was promoted to `main` only after proving a verified positive ga
 
 | Matchup | Mode & Time Control | Games (Pairs) | W / D / L | Pentanomial `[0, 0.5, 1, 1.5, 2]` | Score | Measured Elo Delta (`95% CI`) |
 |---|---|---:|---|---|---:|---|
+| **`gen8_all_10ep` network vs `gen7_all_56ep` (M14)** | **1T**, `6+0.06`, `Hash=16`, ordinary 8-ply openings | `1,000` (`500`) | **`402 / 473 / 125`** | `[6, 56, 168, 195, 75]` | **`63.85%`** | **`+98.82`** `[+83.80, +114.21]` |
+| **`gen8_all_10ep` network vs `gen7_all_56ep` (M14)** | **1T**, `1.5+0.04`, `Hash=16`, ordinary 8-ply openings | `1,000` (`500`) | **`465 / 401 / 134`** | `[8, 51, 144, 196, 101]` | **`66.55%`** | **`+119.50`** `[+103.22, +136.31]` |
 | **`gen7_all_56ep` network vs `gen6_pure6` (M14)** | **1T**, `6+0.06`, `Hash=16`, random 8-ply openings | `1,000` (`500`) | **`385 / 435 / 180`** | `[13, 66, 192, 161, 68]` | **`60.25%`** | **`+72.25`** `[+56.96, +87.81]` |
 | **`gen7_all_56ep` network vs `gen6_pure6` (M14)** | **1T**, `1.5+0.04`, `Hash=16`, ordinary 8-ply openings | `1,000` (`500`) | **`364 / 424 / 212`** | `[23, 82, 178, 154, 63]` | **`57.60%`** | **`+53.22`** `[+37.16, +69.51]` |
 | **`gen7_all_56ep` network vs `gen6_pure6` (M14)** | **1T**, `1.5+0.04`, `Hash=16`, random 8-ply openings, SPRT `[0, 5]` accepted | `648` (`324`) | **`292 / 213 / 143`** | `[12, 54, 100, 89, 69]` | **`61.50%`** | **`+81.34`** `[+59.37, +103.97]` |
@@ -102,7 +104,9 @@ Every milestone was promoted to `main` only after proving a verified positive ga
 
 **Cumulative verified 1T progression:** Over **`+1,700 Elo`** gained from the first M2 alpha-beta baseline to Regicide 0.1.0 (M14), plus over **`+150 Elo`** of Lazy SMP scaling at 4 threads.
 
-**The `gen7` network:** Both sides ran the same engine binary with only `EvalFile` different. The first match and its stopping rule were fixed before play, and tests that stop early tend to overstate a gain. Its openings are random moves, like the new training games, so the match from ordinary openings (random picks among Stockfish 19's best moves within 40 centipawns) is the fairer estimate. All other results on this page, including those against Stockfish 19, were measured with the earlier `gen6_pure6` network.
+**The `gen8` network:** Both sides ran the same engine binary with only `EvalFile` different, from ordinary openings, with a fixed number of games. 4 threads and Stockfish 19 have not been measured with it.
+
+**The `gen7` network:** Both sides ran the same engine binary with only `EvalFile` different. The first match and its stopping rule were fixed before play, and tests that stop early tend to overstate a gain. Its openings are random moves, like the new training games, so the match from ordinary openings (random picks among Stockfish 19's best moves within 40 centipawns) is the fairer estimate. Results on this page that name neither network, including those against Stockfish 19, were measured with `gen6_pure6` or older evaluations.
 
 ---
 
