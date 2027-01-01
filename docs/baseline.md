@@ -6,7 +6,7 @@
 - **OS:** macOS 27.3.1 (Build `26C91`), Darwin `27.3.0` (`RELEASE_ARM64_T8132`, `arm64`)
 - **Xcode CLT:** `/Library/Developer/CommandLineTools`, package `com.apple.pkg.CLTools_Executables` version `27.3.0.0.1796019205`
 - **C Linker / Compiler:** Apple clang `21.0.0` (`clang-2100.5.3.3`, target `arm64-apple-darwin27.3.0`)
-- **Blood Toolchain:** `blood 0.0.24 (store vintage #e480e909)` (pinned in `workspace.blood` via `blood toolchain use 0.0.24`)
+- **Blood Toolchain:** `blood 0.0.24 (store vintage #e480e909)` (the version used for this baseline; `workspace.blood` has the current pin)
 - **Release Build Flags:** `BLOOD_CPU=apple-m4 blood build regicide.main -o ./regicide --opt 3 --lto full`
 
 ## 2. Repository Verification
