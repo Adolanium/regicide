@@ -10,7 +10,7 @@ All performance numbers and match results below were measured directly on native
 |---|---|
 | **Host Machine** | Apple M4 (10 physical cores: 4 Performance + 6 Efficiency), 32 GiB unified memory |
 | **Operating System** | macOS 27.3.1 (Darwin 27.3.0, `arm64`) |
-| **Toolchain** | `blood 0.0.24` (store vintage `#e480e909`), pinned in [`workspace.blood`](../workspace.blood) |
+| **Toolchain** | `blood 0.0.24` (store vintage `#e480e909`) for every result on this page. The project now builds with `0.0.28`, which searches the same nodes at about the same speed ([E23](experiments.md)) |
 | **Build Profile** | `BLOOD_CPU=apple-m4 blood build regicide.main -o ./regicide --opt=3 --lto=full --pgo=use=...` |
 | **Reference Engine** | Official Stockfish 19 (`sf_19`, `stockfish-macos-universal`, `arm64 NEON_DOTPROD`, `nn-1a298aa575a0.nnue`) |
 | **Match Harness** | 100% Blood [`regicide_match`](uci.md#regicide_match-harness-cli) — paired color-reversed openings, pentanomial variance & 95% CI |
