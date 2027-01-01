@@ -5,8 +5,8 @@
 ## 1. Building Regicide
 
 ### Prerequisites
-- **Blood `0.0.28`** (pinned in [`workspace.blood`](../workspace.blood)). A newer Blood may refuse the older pin; if it does, set `BLOOD_TOOLCHAIN=0.0.28`.
-- Standard platform C linker (Xcode Command Line Tools on macOS; MSVC/LLVM on Windows; Clang/GCC on Linux)
+- **Blood `0.0.30`** (pinned in [`workspace.blood`](../workspace.blood)). A newer Blood may refuse the older pin; if it does, set `BLOOD_TOOLCHAIN=0.0.30`.
+- Standard platform C linker (Xcode Command Line Tools with Apple Clang 17+ on macOS; MSVC/LLVM on Windows; Clang on Linux, 18+ on ARM64 and 16+ on x86-64)
 
 ### Standard Release Build
 
@@ -24,7 +24,7 @@ blood build harness.main -o ./regicide_match --opt=3 --lto=full
 
 ### Profile-Guided Optimization (PGO) Build
 
-PGO makes the current engine about **3.4% faster** on Apple M4 (earlier versions gained 12–35%). Always pass `--eval-file data/regicide.rnue` during profile collection so the SIMD NNUE path is profiled.
+PGO makes the current engine about **3% faster** on Apple M4 (earlier versions gained 12–35%). Always pass `--eval-file data/regicide.rnue` during profile collection so the SIMD NNUE path is profiled.
 
 ```sh
 mkdir -p /tmp/regicide_pgo

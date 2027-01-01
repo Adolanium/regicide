@@ -4,7 +4,7 @@
 
 ### A standalone, 3100+ Elo UCI chess engine & neural training suite written from scratch in 100% pure Blood.
 
-[![Language](https://img.shields.io/badge/Language-100%25%20Blood%200.0.28-8B1E24?style=for-the-badge)](workspace.blood)
+[![Language](https://img.shields.io/badge/Language-100%25%20Blood%200.0.30-8B1E24?style=for-the-badge)](workspace.blood)
 [![Version](https://img.shields.io/badge/Release-v0.2.0-1C1C1E?style=for-the-badge)](core/src/lib.blood)
 [![NNUE](https://img.shields.io/badge/NNUE-RNUE0002%20(L1%3D384)-B8860B?style=for-the-badge)](docs/nnue.md)
 [![Foreign Code](https://img.shields.io/badge/Foreign%20Code-0%20Lines-2E7D32?style=for-the-badge)](docs/architecture.md)
@@ -40,7 +40,7 @@ Generate a dataset with several workers on one Mac or split the games across tru
 
 | | |
 |---|---|
-| **100% Pure Blood, Zero Foreign Code** | Every line of executable code — bitboard movegen, selective search, Lazy SMP, SIMD NNUE inference, 10-core AdamW+SWA training, and the SPRT match runner — is written exclusively in Blood `0.0.28`. Zero external libraries, zero FFI, zero runtime dependencies. |
+| **100% Pure Blood, Zero Foreign Code** | Every line of executable code — bitboard movegen, selective search, Lazy SMP, SIMD NNUE inference, 10-core AdamW+SWA training, and the SPRT match runner — is written exclusively in Blood `0.0.30`. Zero external libraries, zero FFI, zero runtime dependencies. |
 | **Compile-Time Capability Isolation** | Blood's [`engine/package.blood`](engine/package.blood) enforces `caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]`. Both `.Process` and `.Net` are statically absent: the compiler guarantees the engine cannot invoke external binaries or touch the network. |
 | **Original `RNUE0002` Neural Evaluation** | `HalfKA_hm (6,144 → 384 SCReLU → 8)` (`4.51 MiB`, `2.36M` params) trained entirely from scratch on 1 billion self-play positions in pure Blood. Evaluates in **`41 ns`** on Apple M4 NEON (faster than classical eval) with bit-exact `i64` scalar oracle parity. |
 | **Elite Selective Search & Lazy SMP** | 4-way 64-byte lockless atomic transposition table, 4-stage lazy move ordering, 4-term residual-gravity CorrHist, 4-ply ContHist, singular/double extensions, ProbCut, and race-free Lazy SMP scaling up to 16 threads (`51/51` TSan verified). |
@@ -59,7 +59,7 @@ Training requires explicit confirmation. The [notebook](notebooks/Regicide.ipynb
 
 ### Build locally
 
-Requires **Blood `0.0.28`** (pinned in [`workspace.blood`](workspace.blood)) and a standard platform C linker. A newer Blood may refuse the older pin; if it does, set `BLOOD_TOOLCHAIN=0.0.28`.
+Requires **Blood `0.0.30`** (pinned in [`workspace.blood`](workspace.blood)) and a standard platform C linker (Apple Clang 17+ on macOS). A newer Blood may refuse the older pin; if it does, set `BLOOD_TOOLCHAIN=0.0.30`.
 
 ### 1. Build
 
@@ -108,7 +108,7 @@ All deep technical specifications, benchmarks, match logs, and CLI references ar
 - [**Engine Architecture**](docs/architecture.md) — Capability boundaries, module map, search heuristics, 4-way lockless atomic TT, Lazy SMP design, and cross-platform portability.
 - [**NNUE Specification & Provenance**](docs/nnue.md) — `RNUE0002` (`L1=384`) architecture, overflow-free exact-integer SCReLU proof, binary `.rnue` format, complete 7-architecture ablation study, and 1-billion-position training lineage.
 - [**UCI Protocol, Build & CLI Guide**](docs/uci.md) — GUI setup, UCI commands & options (`Hash`, `Threads`, `EvalFile`, `UseNNUE`, `Move Overhead`), PGO build steps, engine CLI flags, and `regicide_match` manual.
-- [**Experiment Ledger**](docs/experiments.md) — Chronological record (`E0`–`E23`) of every merged improvement and rejected ablation across all milestones.
+- [**Experiment Ledger**](docs/experiments.md) — Chronological record (`E0`–`E24`) of every merged improvement and rejected ablation across all milestones.
 - [**Baseline & Hardware Probe**](docs/baseline.md) — Reference Apple M4 host specs, Blood `0.0.24` primitive disassembly verification, and Stockfish 19 (`sf_19`) binary provenance.
 
 ## License
